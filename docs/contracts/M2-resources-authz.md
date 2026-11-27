@@ -1,4 +1,4 @@
-# M2 Contracts: Resources and Authorization (FROZEN rev 5)
+# M2 Contracts: Resources and Authorization (FROZEN rev 6)
 
 - Status: **frozen for M2**, revision 4 (owner decisions 2026-11-27 after QA review of rev 1; rev 4 changes OP-5). Rev 2 resolved QA review M2-R1 … M2-R22, each tagged `[Rn]`; rev 3 records the owner decisions OP-1 … OP-8 (§0.2), tagged `[OP-n]`. Changes require Team Leader approval and a changelog entry at the bottom of this file.
 - Spec: v2.4.3 (errata C1–C14). §2.6, §3.4, §4 (4.1–4.4, 4.6), §5.1 (guests), §5.5 (`av`), §5.7, §6 (6.1–6.6, 6.8; 6.7 only the ancestry-handle format), §13.1.1 (cursor fields reused), §14.1–14.3, §15.2, §18, §19.1, §19.3, App. B (B-12), C, D, E, F.1, H.2, H.5, I.2, L.5, L.6.
@@ -552,3 +552,13 @@ Plus: log-scan for link tokens, link passwords, invitation links, cursors' HMAC 
   - **(9) Handle size:** handles share the 2 KiB limit.
   - **(10) Lookup cursors:** format `lk1.` with domain prefix `cs-lookup-cursor/v1`, same rules as §7.2.
   - **(11) Decision inputs:** they also carry `inherit` and `state` (§6.2 resource fence).
+- 2026-11-27 rev 6 (TL rulings on slice B1 questions):
+  - **(1) Fence mismatch:** if the one re-authorization also hits a fence mismatch, the client gets `unavailable` (retryable, `retry_after_ms`). Retrying with the same idempotency key is safe.
+  - **(2) Policy refusals:** a cross-space move or explicit purge refused by tenant policy is `permission_denied`, applied only after the caller is known to have `view` (§13 order).
+  - **(3) `space_id`:** on a row it is a hint that may be stale after an ancestor's cross-space move. The authoritative space is derived from the parent chain (≤ 256). Trash, restore and every operation that writes a row recompute the space from the chain and store it, so `resources_trash_idx` stays correct for trashed rows.
+  - **(4) Purge cleanup:** purge (`purging → purged`) deletes the resource's folder entries (all orders) and its `folder_names` row, and decrements `folder_size_shards`, in the same transaction. The resource row stays as a tombstone (E-7). Folder entries are internal to the domain and nothing else references them.
+  - **(5) Routing generation 1:** the implicit `hash mod J` default and is not signed. Every generation ≥ 2 must be signed (`journal-routing/v1`), and readers refuse an unsigned generation ≥ 2.
+  - **(6) Journal images:** the 32 KiB limit applies to each image separately (row ≤ 64 KiB, App. E).
+  - **(7) Subtree purge authorization:** each purge batch re-validates the caller's authorization on the purge root (fresh decision plus root fence). Descendants are covered by the root's `delete`, because the root's authorization governs the whole cascade. System retention purges need no caller authorization.
+  - **(8) Lost creation races:** a creation that lost a race keeps its idempotency record. A retry with the same key returns the original error (D.3).
+  - **(9) Extra columns:** `height_bound`, `purge_due_at`, `space_kind` and `source_version` are part of the §3 schema.
