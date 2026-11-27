@@ -206,7 +206,9 @@ pub(crate) async fn raise_bounds(
 pub(crate) enum TrashTime {
     Keep,
     /// User/application trash: `trashed_at = now()`, purge due after the retention period.
-    Set { retention_days: u32 },
+    Set {
+        retention_days: u32,
+    },
     /// System trash of a purge cascade ([R7]): `trashed_at = now()`, no schedule entry.
     SetUnscheduled,
     /// Explicit purge start: the purge is due now (the retention worker resumes it).
@@ -518,7 +520,12 @@ impl ResourceService {
         let max_age = self.policy.write_auth_max_age;
         loop {
             fence.check_age(max_age)?;
-            match self.pool.transaction(&f).await.map_err(ResourceError::from_db) {
+            match self
+                .pool
+                .transaction(&f)
+                .await
+                .map_err(ResourceError::from_db)
+            {
                 Err(ResourceError::ShardPaused) if Instant::now() < deadline => {
                     tokio::time::sleep(PAUSED_POLL).await;
                 }
@@ -557,7 +564,9 @@ impl ResourceService {
                     let Some(r) = load(tx, tenant, id, Lock::None).await? else {
                         return fail(ResourceError::NotFound);
                     };
-                    Ok(hides(&ancestors(tx, tenant, r.parent_id, Lock::None).await?))
+                    Ok(hides(
+                        &ancestors(tx, tenant, r.parent_id, Lock::None).await?,
+                    ))
                 })
             })
             .await
@@ -634,8 +643,14 @@ impl ResourceService {
                 u.metadata = Some(md.as_str().to_owned());
                 let after = update_row(tx, &r, &u, pos).await?;
                 folder::link(tx, &after).await?;
-                let out = finish(tx, Some(ctx.actor), Some(&r), &after, ResourceChange::Updated)
-                    .await?;
+                let out = finish(
+                    tx,
+                    Some(ctx.actor),
+                    Some(&r),
+                    &after,
+                    ResourceChange::Updated,
+                )
+                .await?;
                 Ok(MutationReceipt {
                     resource: after,
                     outbox: vec![out],
@@ -687,7 +702,7 @@ impl ResourceService {
                 let dest = Destination { chain: dest_chain };
                 let src_space = src_anc.last().map_or(r.space_id, |n| n.id);
                 if dest.space() != src_space && !policy.allow_cross_space_moves {
-                    return fail(ResourceError::Platform(
+                    return fail(ResourceError::platform(
                         CsError::new(ErrorCode::PermissionDenied)
                             .with_detail("Cross-space moves are disabled by policy."),
                     ));
@@ -751,7 +766,9 @@ impl ResourceService {
                 check_if_match(&r, if_match)?;
                 let t = TypeMirror::require(tx, &r.type_name).await?;
                 if !t.trashable {
-                    return fail(ResourceError::Conflict("this resource type is not trashable"));
+                    return fail(ResourceError::Conflict(
+                        "this resource type is not trashable",
+                    ));
                 }
                 if r.space_kind == Some(SpaceKind::Personal) {
                     return fail(ResourceError::Conflict("personal spaces are not trashable"));
@@ -813,7 +830,9 @@ impl ResourceService {
                 let (explicit_parent, new_name) = (&args.0, &args.1);
                 let (r, src_anc) = lock_target(tx, ctx.tenant, id, &fence, true).await?;
                 if r.state != ResourceState::Trashed {
-                    return fail(ResourceError::Conflict("only trashed resources can be restored"));
+                    return fail(ResourceError::Conflict(
+                        "only trashed resources can be restored",
+                    ));
                 }
                 check_if_match(&r, if_match)?;
                 let (name, key) = match new_name {
@@ -851,7 +870,7 @@ impl ResourceService {
                         }
                         let src_space = src_anc.last().map_or(r.space_id, |n| n.id);
                         if dest.space() != src_space && !policy.allow_cross_space_moves {
-                            return fail(ResourceError::Platform(
+                            return fail(ResourceError::platform(
                                 CsError::new(ErrorCode::PermissionDenied)
                                     .with_detail("Cross-space moves are disabled by policy."),
                             ));

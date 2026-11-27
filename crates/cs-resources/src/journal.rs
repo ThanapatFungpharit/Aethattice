@@ -310,7 +310,7 @@ impl JournalReader {
         limit: i64,
     ) -> Result<Vec<JournalEntry>, ResourceError> {
         if limit < 1 || after < 0 {
-            return Err(ResourceError::Platform(CsError::new(
+            return Err(ResourceError::platform(CsError::new(
                 cs_common::error::ErrorCode::InvalidRequest,
             )));
         }
@@ -378,7 +378,10 @@ impl JournalReader {
     }
 
     /// Heads of every initialised shard of `tenant`.
-    pub async fn heads(pool: &DomainPool, tenant: TenantId) -> Result<Vec<ShardHead>, ResourceError> {
+    pub async fn heads(
+        pool: &DomainPool,
+        tenant: TenantId,
+    ) -> Result<Vec<ShardHead>, ResourceError> {
         pool.read_snapshot(move |tx| {
             Box::pin(async move {
                 let rows: Vec<(i32, i64, i64, Option<i64>)> = sqlx::query_as(

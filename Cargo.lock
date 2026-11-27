@@ -858,6 +858,7 @@ dependencies = [
  "cs-identity",
  "cs-kms",
  "cs-ops",
+ "cs-resources",
  "tempfile",
  "tokio",
  "tracing",

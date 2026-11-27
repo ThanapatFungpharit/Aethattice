@@ -6,9 +6,9 @@
 use cs_common::id::{PrincipalId, ResourceId, TenantId};
 use cs_common::idempotency::IdempotencyKey;
 use cs_common::vector::DomainId;
+use cs_db::DomainPool;
 use cs_db::migrate::{Migrator, common_migrations};
 use cs_db::testing::TestDomains;
-use cs_db::DomainPool;
 use cs_ops::saga::{CrashHook, SagaExecutor};
 use cs_resources::fence::{FenceEntry, ResourceFence};
 use cs_resources::types::{ContentBinding, TypeInfo, TypeMirror};
@@ -34,7 +34,13 @@ pub struct Env {
     pub policy: ResourcesPolicy,
 }
 
-pub fn ty(name: &str, container: bool, accepts: &[&str], trashable: bool, b: ContentBinding) -> TypeInfo {
+pub fn ty(
+    name: &str,
+    container: bool,
+    accepts: &[&str],
+    trashable: bool,
+    b: ContentBinding,
+) -> TypeInfo {
     TypeInfo {
         type_name: name.to_owned(),
         container,
@@ -53,17 +59,35 @@ impl Env {
     pub async fn with_policy(policy: ResourcesPolicy) -> Option<Self> {
         let t = TestDomains::create(&[OPS, RES]).await?;
         let common = common_migrations().unwrap();
-        Migrator::run(t.pool(&OPS), &common.clone().merge(cs_ops::migrations().unwrap()).unwrap())
-            .await
-            .unwrap();
-        Migrator::run(t.pool(&RES), &common.merge(cs_resources::migrations().unwrap()).unwrap())
-            .await
-            .unwrap();
+        Migrator::run(
+            t.pool(&OPS),
+            &common.clone().merge(cs_ops::migrations().unwrap()).unwrap(),
+        )
+        .await
+        .unwrap();
+        Migrator::run(
+            t.pool(&RES),
+            &common.merge(cs_resources::migrations().unwrap()).unwrap(),
+        )
+        .await
+        .unwrap();
         let pool = t.pool(&RES).clone();
         for info in [
             ty("core.tenant", false, &[], false, ContentBinding::None),
-            ty("core.space", true, &[FOLDER, ITEM, BLOB], true, ContentBinding::None),
-            ty(FOLDER, true, &[FOLDER, ITEM, BLOB], true, ContentBinding::None),
+            ty(
+                "core.space",
+                true,
+                &[FOLDER, ITEM, BLOB],
+                true,
+                ContentBinding::None,
+            ),
+            ty(
+                FOLDER,
+                true,
+                &[FOLDER, ITEM, BLOB],
+                true,
+                ContentBinding::None,
+            ),
             ty(ITEM, false, &[], true, ContentBinding::None),
             ty(BLOB, false, &[], true, ContentBinding::Object),
         ] {
@@ -81,7 +105,11 @@ impl Env {
         })
     }
 
-    fn make_exec(t: &TestDomains, policy: ResourcesPolicy, crash: Option<CrashHook>) -> SagaExecutor {
+    fn make_exec(
+        t: &TestDomains,
+        policy: ResourcesPolicy,
+        crash: Option<CrashHook>,
+    ) -> SagaExecutor {
         let mut pools = BTreeMap::new();
         pools.insert(RES, t.pool(&RES).clone());
         let mut e = SagaExecutor::new(t.pool(&OPS).clone(), pools).with_max_forward_attempts(3);
@@ -136,7 +164,8 @@ impl Env {
             Some(p) => self.fence(&[p]).await,
             None => ResourceFence::system(),
         };
-        self.create_with(&self.exec, type_name, parent, name, &key(), &fence).await
+        self.create_with(&self.exec, type_name, parent, name, &key(), &fence)
+            .await
     }
 
     pub async fn create_with(
@@ -158,19 +187,30 @@ impl Env {
             resource_id: None,
         };
         let digest = *blake3::hash(format!("{type_name}/{parent:?}/{name}").as_bytes()).as_bytes();
-        self.svc.create(exec, &self.ctx(), &req, k, digest, fence).await
+        self.svc
+            .create(exec, &self.ctx(), &req, k, digest, fence)
+            .await
     }
 
     pub async fn space(&self, name: &str) -> Resource {
-        self.create("core.space", None, name).await.unwrap().resource
+        self.create("core.space", None, name)
+            .await
+            .unwrap()
+            .resource
     }
 
     pub async fn folder(&self, parent: ResourceId, name: &str) -> Resource {
-        self.create(FOLDER, Some(parent), name).await.unwrap().resource
+        self.create(FOLDER, Some(parent), name)
+            .await
+            .unwrap()
+            .resource
     }
 
     pub async fn item(&self, parent: ResourceId, name: &str) -> Resource {
-        self.create(ITEM, Some(parent), name).await.unwrap().resource
+        self.create(ITEM, Some(parent), name)
+            .await
+            .unwrap()
+            .resource
     }
 
     pub async fn get(&self, id: ResourceId) -> Resource {
@@ -269,9 +309,11 @@ pub async fn scalar(pool: &DomainPool, sql: &str) -> i64 {
     pool.transaction(move |tx| {
         let sql = sql.clone();
         Box::pin(async move {
-            Ok(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str().to_owned()))
-                .fetch_one(tx.conn())
-                .await?)
+            Ok(
+                sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str().to_owned()))
+                    .fetch_one(tx.conn())
+                    .await?,
+            )
         })
     })
     .await

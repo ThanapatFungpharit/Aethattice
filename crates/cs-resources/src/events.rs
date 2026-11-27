@@ -145,7 +145,9 @@ pub struct ResourceEvent {
 /// Decode a payload read from the outbox (`event_version` must be [`EVENT_VERSION`]).
 pub fn decode(event_version: i32, payload: &[u8]) -> Result<ResourceEvent, String> {
     if event_version != EVENT_VERSION {
-        return Err(format!("unsupported resource event version {event_version}"));
+        return Err(format!(
+            "unsupported resource event version {event_version}"
+        ));
     }
     cs_crypto::cbor::from_canonical(payload, MAX_EVENT_BYTES).map_err(|e| e.to_string())
 }

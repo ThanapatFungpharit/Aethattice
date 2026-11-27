@@ -68,7 +68,15 @@ mod tests {
     #[test]
     fn rules() {
         for bad in [
-            "", ".", "..", "a/b", "a\u{0}b", "tab\there", "nl\n", "\u{7f}", "x\u{85}",
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\u{0}b",
+            "tab\there",
+            "nl\n",
+            "\u{7f}",
+            "x\u{85}",
         ] {
             assert!(ResourceName::parse(bad).is_err(), "{bad:?}");
         }

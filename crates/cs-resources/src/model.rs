@@ -113,9 +113,13 @@ impl SpaceKind {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        [SpaceKind::Personal, SpaceKind::Shared, SpaceKind::AppPrivate]
-            .into_iter()
-            .find(|k| k.as_str() == s)
+        [
+            SpaceKind::Personal,
+            SpaceKind::Shared,
+            SpaceKind::AppPrivate,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == s)
     }
 }
 
@@ -366,11 +370,19 @@ mod tests {
         ];
         for a in ResourceState::ALL {
             for b in ResourceState::ALL {
-                assert_eq!(a.can_transition(b), legal.contains(&(a, b)), "{a:?} -> {b:?}");
+                assert_eq!(
+                    a.can_transition(b),
+                    legal.contains(&(a, b)),
+                    "{a:?} -> {b:?}"
+                );
             }
         }
         // purged is terminal; no active -> purging shortcut ([R7]).
-        assert!(ResourceState::ALL.iter().all(|s| !Purged.can_transition(*s)));
+        assert!(
+            ResourceState::ALL
+                .iter()
+                .all(|s| !Purged.can_transition(*s))
+        );
         assert!(!Active.can_transition(Purging));
     }
 
@@ -379,7 +391,10 @@ mod tests {
         let h = blake3::hash(&[0u8; 16]);
         let expect = u64::from_be_bytes(h.as_bytes()[..8].try_into().unwrap());
         assert_eq!(stable_hash(&Uuid::nil()), expect);
-        assert_eq!(hash_mod(&Uuid::nil(), 64), i32::try_from(expect % 64).unwrap());
+        assert_eq!(
+            hash_mod(&Uuid::nil(), 64),
+            i32::try_from(expect % 64).unwrap()
+        );
         assert_eq!(hash_mod(&Uuid::nil(), 1), 0);
     }
 }

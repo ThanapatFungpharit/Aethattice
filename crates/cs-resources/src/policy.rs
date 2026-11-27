@@ -67,12 +67,7 @@ fn ms(d: Duration) -> i64 {
 impl ResourcesPolicy {
     /// Check every value against its §15 range.
     pub fn validate(&self) -> Result<(), PolicyRangeError> {
-        check(
-            "journal_shards",
-            i64::from(self.journal_shards),
-            1,
-            4096,
-        )?;
+        check("journal_shards", i64::from(self.journal_shards), 1, 4096)?;
         check(
             "paused_shard_wait_ms",
             ms(self.paused_shard_wait),

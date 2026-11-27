@@ -60,7 +60,7 @@ pub enum ResourceError {
     OutcomeUnknown,
     /// Any other platform error (database, encoding, internal).
     #[error("{0}")]
-    Platform(CsError),
+    Platform(Box<CsError>),
 }
 
 /// `invalid_request` detail codes (contract §18).
@@ -115,7 +115,7 @@ impl ResourceError {
     pub fn from_db(e: DbError) -> Self {
         match e {
             DbError::App(cs) => Self::from_platform(*cs),
-            other => ResourceError::Platform(other.into()),
+            other => ResourceError::platform(other.into()),
         }
     }
 
@@ -124,7 +124,12 @@ impl ResourceError {
         let typed = std::error::Error::source(&cs)
             .and_then(|c| c.downcast_ref::<ResourceError>())
             .cloned();
-        typed.unwrap_or(ResourceError::Platform(cs))
+        typed.unwrap_or_else(|| ResourceError::platform(cs))
+    }
+
+    /// Wrap a platform error.
+    pub fn platform(e: CsError) -> Self {
+        ResourceError::Platform(Box::new(e))
     }
 
     /// Wrap into a `DbError` for returning from a transaction closure.
@@ -161,14 +166,14 @@ impl From<cs_ops::saga::OpsError> for ResourceError {
     fn from(e: cs_ops::saga::OpsError) -> Self {
         match e {
             cs_ops::saga::OpsError::Db(d) => ResourceError::from_db(d),
-            other => ResourceError::Platform(other.into()),
+            other => ResourceError::platform(other.into()),
         }
     }
 }
 
 impl From<cs_crypto::rand::RandError> for ResourceError {
     fn from(e: cs_crypto::rand::RandError) -> Self {
-        ResourceError::Platform(CsError::internal(e))
+        ResourceError::platform(CsError::internal(e))
     }
 }
 
@@ -184,7 +189,7 @@ impl From<ResourceError> for CsError {
     fn from(e: ResourceError) -> CsError {
         let cause = e.clone();
         let base = match &e {
-            ResourceError::Platform(cs) => return cs.clone(),
+            ResourceError::Platform(cs) => return (**cs).clone(),
             ResourceError::NotFound => CsError::new(ErrorCode::NotFound),
             ResourceError::Trashed => CsError::new(ErrorCode::ResourceTrashed),
             ResourceError::Invalid(k) => CsError::new(ErrorCode::InvalidRequest)
@@ -194,13 +199,13 @@ impl From<ResourceError> for CsError {
                 "/name",
                 "A resource with this name already exists in the parent.",
             )),
-            ResourceError::PurgeRequiresM3 => CsError::new(ErrorCode::Conflict).with_field_error(
-                field(
+            ResourceError::PurgeRequiresM3 => {
+                CsError::new(ErrorCode::Conflict).with_field_error(field(
                     "purge_requires_m3",
                     "",
                     "Resources with object content cannot be purged yet.",
-                ),
-            ),
+                ))
+            }
             ResourceError::Conflict(d) => CsError::new(ErrorCode::Conflict).with_detail(*d),
             ResourceError::PreconditionFailed => CsError::new(ErrorCode::PreconditionFailed),
             ResourceError::Locked => CsError::new(ErrorCode::Locked),
@@ -266,7 +271,10 @@ mod tests {
             ErrorCode::PreconditionFailed
         );
         assert_eq!(ResourceError::PurgeRequiresM3.code(), ErrorCode::Conflict);
-        assert_eq!(ResourceError::CursorExpired.code(), ErrorCode::CursorExpired);
+        assert_eq!(
+            ResourceError::CursorExpired.code(),
+            ErrorCode::CursorExpired
+        );
         let cs = CsError::from(ResourceError::Invalid(InvalidKind::TypeNotAccepted));
         assert_eq!(cs.field_errors()[0].code, "type_not_accepted");
     }

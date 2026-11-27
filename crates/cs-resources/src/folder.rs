@@ -55,7 +55,7 @@ async fn layout_buckets(
             Some((buckets, state)) => {
                 if state != "stable" {
                     // Dual writes during re-bucketing are slice B5.
-                    return fail(ResourceError::Platform(
+                    return fail(ResourceError::platform(
                         CsError::new(ErrorCode::Unavailable)
                             .with_retry_after_ms(1000)
                             .with_detail("The folder is being reorganized. Retry shortly."),
@@ -67,7 +67,9 @@ async fn layout_buckets(
             None => create_layout(tx, tenant, parent).await?,
         }
     }
-    Err(DbError::Invalid("folder layout could not be initialised".into()))
+    Err(DbError::Invalid(
+        "folder layout could not be initialised".into(),
+    ))
 }
 
 fn visible(state: ResourceState) -> bool {
@@ -81,7 +83,11 @@ pub async fn link(tx: &mut DomainTx, r: &Resource) -> Result<(), DbError> {
     };
     let buckets = layout_buckets(tx, r.tenant_id, parent).await?;
     let bucket = hash_mod(r.resource_id.as_uuid(), buckets);
-    let (t, p, id) = (r.tenant_id.as_uuid(), parent.as_uuid(), r.resource_id.as_uuid());
+    let (t, p, id) = (
+        r.tenant_id.as_uuid(),
+        parent.as_uuid(),
+        r.resource_id.as_uuid(),
+    );
     let vis = visible(r.state);
     let trashed = r.state == ResourceState::Trashed;
     for sql in [
@@ -116,7 +122,11 @@ pub async fn unlink(tx: &mut DomainTx, r: &Resource) -> Result<(), DbError> {
     };
     let buckets = layout_buckets(tx, r.tenant_id, parent).await?;
     let bucket = hash_mod(r.resource_id.as_uuid(), buckets);
-    let (t, p, id) = (r.tenant_id.as_uuid(), parent.as_uuid(), r.resource_id.as_uuid());
+    let (t, p, id) = (
+        r.tenant_id.as_uuid(),
+        parent.as_uuid(),
+        r.resource_id.as_uuid(),
+    );
     let n1 = sqlx::query(
         "DELETE FROM folder_entries WHERE tenant_id = $1 AND parent_id = $2 AND bucket = $3 AND name_key = $4 AND entry_id = $5",
     )

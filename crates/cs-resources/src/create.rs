@@ -176,7 +176,9 @@ async fn check_create(
         .fetch_optional(tx.conn())
         .await?;
         if other.is_some_and(|o| o != input.resource_id.into_uuid()) {
-            return fail(ResourceError::Conflict("the user already has a personal space"));
+            return fail(ResourceError::Conflict(
+                "the user already has a personal space",
+            ));
         }
     }
     Ok((dest, depth, t.content_binding, t.container))
@@ -200,7 +202,8 @@ impl CreationSaga {
         if load(tx, tenant, id, Lock::None).await?.is_some() {
             return fail(ResourceError::Conflict("the resource already exists"));
         }
-        let (dest, depth, binding, container) = check_create(tx, tenant, &input, Lock::Share).await?;
+        let (dest, depth, binding, container) =
+            check_create(tx, tenant, &input, Lock::Share).await?;
         let name = ResourceName::parse(&input.name).map_err(ResourceError::into_db)?;
         if let Some(p) = input.parent_id {
             folder::claim_name(tx, tenant, p, name.key(), id).await?;
@@ -261,7 +264,9 @@ impl CreationSaga {
             return fail(ResourceError::NotFound);
         };
         if r.state != ResourceState::Creating {
-            return fail(ResourceError::Conflict("only creating resources can be activated"));
+            return fail(ResourceError::Conflict(
+                "only creating resources can be activated",
+            ));
         }
         folder::unlink(tx, &r).await?;
         let pos = journal::allocate(tx, tenant, id, self.policy.journal_shards).await?;
@@ -269,7 +274,14 @@ impl CreationSaga {
         u.state = ResourceState::Active;
         let after = update_row(tx, &r, &u, pos).await?;
         folder::link(tx, &after).await?;
-        let out = finish(tx, Some(ctx.actor), Some(&r), &after, ResourceChange::Created).await?;
+        let out = finish(
+            tx,
+            Some(ctx.actor),
+            Some(&r),
+            &after,
+            ResourceChange::Created,
+        )
+        .await?;
         Ok(StepDone {
             result: id.as_bytes().to_vec(),
             outbox: vec![out],
@@ -285,10 +297,14 @@ impl CreationSaga {
         let tenant = ctx.tenant_id;
         let id = input.resource_id;
         let Some(r) = load(tx, tenant, id, Lock::Update).await? else {
-            return Err(DbError::Invalid("compensating a creation whose row is missing".into()));
+            return Err(DbError::Invalid(
+                "compensating a creation whose row is missing".into(),
+            ));
         };
         if r.state != ResourceState::Creating {
-            return fail(ResourceError::Conflict("only creating resources can be compensated"));
+            return fail(ResourceError::Conflict(
+                "only creating resources can be compensated",
+            ));
         }
         if let Some(p) = r.parent_id {
             folder::release_name(tx, tenant, p, &r.name_key, id).await?;
@@ -299,7 +315,14 @@ impl CreationSaga {
         u.state = ResourceState::Purged;
         let after = update_row(tx, &r, &u, pos).await?;
         folder::link(tx, &after).await?;
-        let out = finish(tx, Some(ctx.actor), Some(&r), &after, ResourceChange::Purged).await?;
+        let out = finish(
+            tx,
+            Some(ctx.actor),
+            Some(&r),
+            &after,
+            ResourceChange::Purged,
+        )
+        .await?;
         Ok(StepDone {
             result: id.as_bytes().to_vec(),
             outbox: vec![out],
@@ -457,7 +480,7 @@ impl crate::service::ResourceService {
         }
         if req.space_kind == Some(SpaceKind::AppPrivate) {
             // App-private spaces are created only by applications (M5).
-            return Err(ResourceError::Platform(CsError::new(
+            return Err(ResourceError::platform(CsError::new(
                 ErrorCode::PermissionDenied,
             )));
         }
@@ -487,7 +510,7 @@ impl crate::service::ResourceService {
             self.preflight(tenant, &input).await?;
         }
         let bytes = cs_crypto::cbor::to_canonical(&input)
-            .map_err(|e| ResourceError::Platform(CsError::internal(e)))?;
+            .map_err(|e| ResourceError::platform(CsError::internal(e)))?;
         let op = exec
             .start(StartSaga {
                 saga_type: SAGA_TYPE.to_owned(),
@@ -540,7 +563,7 @@ impl crate::service::ResourceService {
                     )),
                 }
             }
-            SagaState::BlockedForOperator => Err(ResourceError::Platform(CsError::internal(
+            SagaState::BlockedForOperator => Err(ResourceError::platform(CsError::internal(
                 std::io::Error::other("creation saga blocked for operator"),
             ))),
             _ => Err(ResourceError::OutcomeUnknown),
@@ -605,9 +628,9 @@ impl crate::service::ResourceService {
         name: &str,
     ) -> Result<Created, ResourceError> {
         let id = ResourceId::from_uuid(tenant.into_uuid())
-            .map_err(|e| ResourceError::Platform(CsError::internal(e)))?;
+            .map_err(|e| ResourceError::platform(CsError::internal(e)))?;
         let key = IdempotencyKey::parse("core.tenant")
-            .map_err(|e| ResourceError::Platform(CsError::internal(e)))?;
+            .map_err(|e| ResourceError::platform(CsError::internal(e)))?;
         let digest = *blake3::hash(format!("core.tenant:{tenant}").as_bytes()).as_bytes();
         self.create(
             exec,

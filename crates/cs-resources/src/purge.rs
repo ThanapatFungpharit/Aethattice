@@ -69,12 +69,13 @@ impl ResourceService {
         fence: &ResourceFence,
     ) -> Result<PurgeReport, ResourceError> {
         if !self.policy().allow_explicit_purge {
-            return Err(ResourceError::Platform(
+            return Err(ResourceError::platform(
                 CsError::new(ErrorCode::PermissionDenied)
                     .with_detail("Explicit purge is disabled by policy."),
             ));
         }
-        self.purge_inner(ctx.tenant, Some(ctx.actor), id, fence).await
+        self.purge_inner(ctx.tenant, Some(ctx.actor), id, fence)
+            .await
     }
 
     /// Retention worker pass: purge up to `limit` resources whose trash retention expired.
@@ -140,7 +141,9 @@ impl ResourceService {
                 return Err(ResourceError::NotFound);
             }
             ResourceState::Active => {
-                return Err(ResourceError::Conflict("only trashed resources can be purged"));
+                return Err(ResourceError::Conflict(
+                    "only trashed resources can be purged",
+                ));
             }
             ResourceState::Trashed | ResourceState::Purging => {}
         }
@@ -217,10 +220,12 @@ impl ResourceService {
                             continue;
                         }
                         if r.state == ResourceState::Creating {
-                            return fail(ResourceError::Platform(
+                            return fail(ResourceError::platform(
                                 CsError::new(ErrorCode::Unavailable)
                                     .with_retry_after_ms(1000)
-                                    .with_detail("A resource in the subtree is still being created."),
+                                    .with_detail(
+                                        "A resource in the subtree is still being created.",
+                                    ),
                             ));
                         }
                         if r.is_locked() {
@@ -260,7 +265,9 @@ impl ResourceService {
                     return fail(ResourceError::NotFound);
                 };
                 if r.state != ResourceState::Trashed {
-                    return fail(ResourceError::Conflict("only trashed resources can be purged"));
+                    return fail(ResourceError::Conflict(
+                        "only trashed resources can be purged",
+                    ));
                 }
                 if r.is_locked() {
                     return fail(ResourceError::Locked);
@@ -305,7 +312,7 @@ impl ResourceService {
                         (ResourceState::Purged, ResourceChange::Purged)
                     }
                     (_, ResourceState::Creating) => {
-                        return fail(ResourceError::Platform(
+                        return fail(ResourceError::platform(
                             CsError::new(ErrorCode::Unavailable)
                                 .with_retry_after_ms(1000)
                                 .with_detail("A resource in the subtree is still being created."),
