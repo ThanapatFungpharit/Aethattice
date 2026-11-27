@@ -34,6 +34,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+/// Resources per subtree-purge batch (§5.6: a batch is at most 100 items).
+pub const PURGE_BATCH: usize = 100;
 /// Number of purge-schedule buckets ([R17]).
 pub const PURGE_BUCKETS: u32 = 64;
 /// Poll interval while waiting for a paused journal shard (outside any transaction).
@@ -70,6 +72,7 @@ pub struct ResourceService {
     pool: DomainPool,
     policy: ResourcesPolicy,
     create_deadline: Duration,
+    purge_batch: usize,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -211,8 +214,6 @@ pub(crate) enum TrashTime {
     },
     /// System trash of a purge cascade ([R7]): `trashed_at = now()`, no schedule entry.
     SetUnscheduled,
-    /// Explicit purge start: the purge is due now (the retention worker resumes it).
-    DueNow,
     /// Restore.
     Clear,
 }
@@ -223,7 +224,6 @@ impl TrashTime {
             TrashTime::Keep => "keep",
             TrashTime::Set { .. } => "set",
             TrashTime::SetUnscheduled => "set_unscheduled",
-            TrashTime::DueNow => "due_now",
             TrashTime::Clear => "clear",
         }
     }
@@ -233,7 +233,6 @@ impl TrashTime {
 #[derive(Debug, Clone)]
 pub(crate) struct RowUpdate {
     pub parent_id: Option<ResourceId>,
-    pub space_id: ResourceId,
     pub name: String,
     pub name_key: Vec<u8>,
     pub state: ResourceState,
@@ -250,7 +249,6 @@ impl RowUpdate {
     pub fn from(r: &Resource) -> Self {
         Self {
             parent_id: r.parent_id,
-            space_id: r.space_id,
             name: r.name.clone(),
             name_key: r.name_key.clone(),
             state: r.state,
@@ -278,11 +276,20 @@ pub(crate) async fn update_row(
         TrashTime::Set { retention_days } => i32::try_from(retention_days).unwrap_or(i32::MAX),
         _ => 0,
     };
+    // Contract rev 6 (3): the stored space_id is a hint; every row write recomputes it from
+    // the parent chain (≤ 256), so it is correct for the per-space trash index.
+    let space_id = match u.parent_id {
+        None => before.resource_id,
+        Some(p) => chain(tx, before.tenant_id, p, Lock::None)
+            .await?
+            .and_then(|c| c.last().map(|n| n.id))
+            .ok_or_else(|| corrupt("parent row missing"))?,
+    };
     let sql = format!(
         "UPDATE resources SET parent_id = $3, space_id = $4, name = $5, name_key = $6, state = $7, trashed_by = $8, \
            trashed_at = CASE $9 WHEN 'set' THEN now() WHEN 'set_unscheduled' THEN now() WHEN 'clear' THEN NULL ELSE trashed_at END, \
            purge_due_at = CASE $9 WHEN 'set' THEN now() + make_interval(days => $10) WHEN 'set_unscheduled' THEN NULL \
-             WHEN 'due_now' THEN now() WHEN 'clear' THEN NULL ELSE purge_due_at END, \
+             WHEN 'clear' THEN NULL ELSE purge_due_at END, \
            metadata = COALESCE($11::jsonb, metadata), depth = $12, generation = $13, journal_shard = $14, \
            journal_seq = $15, routing_generation = $16, modified_at = now(), version = version + 1 \
          WHERE tenant_id = $1 AND resource_id = $2 AND version = $17 RETURNING {}",
@@ -292,7 +299,7 @@ pub(crate) async fn update_row(
         .bind(before.tenant_id.as_uuid())
         .bind(before.resource_id.as_uuid())
         .bind(u.parent_id.map(ResourceId::into_uuid))
-        .bind(u.space_id.as_uuid())
+        .bind(space_id.as_uuid())
         .bind(&u.name)
         .bind(&u.name_key)
         .bind(u.state.as_str())
@@ -488,6 +495,7 @@ impl ResourceService {
             pool,
             policy,
             create_deadline: crate::create::DEADLINE,
+            purge_batch: PURGE_BATCH,
         })
     }
 
@@ -495,6 +503,17 @@ impl ResourceService {
     pub fn with_create_deadline(mut self, d: Duration) -> Self {
         self.create_deadline = d;
         self
+    }
+
+    /// Override the subtree-purge batch size (tests of per-batch re-authorization).
+    pub fn with_purge_batch(mut self, n: usize) -> Self {
+        self.purge_batch = n.max(1);
+        self
+    }
+
+    /// Resources per subtree-purge batch (§5.6: at most 100).
+    pub fn purge_batch(&self) -> usize {
+        self.purge_batch
     }
 
     pub fn create_deadline(&self) -> Duration {
@@ -720,7 +739,6 @@ impl ResourceService {
                 let pos = journal::allocate(tx, ctx.tenant, id, policy.journal_shards).await?;
                 let mut u = RowUpdate::from(&r);
                 u.parent_id = Some(new_parent);
-                u.space_id = dest.space();
                 u.depth = i16::try_from(new_depth).unwrap_or(256);
                 u.generation = r.generation + 1;
                 let after = update_row(tx, &r, &u, pos).await?;
@@ -735,7 +753,7 @@ impl ResourceService {
                     ResourceChange::Moved {
                         old_parent: Some(old_parent),
                         new_parent,
-                        old_space: r.space_id,
+                        old_space: src_space,
                         new_space: dest.space(),
                         new_generation: after.generation,
                     },
@@ -880,7 +898,6 @@ impl ResourceService {
                             return fail(ResourceError::Invalid(InvalidKind::DepthLimit));
                         }
                         u.parent_id = Some(target_parent);
-                        u.space_id = dest.space();
                         u.depth = i16::try_from(new_depth).unwrap_or(256);
                         u.generation = r.generation + 1;
                     }

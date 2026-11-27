@@ -192,6 +192,14 @@ impl Env {
             .await
     }
 
+    /// Explicit purge whose per-batch re-authorization returns a fresh fence over the root.
+    pub async fn purge(&self, id: ResourceId) -> Result<cs_resources::PurgeReport, ResourceError> {
+        let reauth = || -> futures::future::BoxFuture<'_, Result<ResourceFence, ResourceError>> {
+            Box::pin(async move { Ok(self.fence(&[id]).await) })
+        };
+        self.svc.purge(&self.ctx(), id, &reauth).await
+    }
+
     pub async fn space(&self, name: &str) -> Resource {
         self.create("core.space", None, name)
             .await

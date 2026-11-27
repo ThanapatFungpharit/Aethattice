@@ -314,7 +314,10 @@ impl CreationSaga {
         let mut u = RowUpdate::from(&r);
         u.state = ResourceState::Purged;
         let after = update_row(tx, &r, &u, pos).await?;
-        folder::link(tx, &after).await?;
+        // Rev 6 (4): a purged row keeps no folder entries or size share (name released above).
+        if let Some(p) = r.parent_id {
+            folder::add_size(tx, tenant, p, id, -1).await?;
+        }
         let out = finish(
             tx,
             Some(ctx.actor),

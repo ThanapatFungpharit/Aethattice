@@ -68,11 +68,7 @@ async fn f1_transitions_and_illegal_rejections() {
         ErrorCode::Conflict,
         None,
     );
-    assert_err(
-        env.svc.purge(&ctx, f.resource_id, &fence).await,
-        ErrorCode::Conflict,
-        None,
-    );
+    assert_err(env.purge(f.resource_id).await, ErrorCode::Conflict, None);
 
     // F.1-8: rename and move keep the state.
     let r = env
@@ -244,11 +240,7 @@ async fn f1_transitions_and_illegal_rejections() {
         )
         .await
         .unwrap();
-    let p = env
-        .svc
-        .purge(&ctx, i.resource_id, &env.fence(&[i.resource_id]).await)
-        .await
-        .unwrap();
+    let p = env.purge(i.resource_id).await.unwrap();
     assert_eq!(p.purged, vec![i.resource_id]);
     assert_eq!(env.get(i.resource_id).await.state, ResourceState::Purged);
     let ops = env.journal_ops(i.resource_id).await;
@@ -284,11 +276,7 @@ async fn f1_transitions_and_illegal_rejections() {
         ErrorCode::NotFound,
         None,
     );
-    assert_err(
-        env.svc.purge(&ctx, i.resource_id, &fence_i).await,
-        ErrorCode::NotFound,
-        None,
-    );
+    assert_err(env.purge(i.resource_id).await, ErrorCode::NotFound, None);
 
     // If-Match.
     let cur = env.get(f.resource_id).await;
@@ -1389,11 +1377,7 @@ async fn outbox_and_journal_written_exactly_once_per_mutation() {
         .await
         .unwrap();
     let (j0, o0) = (env.journal_count().await, env.outbox_count().await);
-    let p = env
-        .svc
-        .purge(&ctx, i, &env.fence(&[i]).await)
-        .await
-        .unwrap();
+    let p = env.purge(i).await.unwrap();
     assert_eq!(p.outbox.len(), 2);
     assert_eq!(
         (env.journal_count().await, env.outbox_count().await),
@@ -1449,11 +1433,7 @@ async fn purge_cascade_holds_and_retention_worker() {
         .trash(&ctx, f, None, &env.fence(&[f]).await)
         .await
         .unwrap();
-    let report = env
-        .svc
-        .purge(&ctx, f, &env.fence(&[f]).await)
-        .await
-        .unwrap();
+    let report = env.purge(f).await.unwrap();
     assert_eq!(*report.purged.last().unwrap(), f, "root last");
     for id in [a, b, g, f] {
         assert_eq!(env.get(id).await.state, ResourceState::Purged, "{id}");
@@ -1487,10 +1467,41 @@ async fn purge_cascade_holds_and_retention_worker() {
         .await,
         0
     );
-    // Purged entries are invisible tombstones; names are released.
+    // Rev 6 (4): purge removes folder entries (all three orders), names and size shares; the
+    // rows stay as purged tombstones.
+    for table in [
+        "folder_entries",
+        "folder_entries_modified",
+        "folder_entries_type",
+    ] {
+        assert_eq!(
+            env.scalar(&format!(
+                "SELECT count(*) FROM {table} WHERE tenant_id = '{}' AND parent_id IN ('{}', '{f}', '{g}')",
+                env.tenant, s.resource_id
+            ))
+            .await,
+            0,
+            "{table}"
+        );
+    }
+    for parent in [s.resource_id, f, g] {
+        assert_eq!(
+            env.scalar(&format!(
+                "SELECT COALESCE(sum(entry_count), 0)::bigint FROM folder_size_shards WHERE tenant_id = '{}' AND parent_id = '{parent}'",
+                env.tenant
+            ))
+            .await,
+            0,
+            "size of {parent}"
+        );
+    }
     assert_eq!(
-        env.scalar(&format!("SELECT count(*) FROM folder_entries WHERE tenant_id = '{}' AND parent_id = '{g}' AND state_visible", env.tenant)).await,
-        0
+        env.scalar(&format!(
+            "SELECT count(*) FROM resources WHERE tenant_id = '{}' AND resource_id IN ('{a}', '{b}', '{f}', '{g}') AND state = 'purged'",
+            env.tenant
+        ))
+        .await,
+        4
     );
     assert_eq!(
         env.scalar(&format!("SELECT count(*) FROM folder_names WHERE tenant_id = '{}' AND parent_id IN ('{f}', '{g}')", env.tenant)).await,
@@ -1508,11 +1519,7 @@ async fn purge_cascade_holds_and_retention_worker() {
         .trash(&ctx, h, None, &env.fence(&[h]).await)
         .await
         .unwrap();
-    assert_err(
-        env.svc.purge(&ctx, h, &env.fence(&[h]).await).await,
-        ErrorCode::Locked,
-        None,
-    );
+    assert_err(env.purge(h).await, ErrorCode::Locked, None);
     assert_eq!(env.get(h).await.state, ResourceState::Trashed);
     assert_eq!(env.get(k).await.state, ResourceState::Active);
 
@@ -1524,7 +1531,7 @@ async fn purge_cascade_holds_and_retention_worker() {
         .await
         .unwrap();
     assert_err(
-        env.svc.purge(&ctx, o, &env.fence(&[o]).await).await,
+        env.purge(o).await,
         ErrorCode::Conflict,
         Some("purge_requires_m3"),
     );
@@ -1578,5 +1585,99 @@ async fn purge_cascade_holds_and_retention_worker() {
         .await
         .unwrap();
     assert_eq!(moved.resource.space_id, s2.resource_id);
+    env.cleanup().await;
+}
+
+/// Contract rev 6 (3): every row write recomputes `space_id` from the parent chain, so a
+/// descendant trashed after its ancestor's cross-space move is listed in the new space's trash
+/// (`resources_trash_idx`), not the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_space_move_then_trash_lists_in_new_space() {
+    let Some(env) = Env::new().await else { return };
+    let ctx = env.ctx();
+    let s1 = env.space("S1").await.resource_id;
+    let s2 = env.space("S2").await.resource_id;
+    let f = env.folder(s1, "f").await.resource_id;
+    let c = env.item(f, "c").await.resource_id;
+    env.svc
+        .move_resource(&ctx, f, s2, None, &env.fence(&[f, s2]).await)
+        .await
+        .unwrap();
+    // The descendant's stored hint is still the old space until the row is written.
+    assert_eq!(env.get(c).await.space_id, s1);
+    let t = env
+        .svc
+        .trash(&ctx, c, None, &env.fence(&[c]).await)
+        .await
+        .unwrap();
+    assert_eq!(t.resource.space_id, s2);
+    let trash_in = |space: ResourceId| {
+        format!(
+            "SELECT count(*) FROM resources WHERE tenant_id = '{}' AND space_id = '{space}' AND state = 'trashed'",
+            env.tenant
+        )
+    };
+    assert_eq!(env.scalar(&trash_in(s2)).await, 1);
+    assert_eq!(env.scalar(&trash_in(s1)).await, 0);
+    env.cleanup().await;
+}
+
+/// Contract rev 6 (7): an explicit subtree purge re-validates the caller's authorization on
+/// the root before every batch; when the root fence changes mid-cascade the remaining batches
+/// stop. A later purge with a fresh decision resumes and completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purge_reauthorizes_root_per_batch_and_stops_on_change() {
+    let Some(env) = Env::new().await else { return };
+    let ctx = env.ctx();
+    let svc = env.svc.clone().with_purge_batch(2);
+    let s = env.space("B").await.resource_id;
+    let root = env.folder(s, "root").await.resource_id;
+    let mut items = Vec::new();
+    for n in 0..5 {
+        items.push(env.item(root, &format!("i{n}")).await.resource_id);
+    }
+    env.svc
+        .trash(&ctx, root, None, &env.fence(&[root]).await)
+        .await
+        .unwrap();
+    let calls = AtomicUsize::new(0);
+    let reauth = || -> futures::future::BoxFuture<'_, Result<ResourceFence, ResourceError>> {
+        Box::pin(async {
+            let fence = env.fence(&[root]).await;
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                // An ACL change on the root lands after this decision was taken.
+                env.exec_sql(&format!(
+                    "UPDATE resources SET acl_version = acl_version + 1 WHERE resource_id = '{root}'"
+                ))
+                .await;
+            }
+            Ok(fence)
+        })
+    };
+    let r = svc.purge(&ctx, root, &reauth).await;
+    assert!(
+        matches!(r, Err(ResourceError::FenceMismatch(id)) if id == root),
+        "{r:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(env.get(root).await.state, ResourceState::Purging);
+    let mut purged = 0;
+    for id in &items {
+        match env.get(*id).await.state {
+            ResourceState::Purged => purged += 1,
+            ResourceState::Active => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(purged, 2, "only the first batch ran");
+    // Resume with fresh decisions.
+    let done = env.purge(root).await.unwrap();
+    assert_eq!(*done.purged.last().unwrap(), root);
+    for id in items.iter().chain([&root]) {
+        assert_eq!(env.get(*id).await.state, ResourceState::Purged);
+    }
+    JournalReader::verify_contiguity(env.pool(), env.tenant)
+        .await
+        .unwrap();
     env.cleanup().await;
 }
