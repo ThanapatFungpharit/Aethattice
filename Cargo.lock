@@ -897,6 +897,21 @@ dependencies = [
 [[package]]
 name = "cs-authz"
 version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "cs-common",
+ "cs-crypto",
+ "cs-db",
+ "futures",
+ "serde",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "cs-common"
