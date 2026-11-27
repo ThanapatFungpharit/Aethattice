@@ -67,7 +67,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 
 ## Open follow-ups carried out of M1 (not blockers)
 
-- **e2e in a fresh worktree:** `scripts/e2e.sh` creates a new KMS root key, then tries to reset the shared `cs_e2e_identity` database. That fails while an idle session is connected. The workaround is to copy `target/e2e/kms/root.key*` from the main checkout. The proper fix is for the reset to use `DROP DATABASE … WITH (FORCE)`, or to reset the schema instead.
+- **e2e in a fresh worktree:** fixed 2026-11-27 (M2). `scripts/e2e.sh` now uses one database per KMS root key (`cs_e2e_identity_<sha256 prefix>`), so worktrees no longer share key-wrapped rows; `CS_E2E_RESET=1` drops with `WITH (FORCE)`. The old shared `cs_e2e_identity` database is unused and can be dropped.
 
 - **M4:**
   - Durable recovery-email delivery. The outbox would carry only `request_id`, and the sender would mint the token at send time.
