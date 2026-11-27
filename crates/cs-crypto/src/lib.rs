@@ -7,6 +7,7 @@
 //! Spec: §17.2 (randomness), C8, C10. Contract: `docs/contracts/M0-foundations.md` §1, §3.
 
 pub mod cbor;
+pub mod hmac;
 pub mod rand;
 pub mod sig;
 

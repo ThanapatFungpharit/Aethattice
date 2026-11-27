@@ -42,13 +42,15 @@ pub enum Context {
     StorageReceipt,
     DataPlaneToken,
     StateAttestation,
+    /// Signed journal routing generations (M0 rev 7, M2 contract §4.3).
+    JournalRouting,
     /// For tests and published test vectors only.
     Test,
 }
 
 impl Context {
     /// Every registered context.
-    pub const ALL: [Context; 9] = [
+    pub const ALL: [Context; 10] = [
         Context::ConsistencyContext,
         Context::SnapshotHandle,
         Context::DecisionTicket,
@@ -57,6 +59,7 @@ impl Context {
         Context::StorageReceipt,
         Context::DataPlaneToken,
         Context::StateAttestation,
+        Context::JournalRouting,
         Context::Test,
     ];
 
@@ -71,6 +74,7 @@ impl Context {
             Context::StorageReceipt => "storage-receipt/v1",
             Context::DataPlaneToken => "data-plane-token/v1",
             Context::StateAttestation => "state-attestation/v1",
+            Context::JournalRouting => "journal-routing/v1",
             Context::Test => "test/v1",
         }
     }
@@ -89,6 +93,61 @@ impl FromStr for Context {
             .into_iter()
             .find(|c| c.as_str() == s)
             .ok_or(SigError::UnknownContext)
+    }
+}
+
+/// The `kind` field of `snapshot-handle/v1` payloads (M0 rev 7, M2 contract §6.3 `[R18]`).
+///
+/// Closed set; the wire value is the lowercase name. An unknown kind is a payload schema
+/// error (the handle is rejected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SnapshotHandleKind {
+    /// Requirements larger than the consistency-context size limit.
+    Vector,
+    /// Signed ancestry snapshot (resource, generation, ancestor chain, ACL digest, epoch).
+    Ancestry,
+}
+
+impl SnapshotHandleKind {
+    /// Every kind.
+    pub const ALL: [SnapshotHandleKind; 2] =
+        [SnapshotHandleKind::Vector, SnapshotHandleKind::Ancestry];
+
+    /// Wire string of the kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SnapshotHandleKind::Vector => "vector",
+            SnapshotHandleKind::Ancestry => "ancestry",
+        }
+    }
+}
+
+impl fmt::Display for SnapshotHandleKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SnapshotHandleKind {
+    type Err = SigError;
+    fn from_str(s: &str) -> Result<Self, SigError> {
+        SnapshotHandleKind::ALL
+            .into_iter()
+            .find(|k| k.as_str() == s)
+            .ok_or_else(|| SigError::PayloadSchema("unknown snapshot handle kind".into()))
+    }
+}
+
+impl Serialize for SnapshotHandleKind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SnapshotHandleKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = <String as serde::Deserialize>::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -585,10 +644,29 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_handle_kinds() {
+        for k in SnapshotHandleKind::ALL {
+            assert_eq!(k.as_str().parse::<SnapshotHandleKind>().unwrap(), k);
+            let c = cbor::to_canonical(&k).unwrap();
+            assert_eq!(
+                cbor::from_canonical::<SnapshotHandleKind>(&c, 64).unwrap(),
+                k
+            );
+        }
+        assert!("Vector".parse::<SnapshotHandleKind>().is_err());
+        let bad = cbor::to_canonical("tree").unwrap();
+        assert!(cbor::from_canonical::<SnapshotHandleKind>(&bad, 64).is_err());
+    }
+
+    #[test]
     fn context_registry_closed() {
         for c in Context::ALL {
             assert_eq!(c.as_str().parse::<Context>().unwrap(), c);
         }
         assert_eq!("other/v1".parse::<Context>(), Err(SigError::UnknownContext));
+        assert_eq!(
+            "journal-routing/v1".parse::<Context>().unwrap(),
+            Context::JournalRouting
+        );
     }
 }
