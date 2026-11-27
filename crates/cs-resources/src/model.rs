@@ -155,7 +155,7 @@ pub struct Resource {
     pub generation: i64,
     pub depth: i16,
     pub height_bound: i16,
-    /// Canonical JSON text of the metadata object.
+    /// JSON text of the metadata object (as rendered by the database).
     pub metadata: String,
     pub journal: JournalPosition,
     pub created_at_us: i64,
