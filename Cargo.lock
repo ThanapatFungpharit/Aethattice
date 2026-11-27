@@ -905,13 +905,19 @@ dependencies = [
  "cs-common",
  "cs-crypto",
  "cs-db",
+ "cs-identity",
+ "cs-kms",
+ "cs-resources",
  "futures",
+ "metrics",
+ "redis",
  "serde",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -34,6 +34,7 @@ pub mod admin;
 pub mod auth;
 pub mod ceremony;
 pub mod dpop;
+pub mod events;
 pub mod http;
 pub mod idem;
 pub mod jws;

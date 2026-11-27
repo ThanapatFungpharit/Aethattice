@@ -455,6 +455,7 @@ impl Ads {
                 Outcome::Done(t) => return Ok(t),
                 Outcome::Rebuilding => return Err(Self::rebuilding_error()),
                 Outcome::Behind => {
+                    metrics::counter!("cs_authz_ads_waits_total").increment(1);
                     let elapsed = start.elapsed();
                     if elapsed >= budget {
                         metrics_behind();
@@ -564,6 +565,7 @@ impl Ads {
 }
 
 fn metrics_behind() {
+    metrics::counter!("cs_authz_projection_behind_total").increment(1);
     tracing::info!(
         target: "cs_authz::ads",
         "ads requirement not satisfied within the wait budget (projection_behind)"

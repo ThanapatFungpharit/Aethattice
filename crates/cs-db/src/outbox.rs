@@ -147,6 +147,68 @@ impl Outbox {
         })
     }
 
+    /// Committed heads (last allocated sequence) of every partition of `tenant_id` that has
+    /// one: one single-partition-key read of `outbox_counters` per call, outside any
+    /// transaction (M2 contract §6.2 step 1 source-head barrier). Partitions without events
+    /// are omitted (head 0).
+    pub async fn heads(pool: &DomainPool, tenant_id: Uuid) -> Result<Vec<(i32, i64)>, DbError> {
+        let parts: Vec<i32> = (0..OUTBOX_PARTITIONS as i32).collect();
+        let rows: Vec<(i32, i64)> = sqlx::query_as(
+            "SELECT partition, next_sequence - 1 FROM outbox_counters \
+             WHERE tenant_id = $1 AND partition = ANY($2) AND next_sequence > 1",
+        )
+        .bind(tenant_id)
+        .bind(&parts)
+        .fetch_all(pool.raw())
+        .await?;
+        Ok(rows)
+    }
+
+    /// Bounded paged scan of every (tenant, partition, head) with at least one event, ordered
+    /// by (tenant, partition), strictly after `after`. Used by consumers to discover source
+    /// partitions (M2 contract §6.1 projector). Plain read, outside any transaction.
+    pub async fn scan_heads(
+        pool: &DomainPool,
+        after: Option<(Uuid, i32)>,
+        limit: i64,
+    ) -> Result<Vec<(Uuid, i32, i64)>, DbError> {
+        if limit < 1 {
+            return Err(DbError::Invalid("limit must be >= 1".into()));
+        }
+        let (t, p) = after.unwrap_or((Uuid::nil(), -1));
+        let rows: Vec<(Uuid, i32, i64)> = sqlx::query_as(
+            "SELECT tenant_id, partition, next_sequence - 1 FROM outbox_counters \
+             WHERE next_sequence > 1 AND (tenant_id, partition) > ($1, $2) \
+             ORDER BY tenant_id, partition LIMIT $3",
+        )
+        .bind(t)
+        .bind(p)
+        .bind(limit)
+        .fetch_all(pool.raw())
+        .await?;
+        Ok(rows)
+    }
+
+    /// The DB commit time (`created_at`, unix microseconds) of one event, plain read. Used
+    /// for the revocation latency stage `commit → sequenced` (M2 contract §6.7).
+    pub async fn created_at_us(
+        pool: &DomainPool,
+        tenant_id: Uuid,
+        partition: i32,
+        sequence: i64,
+    ) -> Result<Option<i64>, DbError> {
+        let v: Option<i64> = sqlx::query_scalar(
+            "SELECT floor(extract(epoch FROM created_at) * 1000000)::bigint FROM outbox \
+             WHERE tenant_id = $1 AND partition = $2 AND sequence = $3",
+        )
+        .bind(tenant_id)
+        .bind(partition)
+        .bind(sequence)
+        .fetch_optional(pool.raw())
+        .await?;
+        Ok(v)
+    }
+
     /// Read up to `limit` events of source partition `(tenant_id, partition)` with
     /// `sequence > after`, in order. Fails with [`DbError::OutboxGap`] if any sequence between
     /// `after` and the committed head is missing. `tenant_id = Uuid::nil()` reads domain-level
