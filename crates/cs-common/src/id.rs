@@ -227,6 +227,27 @@ typed_id!(/// Watermark heartbeat publisher identifier (UUIDv7, M2 contract §6.
     HeartbeatPublisherId, Some(7), new_v7);
 // End of M2 authz identifiers.
 
+// M2 resources domain (M2 contract §1, M0 rev 7 (d)): sharing identifiers.
+typed_id!(/// Share identifier (UUIDv7): one user/group share of a resource (M2 contract §8.1).
+    ShareId, Some(7), new_v7);
+typed_id!(/// Link-share identifier (UUIDv7): one link share of a resource (M2 contract §8.3).
+    LinkShareId, Some(7), new_v7);
+
+impl SpaceId {
+    /// A space is a resource (M2 contract §1): explicit conversion into its resource ID.
+    pub fn to_resource_id(self) -> ResourceId {
+        ResourceId(self.0)
+    }
+}
+
+impl ResourceId {
+    /// Explicit conversion of a `core.space` resource ID into its space ID (M2 contract §1).
+    /// The caller is responsible for the resource being a space.
+    pub fn to_space_id(self) -> SpaceId {
+        SpaceId(self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
