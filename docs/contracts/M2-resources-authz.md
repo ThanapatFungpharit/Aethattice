@@ -1,4 +1,4 @@
-# M2 Contracts: Resources and Authorization (FROZEN rev 7)
+# M2 Contracts: Resources and Authorization (FROZEN rev 8)
 
 - Status: **frozen for M2**, revision 4 (owner decisions 2026-11-27 after QA review of rev 1; rev 4 changes OP-5). Rev 2 resolved QA review M2-R1 … M2-R22, each tagged `[Rn]`; rev 3 records the owner decisions OP-1 … OP-8 (§0.2), tagged `[OP-n]`. Changes require Team Leader approval and a changelog entry at the bottom of this file.
 - Spec: v2.4.3 (errata C1–C14). §2.6, §3.4, §4 (4.1–4.4, 4.6), §5.1 (guests), §5.5 (`av`), §5.7, §6 (6.1–6.6, 6.8; 6.7 only the ancestry-handle format), §13.1.1 (cursor fields reused), §14.1–14.3, §15.2, §18, §19.1, §19.3, App. B (B-12), C, D, E, F.1, H.2, H.5, I.2, L.5, L.6.
@@ -567,3 +567,11 @@ Plus: log-scan for link tokens, link passwords, invitation links, cursors' HMAC 
   - **(2) Projector events:** the projector stalls the partition and alerts on any unknown event type or version; it never skips. Known events without an authz effect advance and change nothing. Payloads for `resource.acl_changed`, `resource.inherit_changed`, `share.*`, `link_share.*`, `identity.user.enabled`, `identity.tenant.policy_changed` and `identity.setup_link.completed` are defined in slice B3, and the emitting side comes in B4.
   - **(3) Schema versions:** the tenant epoch increment for a new schema version of an existing type is deferred to M5 (plugin schema migrations). M2 refuses registering a new schema version for an already registered type, so the epoch rule cannot be bypassed.
   - **(4) Sessions and credentials:** `identity.session.revoked` and `identity.credentials.changed` produce revocation records (cache invalidation, measured propagation) with no projection state change. Session validity stays enforced per request by the identity session check (M1 rev 14).
+- 2026-11-27 rev 8 (TL rulings on slice B5 questions):
+  - **Operation items table:** `bulk_operation_items ((tenant_id, operation_id) HASH, item_index ASC)` holds resource_id, target, result_code and version. `bulk_operations` keeps only the header, ≤ 64 KiB (App. E).
+  - **Creating an operation:** header in state `preparing`, items inserted in transactions of ≤ 1,000 rows, then a CAS to `accepted`. Only `accepted` operations execute.
+  - **Item results:** each is written in the item's own pivot transaction.
+  - **Re-bucketing:** readers and the copier keep only rows whose stored bucket equals hash(entry) mod B for the layout they read.
+  - **Bucket streams:** chunk size min(32, 4096/B).
+  - **Cursor keys:** the key version is found by verifying against the current and then the previous key. Both are always computed, with constant-time comparison. No key version appears in the payload.
+  - **Split child shard IDs:** deterministic (residue + J × heap index), so concurrent splits of different shards never collide.
