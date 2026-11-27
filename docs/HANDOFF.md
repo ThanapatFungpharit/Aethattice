@@ -8,14 +8,15 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 |---|---|
 | M0 Foundations | Gate passed. Merged to `main`. `docs/qa/M0-gate.md` |
 | M1 Identity | Gate passed 2026-11-26. Merged to `main` (5c34fea). `docs/qa/M1-gate.md` §7.5 |
-| M2 Resources and authorization | Approved, **not started**. The next step is the M2 contract |
+| M2 Resources and authorization | Contract **frozen rev 4** 2026-11-27 (`docs/contracts/M2-resources-authz.md`, QA-reviewed, owner decisions OP-1…OP-8). Implementation not started; next: slice agents per contract §20 on `milestone/m2-resources-authz` |
 | M3 Object storage (single node) | Approved, not started |
 | M4–M9 | Planned, **not approved**. The owner must approve the scope first |
 
-- **Spec:** v2.4.2 (errata C1–C13). C13 is the table of policy safe ranges. Add to it whenever a new policy without a spec range appears, and get owner approval for each addition.
+- **Spec:** v2.4.3 (errata C1–C14). C14 (2026-11-27) defines the authorization epoch as the pair (deployment, tenant). C13 is the table of policy safe ranges. Add to it whenever a new policy without a spec range appears, and get owner approval for each addition.
 - **Contracts:**
-  - `docs/contracts/M0-foundations.md` is at rev 6.
-  - `docs/contracts/M1-identity.md` is at rev 16.
+  - `docs/contracts/M0-foundations.md` is at rev 7 (M2 additions).
+  - `docs/contracts/M1-identity.md` is at rev 17 (M2 additions).
+  - `docs/contracts/M2-resources-authz.md` is at rev 4 (frozen).
   - Every ruling made during the milestone is in the contract's changelog and inline as "(rev N)".
 - **Traceability:** `docs/traceability.md`. No M1 row is open. Rows outside the M1 scope were moved to the milestone that delivers them (commit 326e08b).
 

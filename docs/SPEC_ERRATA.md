@@ -17,6 +17,7 @@ Approved by the project owner on 2026-11-19. Applied to `Cloud_System_Workspace_
 | C11 | App. C rule C4 said reusing an idempotency key with a different digest "is conflict", while D.2 defines `idempotency_mismatch` (422) for exactly this case (QA OQ-2) | `idempotency_mismatch` (422, not retryable) is canonical. "Conflict" in rule C4 was plain English, not the `conflict` code. | App. C rule C4 |
 | C12 | §13.1.1 requires `cursor_expired` and `client_upgrade_required`, which were missing from D.2 (QA OQ-3) | Added to D.2: `cursor_expired` 410, not retryable (full resync); `client_upgrade_required` 426, not retryable (body carries the minimum compatible version). | D.2 |
 | C13 | §1.4 requires every policy to have a safe range, but most policies give only a default (QA OQ-6) | The ranges below are normative. Policies added later without a spec range get their range recorded here when their milestone contract is frozen. | §1.4 |
+| C14 | §6.4/§6.6 say "global authorization epoch" while revocation records carry a "tenant authorization epoch" (QA M2-R20) | The epoch is the pair (deployment epoch, tenant epoch), compared lexicographically. Restore/recovery increments the deployment epoch; schema changes, projection rebuilds and policy tightening increment the tenant epoch. Regression of either component makes a consumer stale. | §6.6 |
 
 ## C11–C13 approval
 
@@ -48,6 +49,42 @@ Approved by the project owner on 2026-11-24 (M0 gate follow-up, owner form). C11
 | Sign-in rate limit per source (IPv4 /32, IPv6 /64) | 30 / min | 5–1000 / min | M1 contract rev 11 (owner 2026-11-26) |
 | Sign-in rate limit per account | 10 / min | 3–100 / min | M1 contract rev 11 (owner 2026-11-26) |
 | Sign-in rate limit per tenant | 600 / min | 60–100,000 / min | M1 contract rev 11 (owner 2026-11-26) |
+| Trash retention | 30 d | 1–3650 d | §4.4 default; M2 contract §15 (owner 2026-11-27) |
+| Journal shards per tenant J | 64 | 1–4096 | §19.1 default; M2 contract §15 (owner 2026-11-27) |
+| Journal shard split trigger: lock-wait p99 / window | 5 ms / 5 min | fixed | §19.1 |
+| Journal shard mutation-rate budget (split trigger) | 2,000 /s per shard | 100–100,000 /s | M2 contract §15 (owner 2026-11-27) |
+| Paused-shard write wait | 2 s | 0.1–10 s | M2 contract §15 (owner 2026-11-27) |
+| Listing bucketing threshold | 100,000 entries | 1,000–10,000,000 | §19.3 default; M2 contract §15 (owner 2026-11-27) |
+| Listing buckets B (above threshold) | 64 | 2–1024 | M2 contract §15 (owner 2026-11-27) |
+| Listing cursor lifetime | 1 h | 5 min–24 h | M2 contract §15 (owner 2026-11-27) |
+| Listing page size (max) / page scan budget | 200 / 4,096 rows | fixed | M2 contract §15 (owner 2026-11-27) |
+| Consistency context lifetime | 600 s | 60–3600 s | M2 contract §15 (owner 2026-11-27) |
+| Consistency context max encoded size | 2 KiB | fixed | M2 contract §15 (owner 2026-11-27) |
+| Decision ticket lifetime | 60 s | 5–300 s | M2 contract §15 (owner 2026-11-27) |
+| ADS wait budget for an unsatisfied vector | 1,000 ms | 0–10,000 ms | M2 contract §15 (owner 2026-11-27) |
+| ADS rows per check | 2,048 | 256–65,536 | M2 contract §15 (owner 2026-11-27) |
+| batch_check items / lookup page / lookup scanned rows | 1,000 / 200 / 4,096 | fixed | M2 contract §15 (owner 2026-11-27) |
+| Write authorization max age | 2,000 ms | 500–5,000 ms | M2 contract §15 (owner 2026-11-27) |
+| Watermark heartbeat interval | 250 ms | 50–500 ms | §6.4 (≤ 500 ms); M2 contract §15 (owner 2026-11-27) |
+| Heartbeat changed tenants per heartbeat | 1,000 | fixed | M2 contract §15 (owner 2026-11-27) |
+| Consumer feed poll interval | 100 ms | 10–250 ms | M2 contract §15 (owner 2026-11-27) |
+| Decision cache TTL (Valkey) | 60 s | 1–300 s | M2 contract §15 (owner 2026-11-27) |
+| External sharing | disabled | disabled / requires_approval / allowed | §6.5; M2 contract §15 (owner 2026-11-27) |
+| Guest domains allowlist | empty (any) | ≤ 100 domains | M2 contract §15 (owner 2026-11-27) |
+| Guest invitation GC | 30 d | 1–365 d | M2 contract §15 (owner 2026-11-27) |
+| Guest personal space | off (0) | 0–1 | M2 contract §15 (owner 2026-11-27) |
+| Link sharing (max audience) | tenant | disabled / tenant / anyone | §5.1; M2 contract §15 (owner 2026-11-27) |
+| Link-resolve rate limit per link / per source | 10 / min, 60 / min | 3–100 / min, 10–1000 / min | M2 contract §15 (owner 2026-11-27) |
+| Link password Argon2id | m = 64 MiB, t = 3, p = 1 | fixed | M2 contract §15 (owner 2026-11-27) |
+| Concurrent link-password verifications per node | 4 | 1–64 | M2 contract §15 (owner 2026-11-27) |
+| Members create shared spaces | on (1) | 0–1 | M2 contract §15 (owner 2026-11-27) |
+| Cross-space moves allowed | on (1) | 0–1 | §4.3; M2 contract §15 (owner 2026-11-27) |
+| Explicit purge allowed | on (1) | 0–1 | M2 contract §15 (owner 2026-11-27) |
+| Batch move size (max) | 10,000 | fixed | M2 contract §15 (owner 2026-11-27) |
+
+## C14 and M2 C13 additions approval
+
+Approved by the project owner on 2026-11-27 (M2 contract owner form, OP-4 and OP-6). C14 is applied to the spec, which is now v2.4.3. The M2 rows above were added to the C13 table.
 
 ## Process for future errata
 

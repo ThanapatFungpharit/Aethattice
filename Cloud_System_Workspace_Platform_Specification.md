@@ -1,6 +1,6 @@
 # Cloud System — Workspace Platform Specification
 
-- Version: 2.4.2 (v2.4 plus approved errata C1–C13, recorded in docs/SPEC_ERRATA.md)
+- Version: 2.4.3 (v2.4 plus approved errata C1–C14, recorded in docs/SPEC_ERRATA.md)
 - Status: Normative architecture specification and source of truth for implementation
 - Part 1 of 4: sections 1–9 (platform, resources, identity, authorization, applications, data, integration).
 - Part 2: sections 10–16 (collaboration, events, search, sync, UI, security, reference applications).
@@ -425,7 +425,7 @@ Authorization uses a single Authorization Decision Service (ADS) backed by the a
 
 ### 6.6 Revocation
 
-Revocation is a control-plane protocol with a single authoritative sequence per tenant and a monotonically increasing global authorization epoch. Feed delivery, application, and actual denial are separately measured.
+Revocation is a control-plane protocol with a single authoritative sequence per tenant and a monotonically increasing global authorization epoch. The authorization epoch is the pair (deployment epoch, tenant epoch), compared lexicographically: a deployment-wide event such as restore or recovery increments the deployment epoch, which outranks every tenant epoch; tenant-scoped events increment the tenant epoch. A consumer seeing either component regress is stale. Feed delivery, application, and actual denial are separately measured.
 
 - Authoritative revocation is committed in the domain that owns the changed fact: resources for resource ACLs, moves, inheritance breaks and resource generations; identity for sessions, user status and group membership; plugins for capability grants and plugin lifecycle. The same local transaction writes an outbox event. The authz service consumes those events and assigns an ordered revocation sequence. No revocation is considered propagated merely because the outbox event was emitted.
 - Revocation records identify the affected principal/session/group or resource subtree, the source domain and position, the new ACL/membership/resource generation, tenant authorization epoch and event ID. Subtree revocation is represented by an ancestor generation/tombstone, not by enumerating descendants.

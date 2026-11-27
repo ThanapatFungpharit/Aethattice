@@ -1,4 +1,4 @@
-# M1 Contracts: Identity (FROZEN rev 16)
+# M1 Contracts: Identity (FROZEN rev 17)
 
 - Status: **frozen for M1**, revision 3 (owner approval 2026-11-24, after the M0 gate passed and QA reviewed rev 1). Changes require Team Leader approval and a changelog entry at the bottom of this file.
 - Spec: §5 (all), §3.5, §6.8, §15.4, §21.3, App. A, D, E, J.4. Errata: C8, C11, C13 (spec v2.4.2).
@@ -368,3 +368,4 @@ These ranges were not in the spec. The owner approved them on 2026-11-24 togethe
 - 2026-11-26 rev 15 addendum (TL, e2e decoder audit): `me/sessions` `last_seen_at` and `user_agent` are nullable.
 - 2026-11-26 rev 16 (TL, backend proposals): how rev 15 replay is implemented (re-signing sealed claims, tombstoning expired payloads, principals for pre-authentication starts).
 - 2026-11-26 rev 16 addendum (TL, backend P4): a logout with the same `Idempotency-Key` replays its `204` after the session is revoked; no other route is exempt from the rev 14 order.
+- 2026-11-27 rev 17 (M2 contract rev 3 §17): access-token claim `av` = the authorization epoch at issuance (erratum C14 pair, encoded `[deployment, tenant]`), used by the ADS as a minimum epoch; link access tokens (`typ: link+jwt`, separate KMS key `link-token`, claims `lnk`, `scp`, `act`, plus `sid`/`sgen` for tenant-audience links; `at+jwt` verifiers reject them and vice versa); new identity events `identity.setup_link.completed`, `identity.tenant.policy_changed`, `identity.user.enabled`; expand migration `users_display_name_idx`; §0 is superseded by the M2 HTTP admin API (M2 §12), which is authorized by the relationship model; guest invitations and resend use the `Notifier` and are never returned in API responses (M2 §8.2).
