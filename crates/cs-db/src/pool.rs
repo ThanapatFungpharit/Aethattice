@@ -101,7 +101,8 @@ impl RetryPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Isolation {
     ReadCommitted,
-    /// Read-only snapshot for journal reads (§19.2).
+    /// Read-only snapshot for journal reads (§19.2), ADS evaluation and rebuild snapshots
+    /// (M0 rev 7).
     RepeatableReadReadOnly,
 }
 
@@ -314,7 +315,21 @@ impl DomainPool {
         self.run(Isolation::ReadCommitted, f).await
     }
 
-    /// REPEATABLE READ, READ ONLY snapshot. For journal reads only (§19.2); writes fail.
+    /// REPEATABLE READ, READ ONLY snapshot for authorization evaluation (M0 rev 7 §5: ADS
+    /// evaluation, M2 contract §6.2 step 2) and projection-rebuild snapshots (M2 §6.1 `[R13]`).
+    ///
+    /// Same isolation, retry and closure rules as [`DomainPool::read_snapshot`]: one consistent
+    /// read snapshot, writes fail, no network calls inside the closure.
+    pub async fn evaluation_snapshot<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        T: Send,
+        F: for<'c> Fn(&'c mut DomainTx) -> TxFuture<'c, T> + Send + Sync,
+    {
+        self.run(Isolation::RepeatableReadReadOnly, f).await
+    }
+
+    /// REPEATABLE READ, READ ONLY snapshot. For journal reads (§19.2); writes fail. ADS
+    /// evaluation and rebuild snapshots use [`DomainPool::evaluation_snapshot`] (M0 rev 7).
     pub async fn read_snapshot<T, F>(&self, f: F) -> Result<T, DbError>
     where
         T: Send,

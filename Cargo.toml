@@ -53,6 +53,8 @@ uuid = { version = "1.29.2", default-features = false, features = ["std", "serde
 zeroize = { version = "1.9.1", features = ["derive"] }
 serde_jcs = "0.2.0"
 sha2 = "0.11.1"
+# HMAC-SHA256 cursor helper (M0 rev 7 §17 (c)); RustCrypto, digest 0.11 line like sha2 0.11.
+hmac = "0.13.0"
 cs-identity-wire = { path = "crates/cs-identity-wire" }
 # OPAQUE (M1 contract rev 5 §2.1): opaque-ke 4.0.1 (RFC 9807) with argon2 0.5. opaque-ke 4 is
 # built on the digest 0.10 ecosystem, so its SHA-512 comes from sha2 0.10.

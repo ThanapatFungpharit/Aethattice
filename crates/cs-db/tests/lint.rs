@@ -66,7 +66,7 @@ fn non_test_part(text: &str) -> &str {
 /// Return the text of the argument list of each `.transaction(` / `.read_snapshot(` call.
 fn transaction_args(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for needle in [".transaction(", ".read_snapshot("] {
+    for needle in [".transaction(", ".read_snapshot(", ".evaluation_snapshot("] {
         let mut from = 0;
         while let Some(i) = text[from..].find(needle) {
             let start = from + i + needle.len();

@@ -216,6 +216,17 @@ typed_id!(/// Event identifier (UUIDv7).
 typed_id!(/// Request identifier (UUIDv7), carried in `X-Request-Id` and problem bodies.
     RequestId, Some(7), new_v7);
 
+// M2 authz identifiers (M2 contract §1, M0 rev 7 §17 (d)); one contiguous block.
+typed_id!(/// Permission schema identifier (UUIDv7, M2 contract §2).
+    SchemaId, Some(7), new_v7);
+typed_id!(/// Decision ticket identifier (UUIDv7, M2 contract §6.4).
+    TicketId, Some(7), new_v7);
+typed_id!(/// Snapshot handle identifier (UUIDv7, M2 contract §6.3).
+    HandleId, Some(7), new_v7);
+typed_id!(/// Watermark heartbeat publisher identifier (UUIDv7, M2 contract §6.6).
+    HeartbeatPublisherId, Some(7), new_v7);
+// End of M2 authz identifiers.
+
 #[cfg(test)]
 mod tests {
     use super::*;

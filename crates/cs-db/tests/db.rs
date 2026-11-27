@@ -315,6 +315,36 @@ async fn isolation_levels() {
         "25006",
         "read-only snapshot must refuse writes"
     );
+    // M0 rev 7: the evaluation snapshot (ADS, rebuild) is the same read-only REPEATABLE READ.
+    let (level, ro): (String, String) = pool
+        .evaluation_snapshot(|tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_as(
+                    "SELECT current_setting('transaction_isolation'), current_setting('transaction_read_only')",
+                )
+                .fetch_one(tx.conn())
+                .await?)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!((level.as_str(), ro.as_str()), ("repeatable read", "on"));
+    let err = pool
+        .evaluation_snapshot(|tx| {
+            Box::pin(async move {
+                sqlx::query("INSERT INTO outbox_counters VALUES ('00000000-0000-0000-0000-000000000000', 998, 1)")
+                    .execute(tx.conn())
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        sqlstate(&err),
+        "25006",
+        "evaluation snapshot must refuse writes"
+    );
     t.cleanup().await;
 }
 
