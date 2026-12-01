@@ -631,7 +631,7 @@ async fn consistency_tokens_fences_and_stale_node() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     // Up to 4 tokens are merged; a fifth is refused.
-    let four = vec![ctx.as_str(); 4].join(",");
+    let four = [ctx.as_str(); 4].join(",");
     let r = env
         .call(
             Method::GET,
@@ -642,7 +642,7 @@ async fn consistency_tokens_fences_and_stale_node() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK);
-    let five = vec![ctx.as_str(); 5].join(",");
+    let five = [ctx.as_str(); 5].join(",");
     let r = env
         .call(
             Method::GET,
