@@ -262,6 +262,7 @@ const IDENTITY_NO_EFFECT: &[&str] = &[
     "identity.group.renamed",
     "identity.group.deleted",
     "identity.invitation.issued",
+    "identity.guest.invited",
 ];
 
 fn classify_resources(r: &OutboxRecord) -> Result<Event, String> {

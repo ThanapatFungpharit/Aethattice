@@ -77,7 +77,7 @@ impl TenantState {
         }
     }
 
-    fn parse(s: &str) -> Result<Self, DbError> {
+    pub(crate) fn parse(s: &str) -> Result<Self, DbError> {
         match s {
             "active" => Ok(TenantState::Active),
             "suspended" => Ok(TenantState::Suspended),
@@ -104,7 +104,7 @@ impl UserStatus {
         }
     }
 
-    fn parse(s: &str) -> Result<Self, DbError> {
+    pub(crate) fn parse(s: &str) -> Result<Self, DbError> {
         match s {
             "invited" => Ok(UserStatus::Invited),
             "active" => Ok(UserStatus::Active),
@@ -129,7 +129,7 @@ impl UserKind {
         }
     }
 
-    fn parse(s: &str) -> Result<Self, DbError> {
+    pub(crate) fn parse(s: &str) -> Result<Self, DbError> {
         match s {
             "member" => Ok(UserKind::Member),
             "guest" => Ok(UserKind::Guest),
@@ -278,7 +278,7 @@ struct SetupLinkIssued<'a> {
 
 // ----- error helpers -----
 
-fn app(code: ErrorCode, detail: impl Into<String>) -> DbError {
+pub(crate) fn app(code: ErrorCode, detail: impl Into<String>) -> DbError {
     DbError::app(Error::new(code).with_detail(detail))
 }
 
@@ -308,13 +308,13 @@ fn complexity(detail: impl Into<String>) -> DbError {
     )
 }
 
-fn is_unique_violation(e: &DbError) -> bool {
+pub(crate) fn is_unique_violation(e: &DbError) -> bool {
     e.sqlstate().as_deref() == Some("23505")
 }
 
 /// Validate a display name (tenant, group or user display name): 1–200 characters, no control
 /// characters, no leading or trailing whitespace.
-fn valid_name(field: &str, s: &str) -> AdminResult<()> {
+pub(crate) fn valid_name(field: &str, s: &str) -> AdminResult<()> {
     let n = s.chars().count();
     if n == 0 || n > 200 || s.chars().any(char::is_control) || s.trim() != s {
         return Err(Error::new(ErrorCode::InvalidRequest)
@@ -336,7 +336,10 @@ fn ids<T>(r: Result<T, cs_common::id::IdError>) -> Result<T, DbError> {
 }
 
 /// Tenant must exist and be active. Takes a share lock so a concurrent state change waits.
-async fn require_active_tenant(tx: &mut DomainTx, tenant: TenantId) -> Result<(), DbError> {
+pub(crate) async fn require_active_tenant(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+) -> Result<(), DbError> {
     let state: Option<String> =
         sqlx::query_scalar("SELECT state FROM tenants WHERE tenant_id = $1 FOR SHARE")
             .bind(tenant.as_uuid())
@@ -350,7 +353,10 @@ async fn require_active_tenant(tx: &mut DomainTx, tenant: TenantId) -> Result<()
 }
 
 /// Serialize the tenant's membership writes (see module docs) and check the tenant is active.
-async fn lock_tenant_membership(tx: &mut DomainTx, tenant: TenantId) -> Result<(), DbError> {
+pub(crate) async fn lock_tenant_membership(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+) -> Result<(), DbError> {
     let state: Option<String> = sqlx::query_scalar(
         "UPDATE tenants SET group_epoch = group_epoch + 1 WHERE tenant_id = $1 RETURNING state",
     )
@@ -364,7 +370,7 @@ async fn lock_tenant_membership(tx: &mut DomainTx, tenant: TenantId) -> Result<(
     }
 }
 
-async fn group_version(
+pub(crate) async fn group_version(
     tx: &mut DomainTx,
     tenant: TenantId,
     group: GroupId,
@@ -620,6 +626,15 @@ impl IdentityAdmin {
     pub fn with_group_limits(mut self, limits: GroupLimits) -> Self {
         self.limits = limits;
         self
+    }
+
+    pub(crate) fn pool(&self) -> &DomainPool {
+        &self.pool
+    }
+
+    /// Setup and invitation link lifetime (policy `setup_link_lifetime_secs`).
+    pub fn setup_link_lifetime_secs(&self) -> i64 {
+        self.setup_link_lifetime_secs
     }
 
     pub fn group_limits(&self) -> GroupLimits {

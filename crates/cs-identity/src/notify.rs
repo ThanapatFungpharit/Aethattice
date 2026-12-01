@@ -36,11 +36,30 @@ use lettre::transport::smtp::extension::ClientId;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use tokio::sync::{Semaphore, mpsc};
 
-/// Delivery of recovery links.
+/// Delivery of recovery links and invitations.
 #[async_trait]
 pub trait Notifier: Send + Sync {
     /// Send the email recovery link token (an `rt1` token) to the verified address.
     async fn recovery_link(&self, to: &str, token: &Secret<String>) -> Result<(), Error>;
+
+    /// (M2 §8.2, §12) Send an invitation link (an `rt1` token of the `invitations` table) to
+    /// the invited address. Same delivery rules as recovery links (best effort, never through
+    /// the outbox, the API or a log). Notifiers that cannot deliver invitations drop them with
+    /// a warning that carries no secret.
+    async fn invitation_link(&self, _to: &str, _token: &Secret<String>) -> Result<(), Error> {
+        tracing::warn!(
+            "this notifier does not deliver invitations: an invitation link was not delivered"
+        );
+        Ok(())
+    }
+}
+
+/// The invitation link the invitee opens (M2 §8.2): `https://<deployment domain>/#/invite/<token>`.
+pub fn invitation_url(deployment_domain: &str, token: &Secret<String>) -> String {
+    format!(
+        "https://{deployment_domain}/#/invite/{}",
+        token.expose_secret()
+    )
 }
 
 /// The link the user opens (rev 13): `https://<deployment domain>/#/recover/<token>`.
@@ -100,6 +119,11 @@ impl Notifier for Discard {
         tracing::warn!("no notifier configured: an email recovery link was not delivered");
         Ok(())
     }
+
+    async fn invitation_link(&self, _to: &str, _token: &Secret<String>) -> Result<(), Error> {
+        tracing::warn!("no notifier configured: an invitation link was not delivered");
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -115,6 +139,7 @@ const CONCURRENCY: usize = 4;
 /// Timeout of each SMTP command.
 const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
 const SUBJECT: &str = "Account recovery request";
+const INVITATION_SUBJECT: &str = "You have been invited";
 
 /// Classified SMTP failure; carries nothing from the message or the server text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,9 +216,18 @@ impl RetryPolicy {
     }
 }
 
+/// What a queued message carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MailKind {
+    #[default]
+    Recovery,
+    Invitation,
+}
+
 pub(crate) struct Job {
     to: String,
     token: Secret<String>,
+    kind: MailKind,
 }
 
 struct Shared {
@@ -299,10 +333,11 @@ impl SmtpRelay {
 
     /// Put the link on the queue; never waits. A full queue drops it (counted, still `Ok`, so
     /// the API answer stays the identical `202`).
-    fn enqueue(&self, to: &str, token: &Secret<String>) -> Result<(), Box<Error>> {
+    fn enqueue(&self, to: &str, token: &Secret<String>, kind: MailKind) -> Result<(), Box<Error>> {
         let job = Job {
             to: to.to_owned(),
             token: token.clone(),
+            kind,
         };
         match self.queue.try_send(job) {
             Ok(()) => Ok(()),
@@ -328,7 +363,12 @@ impl SmtpRelay {
 #[async_trait]
 impl Notifier for SmtpRelay {
     async fn recovery_link(&self, to: &str, token: &Secret<String>) -> Result<(), Error> {
-        self.enqueue(to, token).map_err(|e| *e)
+        self.enqueue(to, token, MailKind::Recovery).map_err(|e| *e)
+    }
+
+    async fn invitation_link(&self, to: &str, token: &Secret<String>) -> Result<(), Error> {
+        self.enqueue(to, token, MailKind::Invitation)
+            .map_err(|e| *e)
     }
 }
 
@@ -356,18 +396,32 @@ async fn deliver(shared: &Shared, job: Job) -> u32 {
         );
         return 0;
     };
-    let body = format!(
-        "Someone asked to recover your account. If it was you, open this link to continue:\n\n\
-         {}\n\n\
-         If it was not you, sign in and cancel the request under Security. Your account stays \
-         usable and your password is unchanged until a recovery completes.\n",
-        recovery_url(&shared.domain, &job.token)
-    );
+    let (subject, body) = match job.kind {
+        MailKind::Recovery => (
+            SUBJECT,
+            format!(
+                "Someone asked to recover your account. If it was you, open this link to continue:\n\n\
+                 {}\n\n\
+                 If it was not you, sign in and cancel the request under Security. Your account stays \
+                 usable and your password is unchanged until a recovery completes.\n",
+                recovery_url(&shared.domain, &job.token)
+            ),
+        ),
+        MailKind::Invitation => (
+            INVITATION_SUBJECT,
+            format!(
+                "You have been invited to a workspace. Open this link to set up your account:\n\n\
+                 {}\n\n\
+                 If you did not expect this invitation, you can ignore this message.\n",
+                invitation_url(&shared.domain, &job.token)
+            ),
+        ),
+    };
     for attempt in 1..=shared.retry.attempts {
         let msg = Message::builder()
             .from(shared.from.clone())
             .to(to.clone())
-            .subject(SUBJECT)
+            .subject(subject)
             .header(ContentType::TEXT_PLAIN)
             // lettre picks the transfer encoding (quoted-printable for the long link line).
             .body(body.clone());
@@ -473,6 +527,24 @@ impl Notifier for DevLogSink {
             .and_then(|()| out.flush())
             .map_err(Error::internal)
     }
+
+    async fn invitation_link(&self, to: &str, token: &Secret<String>) -> Result<(), Error> {
+        let to: String = to
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect();
+        let line = format!(
+            "{DEV_PREFIX} invitation link for {to}: {}\n",
+            invitation_url(&self.domain, token)
+        );
+        let mut out = self
+            .out
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal).with_detail("dev sink poisoned"))?;
+        out.write_all(line.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(Error::internal)
+    }
 }
 
 #[cfg(test)]
@@ -564,6 +636,7 @@ mod tests {
         Job {
             to: ADDR.into(),
             token: Secret::new(TOKEN.to_owned()),
+            kind: MailKind::Recovery,
         }
     }
 
@@ -695,9 +768,9 @@ mod tests {
         let rec = Drops::default();
         let t = Secret::new(TOKEN.to_owned());
         metrics::with_local_recorder(&rec, || {
-            assert!(relay.enqueue(ADDR, &t).is_ok());
-            assert!(relay.enqueue(ADDR, &t).is_ok());
-            assert!(relay.enqueue(ADDR, &t).is_ok());
+            assert!(relay.enqueue(ADDR, &t, MailKind::Recovery).is_ok());
+            assert!(relay.enqueue(ADDR, &t, MailKind::Recovery).is_ok());
+            assert!(relay.enqueue(ADDR, &t, MailKind::Recovery).is_ok());
         });
         assert_eq!(rec.0.load(Ordering::SeqCst), 2);
         assert!(rx.try_recv().is_ok());
@@ -722,12 +795,13 @@ mod tests {
         let bad = Job {
             to: format!("not an address {TOKEN}"),
             token: Secret::new(TOKEN.to_owned()),
+            kind: MailKind::Invitation,
         };
         deliver(&shared(Fake::new(0, false)), bad).await;
         let (relay, _rx) = SmtpRelay::unstarted(1);
         let t = Secret::new(TOKEN.to_owned());
-        relay.enqueue(ADDR, &t).unwrap();
-        relay.enqueue(ADDR, &t).unwrap();
+        relay.enqueue(ADDR, &t, MailKind::Recovery).unwrap();
+        relay.enqueue(ADDR, &t, MailKind::Recovery).unwrap();
         Discard.recovery_link(ADDR, &t).await.unwrap();
         let text = buf.text();
         assert!(text.contains("\"attempt\":5"), "{text}");

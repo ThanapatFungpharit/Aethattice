@@ -43,6 +43,9 @@ pub const PROJECTION_REBUILDING: &str = "projection_rebuilding";
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// `retry_after_ms` suggested with `projection_behind` / `projection_rebuilding` (design).
 const RETRY_AFTER_MS: u64 = 500;
+/// Guest directory filter bounds (§10, design).
+pub const GUEST_FILTER_MAX_RESOURCES: i64 = 1_000;
+pub const GUEST_FILTER_MAX_SUBJECTS: i64 = 4_096;
 /// Outbox partitions per tenant (M0 §5.2, P = 16).
 const SOURCE_PARTITIONS: i32 = cs_db::outbox::OUTBOX_PARTITIONS as i32;
 
@@ -658,6 +661,74 @@ impl Ads {
                     }
                 }
                 Ok(None)
+            })
+        });
+        self.run_at(tenant, &req, &principal.subject(), aud, work)
+            .await
+    }
+
+    /// The guest directory filter (§10): users and groups that appear as subjects on the
+    /// resources shared with `user` directly or through its groups (live, unexpired grants),
+    /// evaluated in the authz projection at the request's requirement. Bounded: at most
+    /// [`GUEST_FILTER_MAX_RESOURCES`] resources and [`GUEST_FILTER_MAX_SUBJECTS`] subjects;
+    /// subjects only on descendants of shared containers are not included (design).
+    pub async fn guest_visible_subjects(
+        &self,
+        tenant: TenantId,
+        user: cs_common::id::UserId,
+        consistency: Consistency<'_>,
+        aud: &str,
+    ) -> Result<(Vec<Uuid>, Vec<Uuid>), Error> {
+        let req = self.requirement(tenant, consistency).await?;
+        let principal = Principal::User(user);
+        let work: Work<(Vec<Uuid>, Vec<Uuid>)> = Arc::new(move |tx, st| {
+            Box::pin(async move {
+                let t = *st.tenant.as_uuid();
+                let groups: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT group_id FROM proj_group_closure WHERE tenant_id = $1 AND principal_id = $2 LIMIT 1000",
+                )
+                .bind(t)
+                .bind(user.as_uuid())
+                .fetch_all(tx.conn())
+                .await?;
+                let resources: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT DISTINCT i.resource_id FROM proj_subject_index i \
+                     JOIN proj_resources r ON r.tenant_id = i.tenant_id AND r.resource_id = i.resource_id \
+                     WHERE i.tenant_id = $1 AND ((i.subject_kind = 'user' AND i.subject_id = $2) \
+                       OR (i.subject_kind = 'group' AND i.subject_id = ANY($3))) \
+                       AND (i.expires_at IS NULL OR i.expires_at > now()) AND r.state = 'active' \
+                     LIMIT $4",
+                )
+                .bind(t)
+                .bind(user.as_uuid())
+                .bind(&groups)
+                .bind(GUEST_FILTER_MAX_RESOURCES)
+                .fetch_all(tx.conn())
+                .await?;
+                let subjects: Vec<(String, Uuid)> = sqlx::query_as(
+                    "SELECT DISTINCT subject_kind, subject_id FROM proj_tuples \
+                     WHERE tenant_id = $1 AND resource_id = ANY($2) AND subject_kind IN ('user', 'group') \
+                       AND (expires_at IS NULL OR expires_at > now()) LIMIT $3",
+                )
+                .bind(t)
+                .bind(&resources)
+                .bind(GUEST_FILTER_MAX_SUBJECTS)
+                .fetch_all(tx.conn())
+                .await?;
+                let mut users = vec![*user.as_uuid()];
+                let mut gs = groups;
+                for (k, id) in subjects {
+                    if k == "user" {
+                        users.push(id);
+                    } else {
+                        gs.push(id);
+                    }
+                }
+                users.sort();
+                users.dedup();
+                gs.sort();
+                gs.dedup();
+                Ok((users, gs))
             })
         });
         self.run_at(tenant, &req, &principal.subject(), aud, work)
