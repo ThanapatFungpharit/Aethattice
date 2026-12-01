@@ -1,4 +1,4 @@
-# M2 Contracts: Resources and Authorization (FROZEN rev 11)
+# M2 Contracts: Resources and Authorization (FROZEN rev 12)
 
 - Status: **frozen for M2**, revision 4 (owner decisions 2026-11-27 after QA review of rev 1; rev 4 changes OP-5). Rev 2 resolved QA review M2-R1 … M2-R22, each tagged `[Rn]`; rev 3 records the owner decisions OP-1 … OP-8 (§0.2), tagged `[OP-n]`. Changes require Team Leader approval and a changelog entry at the bottom of this file.
 - Spec: v2.4.3 (errata C1–C14). §2.6, §3.4, §4 (4.1–4.4, 4.6), §5.1 (guests), §5.5 (`av`), §5.7, §6 (6.1–6.6, 6.8; 6.7 only the ancestry-handle format), §13.1.1 (cursor fields reused), §14.1–14.3, §15.2, §18, §19.1, §19.3, App. B (B-12), C, D, E, F.1, H.2, H.5, I.2, L.5, L.6.
@@ -586,3 +586,9 @@ Plus: log-scan for link tokens, link passwords, invitation links, cursors' HMAC 
   - **(4) Policy tightening:** only `link_sharing` and `members_create_shared_spaces` count as tightening; `external_sharing` governs new shares only (§6.5).
   - **(5) Tenant policy storage:** slice B4 defines the storage format in the identity domain and makes the projection rebuild re-read it. Until then, a rebuild keeps `proj_tenant_policies` unchanged.
 - 2026-12-01 rev 11 (TL, B3 merge): `cluster_id` is required outside `--dev` whenever the authz domain is configured, on the authz, resources and identity domains: the domains whose positions enter vectors. Deployments without the authz domain, such as the M1 identity-only configurations, produce no vectors and need none. This narrows rev 10 (1) without weakening it.
+- 2026-12-01 rev 12 (TL rulings on slice B4a questions):
+  - **(1) Purge re-authorization (bug in rev 6 (7)):** once the purge root is `purging`, the ADS no longer grants on it, so batches after the first stopped. The per-batch re-authorization now evaluates `delete` on the root with lifecycle visibility ignored. This is authorization only: lifecycle and lock checks stay in the purge transaction. It is a dedicated ADS entry point used only by the purge executor. Slice B4b fixes it, with a test for a subtree of more than 100 items.
+  - **(2) Routes and JSON shapes:** as frozen in `docs/contracts/openapi/m2.yaml`, which is now part of this contract. Changes go through the TL like any contract change.
+  - **(3) Owner relations:** `authz.type.registered` carries the type's relation names, and `type_mirror.relations` stores them, so the resources domain knows which types have an `owner` relation.
+  - **(4) Idempotent replays:** a replayed mutation returns the original status and body. Its consistency token is re-signed from the stored positions, so the signature and `iat` differ while the vector, epoch and affected list are identical. D.3 "returns the original result" is read semantically for signed tokens, because signing cannot happen inside the transaction.
+  - **(5) Idempotency of creation and batchMove:** it rests on the saga idempotency key and the derived operation ID.
