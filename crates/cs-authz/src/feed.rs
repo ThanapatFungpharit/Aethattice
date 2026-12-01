@@ -43,10 +43,13 @@ pub enum RecordKind {
     TenantPolicy,
     /// Authorization epoch increment ([R20]).
     Epoch,
+    /// A tenant projection rebuild started ([R13]): every decision cached for the tenant
+    /// becomes unusable (the ADS answers `projection_rebuilding` until the rebuild ends).
+    Rebuild,
 }
 
 impl RecordKind {
-    pub const ALL: [RecordKind; 7] = [
+    pub const ALL: [RecordKind; 8] = [
         RecordKind::Principal,
         RecordKind::Session,
         RecordKind::Group,
@@ -54,6 +57,7 @@ impl RecordKind {
         RecordKind::Link,
         RecordKind::TenantPolicy,
         RecordKind::Epoch,
+        RecordKind::Rebuild,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -65,6 +69,7 @@ impl RecordKind {
             RecordKind::Link => "link",
             RecordKind::TenantPolicy => "tenant_policy",
             RecordKind::Epoch => "epoch",
+            RecordKind::Rebuild => "rebuild",
         }
     }
 }

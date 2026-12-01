@@ -28,6 +28,8 @@ zeroize.workspace = true
 cs-db = { workspace = true, features = ["testing"] }
 cs-identity.workspace = true
 cs-resources.workspace = true
+serde.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 
 [lints]

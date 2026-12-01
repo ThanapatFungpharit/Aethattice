@@ -524,8 +524,10 @@ impl Projector {
     async fn take_lease(&self, tid: Uuid) -> Result<bool, Error> {
         let me = self.worker_id;
         let lease_ms = i64::try_from(self.cfg.rebuild_lease.as_millis()).unwrap_or(60_000);
+        let signer = self.signer.clone();
         self.authz
             .transaction(move |tx| {
+                let signer = signer.clone();
                 Box::pin(async move {
                     let n = sqlx::query(
                         "INSERT INTO tenant_epochs (tenant_id, epoch, state, version, rebuild_owner, rebuild_lease_until) \
@@ -541,6 +543,25 @@ impl Projector {
                     .execute(tx.conn())
                     .await?
                     .rows_affected();
+                    if n == 1 {
+                        // Cached decisions of the tenant become unusable on every node.
+                        let tenant =
+                            TenantId::from_uuid(tid).map_err(|e| DbError::Invalid(e.to_string()))?;
+                        feed::append(
+                            tx,
+                            &signer,
+                            tenant,
+                            &RecordSpec {
+                                kind: RecordKind::Rebuild,
+                                affected: Affected::tenant(tid),
+                                new_generation_or_version: None,
+                                event_id: None,
+                                source: None,
+                                source_created_at_us: None,
+                            },
+                        )
+                        .await?;
+                    }
                     Ok(n == 1)
                 })
             })
@@ -620,7 +641,9 @@ impl Projector {
                     for l in &rows {
                         sqlx::query(
                             "INSERT INTO proj_link_shares (tenant_id, link_share_id, resource_id, audience, state, expires_at, version) \
-                             VALUES ($1, $2, $3, $4, $5, CASE WHEN $6::bigint IS NULL THEN NULL ELSE to_timestamp($6::bigint / 1000000.0) END, $7)",
+                             VALUES ($1, $2, $3, $4, $5, CASE WHEN $6::bigint IS NULL THEN NULL ELSE to_timestamp($6::bigint / 1000000.0) END, $7) \
+                             ON CONFLICT (tenant_id, link_share_id) DO UPDATE SET resource_id = EXCLUDED.resource_id, \
+                               audience = EXCLUDED.audience, state = EXCLUDED.state, expires_at = EXCLUDED.expires_at, version = EXCLUDED.version",
                         )
                         .bind(tid)
                         .bind(l.0)
@@ -645,7 +668,8 @@ impl Projector {
                     for (u, status, kind) in &rows {
                         sqlx::query(
                             "INSERT INTO proj_principals (tenant_id, principal_id, status, kind, membership_version, version) \
-                             VALUES ($1, $2, $3, $4, 0, 1)",
+                             VALUES ($1, $2, $3, $4, 0, 1) ON CONFLICT (tenant_id, principal_id) \
+                             DO UPDATE SET status = EXCLUDED.status, kind = EXCLUDED.kind",
                         )
                         .bind(tid)
                         .bind(u)
@@ -666,7 +690,7 @@ impl Projector {
                 Box::pin(async move {
                     for (g, k, m) in &rows {
                         sqlx::query(
-                            "INSERT INTO proj_group_edges (tenant_id, group_id, member_kind, member_id) VALUES ($1, $2, $3, $4)",
+                            "INSERT INTO proj_group_edges (tenant_id, group_id, member_kind, member_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
                         )
                         .bind(tid)
                         .bind(g)

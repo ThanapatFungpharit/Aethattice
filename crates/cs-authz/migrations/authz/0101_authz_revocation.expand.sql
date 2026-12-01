@@ -19,7 +19,7 @@ ALTER TABLE tenant_epochs ADD COLUMN IF NOT EXISTS rebuild_lease_until timestamp
 CREATE TABLE IF NOT EXISTS revocation_feed (
   tenant_id         uuid        NOT NULL,
   tenant_seq        bigint      NOT NULL CHECK (tenant_seq >= 1),
-  kind              text        NOT NULL CHECK (kind IN ('principal', 'session', 'group', 'resource', 'link', 'tenant_policy', 'epoch')),
+  kind              text        NOT NULL CHECK (kind IN ('principal', 'session', 'group', 'resource', 'link', 'tenant_policy', 'epoch', 'rebuild')),
   record            bytea       NOT NULL CHECK (octet_length(record) BETWEEN 1 AND 4096),
   source_created_at timestamptz,
   created_at        timestamptz NOT NULL DEFAULT now(),
