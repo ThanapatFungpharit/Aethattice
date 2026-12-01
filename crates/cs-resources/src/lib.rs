@@ -1,6 +1,6 @@
-//! Resources domain: spaces, registry mirror, hierarchy, namespace journal, trash and purge,
-//! resource events (M2 slice B1). Listings, sharing, links, bulk operations, shard split and
-//! re-bucketing arrive with later slices.
+//! Resources domain: spaces, registry mirror, hierarchy, namespace journal with online shard
+//! split, trash and purge, resource events (slice B1); live listings with HMAC cursors, folder
+//! bucketing with online re-bucketing, resumable bulk operations (slice B5).
 //!
 //! Spec: §4, §19.1, App. E, App. F.1. Contract: `docs/contracts/M2-resources-authz.md` §1,
 //! §2.1 (type mirror), §3, §4.1–4.2, §5.1–5.5, §9, §13, §18.
