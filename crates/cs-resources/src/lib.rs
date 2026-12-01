@@ -5,17 +5,22 @@
 //! Spec: §4, §19.1, App. E, App. F.1. Contract: `docs/contracts/M2-resources-authz.md` §1,
 //! §2.1 (type mirror), §3, §4.1–4.2, §5.1–5.5, §9, §13, §18.
 
+pub mod bulk;
 pub mod create;
 pub mod error;
 pub mod events;
 pub mod fence;
 pub mod folder;
 pub mod journal;
+pub mod layout;
+pub mod listing;
 pub mod model;
 pub mod name;
 pub mod policy;
 pub mod purge;
+pub mod routing;
 pub mod service;
+pub mod split;
 pub mod types;
 
 pub use create::{CreateRequest, Created, CreationSaga};

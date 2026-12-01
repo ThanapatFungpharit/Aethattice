@@ -27,7 +27,6 @@ use crate::error::{ResourceError, fail};
 use crate::events::ResourceChange;
 use crate::fence::ResourceFence;
 use crate::folder;
-use crate::journal;
 use crate::model::{Lock, ResourceState, load};
 use crate::service::{
     PURGE_BUCKETS, ResourceService, RowUpdate, TrashTime, WriteCtx, finish, unschedule, update_row,
@@ -305,8 +304,9 @@ impl ResourceService {
         fence: &ResourceFence,
     ) -> Result<OutboxRef, ResourceError> {
         let (fence_c, j) = (Arc::new(fence.clone()), self.policy().journal_shards);
+        let router = self.router().clone();
         self.write(fence, move |tx| {
-            let fence = fence_c.clone();
+            let (fence, router) = (fence_c.clone(), router.clone());
             Box::pin(async move {
                 let r = load(tx, tenant, root, Lock::Update).await?;
                 fence.validate(tx, tenant).await?;
@@ -322,7 +322,7 @@ impl ResourceService {
                     return fail(ResourceError::Locked);
                 }
                 folder::unlink(tx, &r).await?;
-                let pos = journal::allocate(tx, tenant, root, j).await?;
+                let pos = router.allocate(tx, tenant, root, j).await?;
                 let mut u = RowUpdate::from(&r);
                 u.state = ResourceState::Purging;
                 let after = update_row(tx, &r, &u, pos).await?;
@@ -341,7 +341,9 @@ impl ResourceService {
         step: Step,
     ) -> Result<Option<OutboxRef>, ResourceError> {
         let j = self.policy().journal_shards;
+        let router = self.router().clone();
         self.write(&ResourceFence::system(), move |tx| {
+            let router = router.clone();
             Box::pin(async move {
                 let Some(r) = load(tx, tenant, id, Lock::Update).await? else {
                     return Ok(None);
@@ -378,7 +380,7 @@ impl ResourceService {
                     unschedule(tx, &r).await?;
                 }
                 folder::unlink(tx, &r).await?;
-                let pos = journal::allocate(tx, tenant, id, j).await?;
+                let pos = router.allocate(tx, tenant, id, j).await?;
                 let mut u = RowUpdate::from(&r);
                 u.state = to;
                 if step == Step::SystemTrash {

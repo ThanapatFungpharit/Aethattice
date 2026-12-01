@@ -32,6 +32,15 @@ pub struct ResourcesPolicy {
     pub allow_explicit_purge: bool,
     /// `write_auth_max_age_ms` (default 2,000 ms, range 500–5,000 ms).
     pub write_auth_max_age: Duration,
+    /// Listing bucketing threshold in entries (default 100,000, range 1,000–10,000,000).
+    pub listing_bucket_threshold: u64,
+    /// Listing buckets B above the threshold (default 64, range 2–1024).
+    pub listing_buckets: u32,
+    /// Listing cursor lifetime `listing_cursor_ttl_s` (default 1 h, range 5 min–24 h).
+    pub listing_cursor_ttl: Duration,
+    /// Shard mutation-rate budget, the split trigger (default 2,000 mutations/s per shard,
+    /// range 100–100,000).
+    pub shard_mutation_budget: u32,
 }
 
 impl Default for ResourcesPolicy {
@@ -43,6 +52,10 @@ impl Default for ResourcesPolicy {
             allow_cross_space_moves: true,
             allow_explicit_purge: true,
             write_auth_max_age: Duration::from_millis(2000),
+            listing_bucket_threshold: 100_000,
+            listing_buckets: 64,
+            listing_cursor_ttl: Duration::from_secs(3600),
+            shard_mutation_budget: 2000,
         }
     }
 }
@@ -86,6 +99,25 @@ impl ResourcesPolicy {
             500,
             5000,
         )?;
+        check(
+            "listing_bucket_threshold",
+            i64::try_from(self.listing_bucket_threshold).unwrap_or(i64::MAX),
+            1000,
+            10_000_000,
+        )?;
+        check("listing_buckets", i64::from(self.listing_buckets), 2, 1024)?;
+        check(
+            "listing_cursor_ttl_s",
+            i64::try_from(self.listing_cursor_ttl.as_secs()).unwrap_or(i64::MAX),
+            300,
+            86_400,
+        )?;
+        check(
+            "shard_mutation_budget",
+            i64::from(self.shard_mutation_budget),
+            100,
+            100_000,
+        )?;
         Ok(())
     }
 
@@ -128,6 +160,30 @@ mod tests {
             ..Default::default()
         };
         assert!(bad.validate().is_err());
+        for bad in [
+            ResourcesPolicy {
+                listing_bucket_threshold: 999,
+                ..Default::default()
+            },
+            ResourcesPolicy {
+                listing_buckets: 1,
+                ..Default::default()
+            },
+            ResourcesPolicy {
+                listing_buckets: 1025,
+                ..Default::default()
+            },
+            ResourcesPolicy {
+                listing_cursor_ttl: Duration::from_secs(299),
+                ..Default::default()
+            },
+            ResourcesPolicy {
+                shard_mutation_budget: 99,
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
         assert!(
             ResourcesPolicy::new(ResourcesPolicy {
                 journal_shards: 4096,
