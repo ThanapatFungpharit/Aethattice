@@ -486,6 +486,24 @@ impl Default for PoolConfig {
     }
 }
 
+/// Development-only cluster ID used for a domain without `cluster_id` under `--dev`
+/// (M2 contract rev 10). Never valid outside `--dev`; `check-config` labels it.
+pub const DEV_CLUSTER_ID: uuid::Uuid = uuid::Uuid::from_bytes([
+    0xde, 0x70, 0xc1, 0x05, 0x7e, 0x40, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0xde, 0x70,
+]);
+
+/// `[domains.<name>]` as written in the file: [`DomainConfig`] plus the domain's `cluster_id`
+/// (M2 contract rev 10, §18.1: every vector component names its domain's cluster).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDomainConfig {
+    url: Secret<String>,
+    #[serde(default)]
+    pool: PoolConfig,
+    #[serde(default)]
+    cluster_id: Option<uuid::Uuid>,
+}
+
 /// Connection configuration for one domain. Domains never share a handle even when the
 /// URLs point to the same cluster.
 #[derive(Debug, Clone, Deserialize)]
@@ -724,7 +742,7 @@ pub struct LocksConfig {
 struct RawConfig {
     node: NodeConfig,
     #[serde(default)]
-    domains: BTreeMap<String, DomainConfig>,
+    domains: BTreeMap<String, RawDomainConfig>,
     #[serde(default)]
     kms: Option<KmsConfig>,
     #[serde(default)]
@@ -749,6 +767,8 @@ pub struct Config {
     pub node_id: NodeId,
     pub roles: BTreeSet<Role>,
     pub domains: BTreeMap<DomainId, DomainConfig>,
+    /// `[domains.<name>] cluster_id`, where configured (M2 contract rev 10).
+    pub cluster_ids: BTreeMap<DomainId, uuid::Uuid>,
     pub kms: Option<KmsConfig>,
     pub api: Option<ApiConfig>,
     pub valkey: Option<ValkeyConfig>,
@@ -828,7 +848,13 @@ impl Config {
         }
 
         let mut domains = BTreeMap::new();
-        for (name, d) in raw.domains {
+        let mut cluster_ids = BTreeMap::new();
+        for (name, rd) in raw.domains {
+            let cluster_id = rd.cluster_id;
+            let d = DomainConfig {
+                url: rd.url,
+                pool: rd.pool,
+            };
             let id = match name.parse::<DomainId>() {
                 Ok(DomainId::App(_)) => {
                     errs.push(format!(
@@ -867,6 +893,14 @@ impl Config {
                 if v == 0 || v > max {
                     errs.push(format!("domains.{name}.pool.{k}: must be 1..={max}"));
                 }
+            }
+            if cluster_id.is_some_and(|c| c.is_nil()) {
+                errs.push(format!(
+                    "domains.{name}.cluster_id: must not be the nil UUID"
+                ));
+            }
+            if let Some(c) = cluster_id {
+                cluster_ids.insert(id.clone(), c);
             }
             domains.insert(id, d);
         }
@@ -936,6 +970,7 @@ impl Config {
                 node_id,
                 roles,
                 domains,
+                cluster_ids,
                 kms: raw.kms,
                 api: raw.api,
                 valkey: raw.valkey,
@@ -952,12 +987,48 @@ impl Config {
     /// Checks that depend on the run profile. `[R7]` the `dev_log` notifier writes bearer
     /// secrets, so it is refused unless `cs serve` / `cs check-config` run with `--dev`.
     pub fn check_profile(&self, dev: bool) -> Result<(), ConfigError> {
+        // Vectors exist only where the authz domain is configured (M2); then every domain whose
+        // positions appear in them needs its cluster ID outside --dev.
+        if !dev && self.domains.contains_key(&DomainId::Authz) {
+            let missing: Vec<String> = self
+                .domains
+                .keys()
+                .filter(|d| Self::needs_cluster_id(d) && !self.cluster_ids.contains_key(d))
+                .map(|d| {
+                    format!("domains.{d}.cluster_id: required outside --dev (M2 contract rev 10)")
+                })
+                .collect();
+            if !missing.is_empty() {
+                return Err(ConfigError::Invalid(missing));
+            }
+        }
         match &self.notifier {
             Some(n) if n.kind == NotifierKind::DevLog && !dev => Err(ConfigError::Invalid(vec![
                 "notifier.kind: \"dev_log\" writes bearer secrets and is only allowed with --dev ([R7])"
                     .to_owned(),
             ])),
             _ => Ok(()),
+        }
+    }
+
+    /// Domains whose positions appear in consistency vectors (authz projection sources and the
+    /// authz registry, M2 §6.1). Operations-domain positions are not part of any vector yet.
+    pub fn needs_cluster_id(d: &DomainId) -> bool {
+        matches!(
+            d,
+            DomainId::Authz | DomainId::Resources | DomainId::Identity
+        )
+    }
+
+    /// The cluster ID of a domain: the configured one, or [`DEV_CLUSTER_ID`] under `--dev`
+    /// (the bool is `true` for the dev default). Outside `--dev` a missing ID is an error.
+    pub fn cluster_id(&self, d: &DomainId, dev: bool) -> Result<(uuid::Uuid, bool), ConfigError> {
+        match (self.cluster_ids.get(d), dev) {
+            (Some(c), _) => Ok((*c, false)),
+            (None, true) => Ok((DEV_CLUSTER_ID, true)),
+            (None, false) => Err(ConfigError::Invalid(vec![format!(
+                "domains.{d}.cluster_id: required outside --dev (M2 contract rev 10)"
+            )])),
         }
     }
 
@@ -1109,6 +1180,46 @@ policy = ["idempotency_retention_hours"]
 
     /// `[valkey] url` (M1 contract §3 [R6]): optional, redis:// or rediss://, credentials
     /// allowed and never printed; anything else is refused by check-config.
+    #[test]
+    fn domain_cluster_ids() {
+        // Without the authz domain no vector exists, so no cluster ID is required.
+        assert!(
+            Config::from_toml_str(&good())
+                .unwrap()
+                .check_profile(false)
+                .is_ok()
+        );
+        let g = good().replace(
+            "[kms]",
+            "[domains.authz]\nurl = \"postgres://yugabyte@localhost:5433/cs_authz\"\ncluster_id = \"0190f0c2-0000-7000-8000-0000000000aa\"\n\n[kms]",
+        );
+        let c = Config::from_toml_str(&g).unwrap();
+        assert_eq!(c.cluster_ids.len(), 1);
+        // identity has no cluster_id: refused outside --dev, dev default under --dev.
+        assert!(c.check_profile(false).is_err());
+        assert!(c.check_profile(true).is_ok());
+        assert_eq!(
+            c.cluster_id(&DomainId::Identity, true).unwrap(),
+            (DEV_CLUSTER_ID, true)
+        );
+        let id = "0190f0c2-0000-7000-8000-000000000001";
+        let c2 = Config::from_toml_str(&g.replace(
+            "[domains.identity]\n",
+            &format!("[domains.identity]\ncluster_id = \"{id}\"\n"),
+        ))
+        .unwrap();
+        assert_eq!(
+            c2.cluster_id(&DomainId::Identity, false).unwrap(),
+            (id.parse().unwrap(), false)
+        );
+        c2.check_profile(false).unwrap();
+        let nil = g.replace(
+            "[domains.identity]\n",
+            "[domains.identity]\ncluster_id = \"00000000-0000-0000-0000-000000000000\"\n",
+        );
+        assert!(invalid(&nil).contains("cluster_id"));
+    }
+
     #[test]
     fn cluster_node_count() {
         let g = good();

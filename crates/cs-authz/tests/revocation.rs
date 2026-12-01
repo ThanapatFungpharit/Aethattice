@@ -30,7 +30,7 @@ use cs_authz::projector::{
 };
 use cs_authz::registry::Registry;
 use cs_authz::tokens::{ArtifactSigner, ContextIssuer};
-use cs_authz::worker::{self, DEPLOYMENT_CLUSTER_ID as CLUSTER, WorkerIntervals};
+use cs_authz::worker::{self, WorkerIntervals};
 use cs_common::error::{Error, ErrorCode};
 use cs_common::id::{GroupId, ResourceId, TenantId, UserId};
 use cs_common::vector::DomainId;
@@ -50,6 +50,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+/// Each domain on its own cluster (M2 contract rev 10, §18.1).
+const AC: Uuid = Uuid::from_bytes([0xa1; 16]);
+const RC: Uuid = Uuid::from_bytes([0xb2; 16]);
+const IC: Uuid = Uuid::from_bytes([0xc3; 16]);
 const AZ: DomainId = DomainId::Authz;
 const RS: DomainId = DomainId::Resources;
 const ID: DomainId = DomainId::Identity;
@@ -110,7 +114,7 @@ async fn setup() -> Option<Env> {
     let az = t.pool(&AZ).clone();
     let rs = t.pool(&RS).clone();
     let id = t.pool(&ID).clone();
-    let reg = Registry::new(az.clone(), CLUSTER);
+    let reg = Registry::new(az.clone(), AC);
     reg.register_core().await.unwrap();
     reg.register_dev_fixtures(true).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -128,8 +132,8 @@ async fn setup() -> Option<Env> {
         rs.clone(),
         id.clone(),
         SourceClusters {
-            resources: CLUSTER,
-            identity: CLUSTER,
+            resources: RC,
+            identity: IC,
         },
         signer.clone(),
         ProjectorConfig::default(),
@@ -220,8 +224,8 @@ impl Env {
         let heads = Arc::new(OutboxSourceHeads::new(
             self.rs.clone(),
             self.id.clone(),
-            CLUSTER,
-            CLUSTER,
+            RC,
+            IC,
         ));
         let ads = Ads::new(
             self.az.clone(),
@@ -742,8 +746,8 @@ async fn projector_orders_is_idempotent_and_stalls_on_gap_and_unknown_events() {
         env.rs.clone(),
         env.id.clone(),
         SourceClusters {
-            resources: CLUSTER,
-            identity: CLUSTER,
+            resources: RC,
+            identity: IC,
         },
         env.signer.clone(),
         ProjectorConfig::default(),
@@ -1795,5 +1799,117 @@ async fn revocation_latency_commit_to_applied_is_within_s_for_every_kind() {
     assert!(kinds.iter().any(|(_, k)| k == "tenant_policy"));
     assert!(kinds.iter().any(|(_, k)| k == "group"));
     assert!(kinds.iter().any(|(_, k)| k == "link"));
+    env.t.cleanup().await;
+}
+
+#[tokio::test]
+async fn domains_on_different_clusters_and_a_changed_cluster_id_stalls() {
+    let Some(env) = setup().await else { return };
+    let alice = env.user("alice").await;
+    let folder = env
+        .create(Some(env.space), "devfixture.folder", Some(alice))
+        .await;
+    env.settle().await;
+    // Positions carry each source domain's own cluster ID; the barrier uses the same IDs.
+    let tid = env.tid();
+    let rows: Vec<(String, Uuid)> = env
+        .az
+        .transaction(move |tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_as(
+                    "SELECT DISTINCT source_domain, cluster_id FROM source_positions WHERE tenant_id = $1",
+                )
+                .bind(tid)
+                .fetch_all(tx.conn())
+                .await?)
+            })
+        })
+        .await
+        .unwrap();
+    let mut rows = rows;
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![("identity".to_owned(), IC), ("resources".to_owned(), RC)]
+    );
+    let n = env.node(Duration::from_secs(10), None);
+    wait_fresh(&n, &env).await;
+    let (d, _) = n
+        .gate
+        .check(
+            env.tenant,
+            Principal::User(alice),
+            folder,
+            "view",
+            Consistency::default(),
+            AUD,
+        )
+        .await
+        .unwrap();
+    assert!(d.allow);
+    assert!(d.vector.components().iter().any(|c| c.cluster_id == RC));
+    assert!(d.vector.components().iter().any(|c| c.cluster_id == IC));
+    assert!(d.vector.components().iter().any(|c| c.cluster_id == AC));
+    // The resources domain is now configured with another cluster ID: never merged.
+    let moved = Uuid::from_bytes([0xd4; 16]);
+    let p2 = Projector::new(
+        env.az.clone(),
+        env.rs.clone(),
+        env.id.clone(),
+        SourceClusters {
+            resources: moved,
+            identity: IC,
+        },
+        env.signer.clone(),
+        ProjectorConfig::default(),
+    )
+    .unwrap();
+    let bob = env.user("bob").await;
+    env.projector.run_once().await.unwrap();
+    env.share(
+        folder,
+        rev::SHARE_CREATED,
+        vec![user_tuple("viewer", bob, None)],
+        vec![],
+    )
+    .await;
+    let p = Outbox::partition_for(&folder.into_uuid());
+    let out = p2
+        .project_partition(env.tenant, SourceDomain::Resources, p)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&out, PartitionOutcome::Stalled { reason, .. } if reason.contains("cluster_id changed")),
+        "{out:?}"
+    );
+    // A node whose barrier names the new cluster can never be satisfied by the old positions.
+    let heads = Arc::new(OutboxSourceHeads::new(
+        env.rs.clone(),
+        env.id.clone(),
+        moved,
+        IC,
+    ));
+    let ads = Ads::new(
+        env.az.clone(),
+        policy(),
+        heads,
+        ContextIssuer {
+            iss: "https://issuer.test".into(),
+            signer: ctx_signer(),
+        },
+    )
+    .unwrap();
+    let e = ads
+        .check(
+            env.tenant,
+            Principal::User(alice),
+            folder,
+            "view",
+            Consistency::default(),
+            AUD,
+        )
+        .await
+        .unwrap_err();
+    assert!(has_code(&e, PROJECTION_BEHIND), "{e:?}");
     env.t.cleanup().await;
 }

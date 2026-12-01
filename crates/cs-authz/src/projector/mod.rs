@@ -274,12 +274,17 @@ impl Projector {
             .map_err(Error::from)
     }
 
-    async fn applied(&self, tenant: Uuid, d: SourceDomain, p: i32) -> Result<Option<i64>, Error> {
+    async fn applied(
+        &self,
+        tenant: Uuid,
+        d: SourceDomain,
+        p: i32,
+    ) -> Result<Option<(i64, Uuid)>, Error> {
         self.authz
             .transaction(move |tx| {
                 Box::pin(async move {
-                    let v: Option<i64> = sqlx::query_scalar(
-                        "SELECT applied_position FROM source_positions WHERE tenant_id = $1 AND source_domain = $2 AND partition = $3",
+                    let v: Option<(i64, Uuid)> = sqlx::query_as(
+                        "SELECT applied_position, cluster_id FROM source_positions WHERE tenant_id = $1 AND source_domain = $2 AND partition = $3",
                     )
                     .bind(tenant)
                     .bind(d.as_str())
@@ -345,9 +350,22 @@ impl Projector {
         p: i32,
     ) -> Result<PartitionOutcome, Error> {
         let tid = *tenant.as_uuid();
-        let Some(mut applied) = self.applied(tid, d, p).await? else {
+        let Some((mut applied, cluster)) = self.applied(tid, d, p).await? else {
             return Ok(PartitionOutcome::Yielded);
         };
+        // A changed source cluster is a projection gap: positions of two clusters are never
+        // merged (M2 contract rev 10). Stall and alert; a rebuild re-keys the partition.
+        if cluster != self.clusters.of(d) {
+            let reason = format!(
+                "source cluster_id changed: projected {cluster}, configured {}",
+                self.clusters.of(d)
+            );
+            self.record_stall(tenant, d, p, applied, &reason).await?;
+            return Ok(PartitionOutcome::Stalled {
+                position: applied,
+                reason,
+            });
+        }
         let mut n = 0u64;
         loop {
             let recs =
@@ -427,6 +445,7 @@ impl Projector {
         committed_us: Option<i64>,
     ) -> Result<bool, Error> {
         let tid = *tenant.as_uuid();
+        let cluster = self.clusters.of(d);
         let ctx = ApplyCtx {
             tenant: tid,
             partition: r.partition,
@@ -471,13 +490,15 @@ impl Projector {
                     }
                     let n = sqlx::query(
                         "UPDATE source_positions SET applied_position = $5, updated_at = now() \
-                         WHERE tenant_id = $1 AND source_domain = $2 AND partition = $3 AND applied_position = $4",
+                         WHERE tenant_id = $1 AND source_domain = $2 AND partition = $3 AND applied_position = $4 \
+                           AND cluster_id = $6",
                     )
                     .bind(tid)
                     .bind(d.as_str())
                     .bind(partition)
                     .bind(prev)
                     .bind(prev + 1)
+                    .bind(cluster)
                     .execute(tx.conn())
                     .await?
                     .rows_affected();

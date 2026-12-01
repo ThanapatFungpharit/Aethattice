@@ -6,14 +6,6 @@ use crate::heartbeat::Publisher;
 use crate::projector::Projector;
 use std::time::Duration;
 use tokio::sync::watch;
-use uuid::Uuid;
-
-/// Cluster ID used for every domain of a single-cluster deployment (vector components,
-/// M2 contract §6.1). Fixed so that every node and restart agrees on it (design; multi-cluster
-/// deployments are out of M2 scope, see the slice B3 report).
-pub const DEPLOYMENT_CLUSTER_ID: Uuid = Uuid::from_bytes([
-    0x63, 0x73, 0x2d, 0x63, 0x6c, 0x75, 0x73, 0x74, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
-]);
 
 /// Intervals of the worker tasks.
 #[derive(Debug, Clone, Copy)]

@@ -351,7 +351,8 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
     if cfg.roles.contains(&Role::Api)
         && let (Some((az, rs, id)), Some(kms)) = (authz_pools.clone(), kms.clone())
     {
-        let (gate, task) = start_authz_api(&cfg, az.clone(), rs, id, kms, &iss, rx.clone()).await?;
+        let (gate, task) =
+            start_authz_api(&cfg, az.clone(), rs, id, kms, &iss, dev, rx.clone()).await?;
         let rg: Arc<dyn cs_api::RevocationGate> = Arc::new(ConsumerGate(gate.consumer().clone()));
         barriers.push(Arc::new(cs_api::RevocationBarrier(rg.clone())));
         barriers.push(Arc::new(cs_api::ProjectionBarrier {
@@ -472,6 +473,16 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The configured cluster ID of a domain (M2 contract rev 10); the labelled dev default only
+/// under `--dev`.
+fn cluster(cfg: &Config, d: &DomainId, dev: bool) -> Result<Uuid, String> {
+    let (id, dev_default) = cfg.cluster_id(d, dev).map_err(|e| format!("cs: {e}"))?;
+    if dev_default {
+        tracing::warn!(domain = %d, cluster_id = %id, "using the development cluster ID (--dev only)");
+    }
+    Ok(id)
+}
+
 /// Adapter: the authz consumer as the `cs-api` revocation gate.
 struct ConsumerGate(Arc<cs_authz::consumer::RevocationConsumer>);
 
@@ -502,9 +513,9 @@ async fn start_authz_worker(
     dev: bool,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    use cs_authz::worker::DEPLOYMENT_CLUSTER_ID as C;
     let e = |e: cs_common::Error| format!("cs: authz worker: {}", admin_error(&e));
-    let reg = cs_authz::registry::Registry::new(authz.clone(), C);
+    let reg =
+        cs_authz::registry::Registry::new(authz.clone(), cluster(cfg, &DomainId::Authz, dev)?);
     reg.register_core().await.map_err(e)?;
     if dev {
         reg.register_dev_fixtures(true).await.map_err(e)?;
@@ -521,8 +532,8 @@ async fn start_authz_worker(
         resources,
         identity,
         cs_authz::projector::SourceClusters {
-            resources: C,
-            identity: C,
+            resources: cluster(cfg, &DomainId::Resources, dev)?,
+            identity: cluster(cfg, &DomainId::Identity, dev)?,
         },
         signer.clone(),
         cs_authz::projector::ProjectorConfig {
@@ -542,6 +553,7 @@ async fn start_authz_worker(
 }
 
 /// API role, authz side: revocation consumer, decision caches, source heads and the ADS.
+#[allow(clippy::too_many_arguments)]
 async fn start_authz_api(
     cfg: &Config,
     authz: DomainPool,
@@ -549,9 +561,9 @@ async fn start_authz_api(
     identity: DomainPool,
     kms: Arc<LocalSoftwareKms>,
     iss: &str,
+    dev: bool,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(cs_authz::gate::AuthzGate, tokio::task::JoinHandle<()>), String> {
-    use cs_authz::worker::DEPLOYMENT_CLUSTER_ID as C;
     use cs_kms::Kms as _;
     let e = |e: cs_common::Error| format!("cs: authz: {}", admin_error(&e));
     let consumer = Arc::new(cs_authz::consumer::RevocationConsumer::new(
@@ -576,7 +588,10 @@ async fn start_authz_api(
         policy.decision_cache_ttl_s,
     );
     let heads = Arc::new(cs_authz::heads::OutboxSourceHeads::new(
-        resources, identity, C, C,
+        resources,
+        identity,
+        cluster(cfg, &DomainId::Resources, dev)?,
+        cluster(cfg, &DomainId::Identity, dev)?,
     ));
     // Consistency-context signing key (KMS-held, signed outside transactions).
     let key = match kms.current("consistency-context").await {
@@ -813,6 +828,16 @@ fn main() -> ExitCode {
             .map(|c| {
                 let roles: Vec<_> = c.roles.iter().map(|r| r.as_str()).collect();
                 println!("configuration valid (roles: {})", roles.join(", "));
+                for d in c.domains.keys() {
+                    match c.cluster_ids.get(d) {
+                        Some(id) => println!("domain {d}: cluster_id {id}"),
+                        None if dev && cs_common::config::Config::needs_cluster_id(d) => println!(
+                            "domain {d}: cluster_id {} (development default, --dev only)",
+                            cs_common::config::DEV_CLUSTER_ID
+                        ),
+                        None => println!("domain {d}: cluster_id not set"),
+                    }
+                }
             }),
     };
     match res {
