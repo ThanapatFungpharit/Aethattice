@@ -1,4 +1,4 @@
-# M2 Contracts: Resources and Authorization (FROZEN rev 8)
+# M2 Contracts: Resources and Authorization (FROZEN rev 9)
 
 - Status: **frozen for M2**, revision 4 (owner decisions 2026-11-27 after QA review of rev 1; rev 4 changes OP-5). Rev 2 resolved QA review M2-R1 … M2-R22, each tagged `[Rn]`; rev 3 records the owner decisions OP-1 … OP-8 (§0.2), tagged `[OP-n]`. Changes require Team Leader approval and a changelog entry at the bottom of this file.
 - Spec: v2.4.3 (errata C1–C14). §2.6, §3.4, §4 (4.1–4.4, 4.6), §5.1 (guests), §5.5 (`av`), §5.7, §6 (6.1–6.6, 6.8; 6.7 only the ancestry-handle format), §13.1.1 (cursor fields reused), §14.1–14.3, §15.2, §18, §19.1, §19.3, App. B (B-12), C, D, E, F.1, H.2, H.5, I.2, L.5, L.6.
@@ -575,3 +575,7 @@ Plus: log-scan for link tokens, link passwords, invitation links, cursors' HMAC 
   - **Bucket streams:** chunk size min(32, 4096/B).
   - **Cursor keys:** the key version is found by verifying against the current and then the previous key. Both are always computed, with constant-time comparison. No key version appears in the payload.
   - **Split child shard IDs:** deterministic (residue + J × heap index), so concurrent splits of different shards never collide.
+- 2026-12-01 rev 9 (TL rulings on slice B5 questions):
+  - **(1) Batch move destination:** one destination for all items. The items table keeps a per-item `target` column for future operation kinds; the M2 API does not expose per-item targets.
+  - **(2) Trash listing correctness:** each returned candidate's space is re-derived from its parent chain (≤ 256, bounded by the page) and kept only if it matches the listed space. A trashed resource whose ancestor later moved to another space may be missing from the new space's trash listing until it is restored, re-trashed or purged. It stays restorable by ID and is still purged by retention. This is a documented limitation, not a guarantee break: §19.3 guarantees apply to folder listings, not trash views.
+  - **(3) Item failures:** a failed item records a plain App. D code. An `internal` or retryable failure leaves the item unfinished, so the next run retries it, and an item never records a retryable code as final.

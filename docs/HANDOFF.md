@@ -8,7 +8,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 |---|---|
 | M0 Foundations | Gate passed. Merged to `main`. `docs/qa/M0-gate.md` |
 | M1 Identity | Gate passed 2026-11-26. Merged to `main` (5c34fea). `docs/qa/M1-gate.md` §7.5 |
-| M2 Resources and authorization | Contract **frozen rev 8** 2026-11-27 (`docs/contracts/M2-resources-authz.md`, QA-reviewed, owner decisions OP-1…OP-8). Implementation not started; next: slice agents per contract §20 on `milestone/m2-resources-authz` |
+| M2 Resources and authorization | Contract **frozen rev 9** 2026-11-27 (`docs/contracts/M2-resources-authz.md`, QA-reviewed, owner decisions OP-1…OP-8). Implementation not started; next: slice agents per contract §20 on `milestone/m2-resources-authz` |
 | M3 Object storage (single node) | Approved, not started |
 | M4–M9 | Planned, **not approved**. The owner must approve the scope first |
 
@@ -16,7 +16,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 - **Contracts:**
   - `docs/contracts/M0-foundations.md` is at rev 7 (M2 additions).
   - `docs/contracts/M1-identity.md` is at rev 17 (M2 additions).
-  - `docs/contracts/M2-resources-authz.md` is at rev 8 (frozen).
+  - `docs/contracts/M2-resources-authz.md` is at rev 9 (frozen).
   - Every ruling made during the milestone is in the contract's changelog and inline as "(rev N)".
 - **Traceability:** `docs/traceability.md`. No M1 row is open. Rows outside the M1 scope were moved to the milestone that delivers them (commit 326e08b).
 
@@ -61,6 +61,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
   - `scripts/ci.sh --with-db` compacts the sys catalog afterwards.
   - Manual fix: `docker exec cs-dev-yugabyte-1 bin/yb-admin --master_addresses $(docker exec cs-dev-yugabyte-1 hostname):7100 --timeout_ms 600000 compact_sys_catalog`.
   - Probe: create and drop one database should take a few seconds.
+- **Orphan keyspace after an interrupted CREATE DATABASE** (host reboot mid-DDL, 2026-12-01): `CREATE DATABASE` fails with "Keyspace … already exists" although neither pg_database nor `yb-admin list_namespaces` shows it. It only affects the checkout whose e2e root key maps to that name; a new root key (delete `target/e2e/kms/`) gives a new name. Clearing it would need YB master work, which is not done while DDL is in flight.
 - **Memory-constrained host:** use `CARGO_BUILD_JOBS=2` and `--test-threads=2`.
 - **wasm-bindgen-cli 0.2.130** is needed locally for the opaque-wasm freshness check, which is otherwise skipped locally. GitHub Actions always runs it.
 - **GitHub Actions** frees runner disk (unused SDKs) and uses line-tables-only debug info. Without that, the runner ran out of disk and YugabyteDB refused writes.
