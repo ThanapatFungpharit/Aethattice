@@ -28,6 +28,8 @@ cs-db = { workspace = true, features = ["testing"] }
 cs-kms.workspace = true
 http-body-util.workspace = true
 regex.workspace = true
+serde.workspace = true
+sqlx.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 
