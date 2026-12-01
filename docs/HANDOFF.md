@@ -8,7 +8,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 |---|---|
 | M0 Foundations | Gate passed. Merged to `main`. `docs/qa/M0-gate.md` |
 | M1 Identity | Gate passed 2026-11-26. Merged to `main` (5c34fea). `docs/qa/M1-gate.md` §7.5 |
-| M2 Resources and authorization | Contract **frozen rev 9** 2026-11-27 (`docs/contracts/M2-resources-authz.md`, QA-reviewed, owner decisions OP-1…OP-8). Implementation not started; next: slice agents per contract §20 on `milestone/m2-resources-authz` |
+| M2 Resources and authorization | Contract **frozen rev 10** 2026-11-27 (`docs/contracts/M2-resources-authz.md`, QA-reviewed, owner decisions OP-1…OP-8). Implementation not started; next: slice agents per contract §20 on `milestone/m2-resources-authz` |
 | M3 Object storage (single node) | Approved, not started |
 | M4–M9 | Planned, **not approved**. The owner must approve the scope first |
 
@@ -16,7 +16,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 - **Contracts:**
   - `docs/contracts/M0-foundations.md` is at rev 7 (M2 additions).
   - `docs/contracts/M1-identity.md` is at rev 17 (M2 additions).
-  - `docs/contracts/M2-resources-authz.md` is at rev 9 (frozen).
+  - `docs/contracts/M2-resources-authz.md` is at rev 10 (frozen).
   - Every ruling made during the milestone is in the contract's changelog and inline as "(rev N)".
 - **Traceability:** `docs/traceability.md`. No M1 row is open. Rows outside the M1 scope were moved to the milestone that delivers them (commit 326e08b).
 
