@@ -46,6 +46,7 @@ pub mod requirement;
 pub mod schema;
 pub mod signing;
 pub mod tokens;
+pub mod worker;
 
 use cs_db::migrate::{MigrationError, MigrationSet};
 

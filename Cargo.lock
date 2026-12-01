@@ -851,8 +851,10 @@ dependencies = [
 name = "cs"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "clap",
  "cs-api",
+ "cs-authz",
  "cs-common",
  "cs-db",
  "cs-identity",

@@ -251,6 +251,62 @@ pub const POLICY_TABLE: &[PolicySpec] = &[
         unit: "requests/60 s",
         source: "M1 contract §5, rev 11 (provisional range, owner to record in C13)",
     },
+    PolicySpec {
+        key: "heartbeat_interval_ms",
+        default: 250,
+        min: 50,
+        max: 500,
+        unit: "milliseconds",
+        source: "M2 contract §15 / erratum C13 (owner 2026-11-27): 250 ms, 50–500 ms (spec §6.4 ≤ 500 ms)",
+    },
+    PolicySpec {
+        key: "revocation_poll_interval_ms",
+        default: 100,
+        min: 10,
+        max: 250,
+        unit: "milliseconds",
+        source: "M2 contract §15 / erratum C13 (owner 2026-11-27): consumer feed poll 100 ms, 10–250 ms",
+    },
+    PolicySpec {
+        key: "decision_cache_ttl_secs",
+        default: 60,
+        min: 1,
+        max: 300,
+        unit: "seconds",
+        source: "M2 contract §15 / erratum C13 (owner 2026-11-27): decision cache TTL 60 s, 1–300 s",
+    },
+    PolicySpec {
+        key: "ads_wait_ms",
+        default: 1_000,
+        min: 0,
+        max: 10_000,
+        unit: "milliseconds",
+        source: "M2 contract §15 / erratum C13 (owner 2026-11-27): ADS wait budget 1,000 ms, 0–10,000 ms",
+    },
+    PolicySpec {
+        key: "ads_max_rows_per_check",
+        default: 2_048,
+        min: 256,
+        max: 65_536,
+        unit: "rows",
+        source: "M2 contract §15 / erratum C13 (owner 2026-11-27): 2,048, 256–65,536",
+    },
+    PolicySpec {
+        key: "consistency_context_ttl_secs",
+        default: 600,
+        min: 60,
+        max: 3_600,
+        unit: "seconds",
+        source: "M2 contract §15 / erratum C13 (owner 2026-11-27): 600 s, 60–3600 s",
+    },
+    PolicySpec {
+        key: "decision_ticket_ttl_secs",
+        default: 60,
+        min: 5,
+        max: 300,
+        unit: "seconds",
+        source: "M2 contract §15 / erratum C13 (owner 2026-11-27): 60 s, 5–300 s",
+    },
 ];
 
 /// Typed handle on a policy key.
@@ -276,6 +332,13 @@ pub enum PolicyKey {
     RateLimitSourcePerMin,
     RateLimitAccountPerMin,
     RateLimitTenantPerMin,
+    HeartbeatIntervalMs,
+    RevocationPollIntervalMs,
+    DecisionCacheTtlSecs,
+    AdsWaitMs,
+    AdsMaxRowsPerCheck,
+    ConsistencyContextTtlSecs,
+    DecisionTicketTtlSecs,
 }
 
 impl PolicyKey {
@@ -301,6 +364,13 @@ impl PolicyKey {
             PolicyKey::RateLimitSourcePerMin => "rate_limit_source_per_min",
             PolicyKey::RateLimitAccountPerMin => "rate_limit_account_per_min",
             PolicyKey::RateLimitTenantPerMin => "rate_limit_tenant_per_min",
+            PolicyKey::HeartbeatIntervalMs => "heartbeat_interval_ms",
+            PolicyKey::RevocationPollIntervalMs => "revocation_poll_interval_ms",
+            PolicyKey::DecisionCacheTtlSecs => "decision_cache_ttl_secs",
+            PolicyKey::AdsWaitMs => "ads_wait_ms",
+            PolicyKey::AdsMaxRowsPerCheck => "ads_max_rows_per_check",
+            PolicyKey::ConsistencyContextTtlSecs => "consistency_context_ttl_secs",
+            PolicyKey::DecisionTicketTtlSecs => "decision_ticket_ttl_secs",
         }
     }
 }

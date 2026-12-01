@@ -13,7 +13,10 @@
 
 mod readiness;
 
-pub use readiness::{DomainReachable, MigrationsCurrent, ReadinessBarrier};
+pub use readiness::{
+    BarrierFn, DomainReachable, FnBarrier, MigrationsCurrent, ProjectionBarrier,
+    ReadinessBarrier, RevocationBarrier, RevocationGate,
+};
 
 use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, Request, State};
@@ -390,6 +393,26 @@ pub fn with_middleware(routes: Router<ApiState>, state: ApiState, max_body_bytes
             request_middleware,
         ))
         .with_state(state)
+}
+
+/// Fail-closed layer for protected routes (M2 contract §6.7): while this node's revocation
+/// consumer is stale, every request through `routes` gets `unavailable` (`revocation_stale`)
+/// before its handler runs. Public, explicitly non-sensitive routes (health, JWKS, sign-in,
+/// link resolve's not-found path) are not wrapped. Later slices wrap their `/api/v2` routers
+/// with it and call `cs_authz::gate::AuthzGate::check` for each resource decision.
+pub fn protected<S: Clone + Send + Sync + 'static>(
+    routes: Router<S>,
+    gate: Arc<dyn RevocationGate>,
+) -> Router<S> {
+    routes.layer(middleware::from_fn(move |req: Request, next: Next| {
+        let gate = gate.clone();
+        async move {
+            match gate.ensure_fresh() {
+                Ok(()) => next.run(req).await,
+                Err(e) => ApiError::new(e).into_response(),
+            }
+        }
+    }))
 }
 
 /// The public route table: `/healthz`, `/readyz`. Later milestones add `/api/v2/...` routes
