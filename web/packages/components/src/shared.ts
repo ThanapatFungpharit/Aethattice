@@ -1,5 +1,5 @@
 // Shared helpers for platform components: locale-driven re-rendering, focus utilities, common styles.
-import { onLocaleChange } from "@cs/sdk";
+import { getLocale, hasMessage, isApiError, onLocaleChange, synthesizeProblem, t, type Problem } from "@cs/sdk";
 import { css, type ReactiveController, type ReactiveControllerHost } from "lit";
 
 /** Re-renders the host whenever the locale or a catalog changes. */
@@ -82,6 +82,34 @@ export function tabbableElements(root: Element | ShadowRoot): HTMLElement[] {
   };
   for (const c of Array.from(root.children)) visit(c);
   return out;
+}
+
+/** The Problem carried by an ApiError, or a synthesized `internal` one for anything else (never raw text). */
+export function problemOf(e: unknown): Problem {
+  return isApiError(e) ? e.problem : synthesizeProblem("internal");
+}
+
+/** True when `e` is the result of the caller's own abort (not a failure to show). */
+export function isAbort(e: unknown, signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true && !isApiError(e);
+}
+
+/** Localized display name of a resource type: message `type.<type id>` when one is registered, else the type id. */
+export function typeLabel(type: string): string {
+  const key = `type.${type}`;
+  return hasMessage(key) ? t(key) : type;
+}
+
+/** A microsecond timestamp formatted for the current locale, or undefined when absent. */
+export function formatMicros(us: number | undefined | null): string | undefined {
+  if (us === undefined || us === null) return undefined;
+  const d = new Date(Math.floor(us / 1000));
+  if (Number.isNaN(d.getTime())) return undefined;
+  try {
+    return new Intl.DateTimeFormat(getLocale(), { dateStyle: "medium", timeStyle: "short" }).format(d);
+  } catch {
+    return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(d);
+  }
 }
 
 /** The focused element, descending through shadow roots. */

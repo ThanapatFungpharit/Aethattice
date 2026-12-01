@@ -2,15 +2,33 @@
 // region and main region. M0 renders service readiness from GET /readyz through the error model.
 import "@cs/components";
 import { LocaleController } from "@cs/components";
-import { MFA_ENROLMENT_SCOPE, isStepUpRequired, t, type ApiClient, type CredentialsLike, type IdentityDeps, type ReregisterOutcome } from "@cs/sdk";
+import { MFA_ENROLMENT_SCOPE, isStepUpRequired, t, type ApiClient, type CredentialsLike, type IdentityDeps, type ReregisterOutcome, type ResourcesClient } from "@cs/sdk";
 import { LitElement, css, html, nothing, type TemplateResult } from "lit";
 import "./auth-pages";
 import type { SignedInUser } from "./auth-pages";
 import "./dev-errors";
+import "./resource-pages";
+import type { NavigateDetail } from "./resource-pages";
 import "./security-pages";
 import { checkReadiness, type Readiness } from "./readiness";
 
-type Route = "home" | "dev-errors" | "sign-in" | "register" | "account" | "security" | "recover" | "enrol";
+type Route =
+  | "home"
+  | "dev-errors"
+  | "sign-in"
+  | "register"
+  | "account"
+  | "security"
+  | "recover"
+  | "enrol"
+  | "shared"
+  | "trash"
+  | "resource"
+  | "link"
+  | "app";
+
+/** Routes that need a signed-in user with the resource API. */
+const WORKSPACE_ROUTES: ReadonlySet<Route> = new Set(["shared", "trash", "resource"]);
 
 const REGISTER_PREFIX = "#/register/";
 const RECOVER_PREFIX = "#/recover/";
@@ -23,7 +41,35 @@ export function routeFromHash(hash: string): Route {
   if (hash === "#/security") return "security";
   if (hash === "#/recover" || hash.startsWith(RECOVER_PREFIX)) return "recover";
   if (hash === "#/enrol") return "enrol";
+  if (hash === "#/shared") return "shared";
+  if (hash === "#/trash") return "trash";
   return "home";
+}
+
+/** A route owned by the shell's top-level URL space (spec §14.1, contract M2 §14). */
+export type PathRoute = { route: "resource"; urn: string } | { route: "link" } | { route: "app"; appId: string };
+
+function decodeSegment(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+/**
+ * Spec §14.1: the shell owns the top-level URL space. `/r/{urn}` opens a resource, `/s/{token}` resolves a link
+ * share, any other `/{app-id}/…` belongs to an application. The root (`/`, `/index.html`) carries the shell's own
+ * pages in the hash (`#/account`, `#/trash`, …), so they never collide with an application ID.
+ * Returns undefined for the root.
+ */
+export function routeFromPath(pathname: string): PathRoute | undefined {
+  if (!pathname.startsWith("/") || pathname === "/" || pathname === "/index.html") return undefined;
+  const [, first = "", ...rest] = pathname.split("/");
+  const tail = rest.join("/");
+  if (first === "r" && tail.length > 0) return { route: "resource", urn: decodeSegment(tail) };
+  if (first === "s" && tail.length > 0) return { route: "link" };
+  return { route: "app", appId: decodeSegment(first) };
 }
 
 export class CsShellApp extends LitElement {
@@ -41,6 +87,10 @@ export class CsShellApp extends LitElement {
     recoveryToken: { state: true },
     credentials: { attribute: false },
     notice: { state: true },
+    resources: { attribute: false },
+    resourceUrn: { state: true },
+    appId: { state: true },
+    here: { state: true },
   };
 
   static override styles = css`
@@ -146,6 +196,31 @@ export class CsShellApp extends LitElement {
       display: flex;
       gap: var(--cs-space-2);
     }
+    .workspace {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+    }
+    .workspace > cs-nav-rail {
+      flex: none;
+      width: 15rem;
+      border-right: 1px solid var(--cs-color-border);
+      background: var(--cs-color-surface);
+    }
+    .workspace > main {
+      max-width: none;
+      margin: 0;
+    }
+    @media (max-width: 40rem) {
+      .workspace {
+        flex-direction: column;
+      }
+      .workspace > cs-nav-rail {
+        width: auto;
+        border-right: none;
+        border-bottom: 1px solid var(--cs-color-border);
+      }
+    }
     .tab-notice {
       margin: 0;
       padding: var(--cs-space-2) var(--cs-space-4);
@@ -172,12 +247,36 @@ export class CsShellApp extends LitElement {
   declare credentials: CredentialsLike | undefined;
   /** Non-blocking notice in the notifications region (e.g. a failed transparent re-registration, rev 9). */
   declare notice: string | undefined;
+  /** M2 resource API client (with the consistency-token store). Without it the workspace pages are not offered. */
+  declare resources: ResourcesClient | undefined;
+  /** URN of `/r/{urn}`. */
+  declare resourceUrn: string;
+  /** App ID of `/{app-id}/…`. */
+  declare appId: string;
+  /** Current location (path + hash), for aria-current in the rail. */
+  declare here: string;
 
   private abort: AbortController | undefined;
   private unsubscribeSession: (() => void) | undefined;
   private stepUpWaiters: { resolve: (ok: boolean) => void }[] = [];
   private readonly onHashChange = (): void => {
     this.applyHash();
+  };
+  /**
+   * Same-origin links to shell routes (`/r/…`, `/#/…`) navigate within the page (History API), so the in-memory
+   * access token and consistency tokens survive. Modified clicks and other targets keep the browser default.
+   */
+  private readonly onLinkClick = (e: MouseEvent): void => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const a = e.composedPath().find((n): n is HTMLAnchorElement => n instanceof HTMLAnchorElement);
+    if (!a || (a.target !== "" && a.target !== "_self") || a.hasAttribute("download")) return;
+    const href = a.getAttribute("href") ?? "";
+    if (!href.startsWith("/") || href.startsWith("//")) return;
+    e.preventDefault();
+    this.go(href);
+  };
+  private readonly onNavigate = (e: Event): void => {
+    this.go((e as CustomEvent<NavigateDetail>).detail.href);
   };
 
   constructor() {
@@ -195,12 +294,19 @@ export class CsShellApp extends LitElement {
     this.recoveryToken = "";
     this.credentials = undefined;
     this.notice = undefined;
+    this.resources = undefined;
+    this.resourceUrn = "";
+    this.appId = "";
+    this.here = "";
     new LocaleController(this);
   }
 
   override connectedCallback(): void {
     super.connectedCallback();
     window.addEventListener("hashchange", this.onHashChange);
+    window.addEventListener("popstate", this.onHashChange);
+    this.addEventListener("click", this.onLinkClick);
+    this.addEventListener("cs-navigate", this.onNavigate);
     this.applyHash();
     this.unsubscribeSession = this.identity?.session.subscribe((s) => {
       // Signed out here or in another tab (or the refresh cookie was rejected).
@@ -216,6 +322,9 @@ export class CsShellApp extends LitElement {
 
   override disconnectedCallback(): void {
     window.removeEventListener("hashchange", this.onHashChange);
+    window.removeEventListener("popstate", this.onHashChange);
+    this.removeEventListener("click", this.onLinkClick);
+    this.removeEventListener("cs-navigate", this.onNavigate);
     this.unsubscribeSession?.();
     this.abort?.abort();
     super.disconnectedCallback();
@@ -248,6 +357,14 @@ export class CsShellApp extends LitElement {
 
   private applyHash(): void {
     const hash = location.hash;
+    this.here = `${location.pathname}${hash}`;
+    const path = routeFromPath(location.pathname);
+    if (path) {
+      this.route = path.route;
+      if (path.route === "resource") this.resourceUrn = path.urn;
+      if (path.route === "app") this.appId = path.appId;
+      return;
+    }
     this.route = routeFromHash(hash);
     if (hash.startsWith(REGISTER_PREFIX)) {
       // The setup link is a bearer secret: take it out of the address bar and history.
@@ -262,8 +379,23 @@ export class CsShellApp extends LitElement {
   }
 
   private navigate(hash: string): void {
+    if (routeFromPath(location.pathname) !== undefined) {
+      // On a path route (/r/…): go back to the root first, or the path would keep winning.
+      this.go(`/${hash}`);
+      return;
+    }
     if (location.hash !== hash) location.hash = hash;
     this.route = routeFromHash(hash);
+    this.here = `${location.pathname}${hash}`;
+  }
+
+  /** Navigates to a shell URL (path and/or hash) with the History API and moves focus to the main region. */
+  go(href: string): void {
+    if (`${location.pathname}${location.search}${location.hash}` !== href) history.pushState(null, "", href);
+    this.applyHash();
+    void this.updateComplete.then(() => {
+      this.renderRoot.querySelector<HTMLElement>("main")?.focus();
+    });
   }
 
   private onSignedIn(e: CustomEvent<SignedInUser>): void {
@@ -271,7 +403,9 @@ export class CsShellApp extends LitElement {
     this.setupToken = "";
     this.recoveryToken = "";
     // Rev 11: an enrolment-only session (scope read for routing only, never trusted) goes to forced enrolment.
-    this.navigate(this.identity?.session.scope === MFA_ENROLMENT_SCOPE ? "#/enrol" : "#/account");
+    if (this.identity?.session.scope === MFA_ENROLMENT_SCOPE) this.navigate("#/enrol");
+    // A workspace page the user was signed out on (e.g. a /r/ link) stays where it is.
+    else if (!WORKSPACE_ROUTES.has(this.route)) this.navigate("#/account");
   }
 
   /**
@@ -328,11 +462,11 @@ export class CsShellApp extends LitElement {
             </li>
             ${this.identity
               ? this.signedIn
-                ? html`<li><a href="#/account">${t("auth.account_link")}</a></li>
-                    <li><a href="#/security">${t("security.link")}</a></li>`
-                : html`<li><a href="#/sign-in">${t("auth.signin_link")}</a></li>`
+                ? html`<li><a href="/#/account">${t("auth.account_link")}</a></li>
+                    <li><a href="/#/security">${t("security.link")}</a></li>`
+                : html`<li><a href="/#/sign-in">${t("auth.signin_link")}</a></li>`
               : nothing}
-            ${this.showDevLink ? html`<li><a href="#/dev/errors">${t("shell.dev_link")}</a></li>` : nothing}
+            ${this.showDevLink ? html`<li><a href="/#/dev/errors">${t("shell.dev_link")}</a></li>` : nothing}
           </ul>
         </nav>
       </header>
@@ -348,7 +482,12 @@ export class CsShellApp extends LitElement {
             : t("shell.notifications_empty")}
         </div>
       </section>
-      <main id="main" tabindex="-1">${this.renderRoute()}</main>
+      ${this.workspaceAvailable
+        ? html`<div class="workspace">
+            <cs-nav-rail .resources=${this.resources} current=${this.here}></cs-nav-rail>
+            <main id="main" tabindex="-1">${this.renderRoute()}</main>
+          </div>`
+        : html`<main id="main" tabindex="-1">${this.renderRoute()}</main>`}
       <cs-dialog heading=${t("shell.launcher_heading")} ?open=${this.launcherOpen} @cs-close=${this.onLauncherClose}>
         <p>${t("shell.launcher_placeholder")}</p>
       </cs-dialog>
@@ -368,6 +507,11 @@ export class CsShellApp extends LitElement {
           ></cs-step-up-dialog>`
         : nothing}
     `;
+  }
+
+  /** Signed in with the resource API wired: the navigation rail and workspace pages are offered. */
+  private get workspaceAvailable(): boolean {
+    return this.resources !== undefined && this.signedIn && this.identity?.session.scope !== MFA_ENROLMENT_SCOPE;
   }
 
   private get signedIn(): boolean {
@@ -418,6 +562,22 @@ export class CsShellApp extends LitElement {
             @cs-signed-out=${this.onSignedOut}></cs-account-page>`;
         if (id) return this.renderSignIn();
         break;
+      case "resource":
+        if (this.workspaceAvailable) return html`<cs-resource-browser .resources=${this.resources} urn=${this.resourceUrn}></cs-resource-browser>`;
+        if (id && !this.signedIn) return this.renderSignIn();
+        break;
+      case "trash":
+        if (this.workspaceAvailable) return html`<cs-trash-page .resources=${this.resources}></cs-trash-page>`;
+        if (id && !this.signedIn) return this.renderSignIn();
+        break;
+      case "shared":
+        if (this.workspaceAvailable) return html`<cs-shared-page></cs-shared-page>`;
+        if (id && !this.signedIn) return this.renderSignIn();
+        break;
+      case "link":
+        return html`<cs-link-page></cs-link-page>`;
+      case "app":
+        return html`<cs-app-not-found app-id=${this.appId}></cs-app-not-found>`;
       case "home":
         break;
     }

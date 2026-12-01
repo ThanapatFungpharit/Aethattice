@@ -160,7 +160,7 @@ describe("sign-in page", () => {
     await account.updateComplete;
     expect(q(account, "dd.login").textContent).toBe("alice");
     expect(account.shadowRoot?.textContent).toContain("s1");
-    expect(q(shell, 'a[href="#/account"]')).toBeTruthy();
+    expect(q(shell, 'a[href="/#/account"]')).toBeTruthy();
   });
 
   it("shows one inline message for wrong credentials and clears the password", async () => {
