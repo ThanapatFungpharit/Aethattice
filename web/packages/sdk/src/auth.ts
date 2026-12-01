@@ -483,6 +483,14 @@ export class AuthSession implements AuthHook {
     return this.accessToken === undefined ? undefined : unverifiedClaim(this.accessToken, "scp");
   }
 
+  /**
+   * The `tid` claim of the current access token, read without verification. Used only to key client-side state
+   * per tenant (the consistency-token store, M2 §14); the server takes the tenant from the verified token.
+   */
+  get tenantId(): string | undefined {
+    return this.accessToken === undefined ? undefined : unverifiedClaim(this.accessToken, "tid");
+  }
+
   /** The DPoP key manager, when the session is DPoP-bound. */
   get dpopKeys(): DpopKeyManager | undefined {
     return this.dpop;
