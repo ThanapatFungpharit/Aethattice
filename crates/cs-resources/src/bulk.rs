@@ -319,14 +319,37 @@ impl ResourceService {
                 let request = request.clone();
                 Box::pin(async move {
                     if let Some(h) = load_header(tx, tenant, operation_id, true).await? {
-                        if h.kind != kind
-                            || h.actor != actor.map(PrincipalId::into_uuid)
-                            || h.item_count != count
-                            || h.request != *request
-                        {
+                        // A subtree purge may be resumed by another actor (the retention
+                        // worker); a batch move must be the same request by the same caller.
+                        let same = h.kind == kind
+                            && (kind == OperationKind::SubtreePurge
+                                || (h.actor == actor.map(PrincipalId::into_uuid)
+                                    && h.item_count == count
+                                    && h.request == *request));
+                        if !same {
                             return fail(ResourceError::Conflict(
                                 "the operation ID is in use by a different operation",
                             ));
+                        }
+                        if h.state == OperationState::Preparing {
+                            // Resume the preparation from scratch: nothing has executed.
+                            sqlx::query(
+                                "DELETE FROM bulk_operation_items WHERE tenant_id = $1 AND operation_id = $2",
+                            )
+                            .bind(tenant.as_uuid())
+                            .bind(operation_id)
+                            .execute(tx.conn())
+                            .await?;
+                            sqlx::query(
+                                "UPDATE bulk_operations SET item_count = $3, request = $4, version = version + 1, \
+                                 updated_at = now() WHERE tenant_id = $1 AND operation_id = $2",
+                            )
+                            .bind(tenant.as_uuid())
+                            .bind(operation_id)
+                            .bind(count)
+                            .bind(request.as_slice())
+                            .execute(tx.conn())
+                            .await?;
                         }
                         return Ok(Some(h.state));
                     }
