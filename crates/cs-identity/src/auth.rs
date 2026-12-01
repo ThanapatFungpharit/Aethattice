@@ -2062,6 +2062,24 @@ async fn register_finish_in_tx(
             },
         )
         .await?;
+        // M2 contract §11.1, M1 rev 17 (c): first-admin setup completed (every setup link has
+        // purpose `first_admin`); the resources worker grants `admin` on core.tenant.
+        Outbox::append(
+            tx,
+            NewEvent {
+                tenant_id: Some(tenant),
+                event_type: crate::events::SETUP_LINK_COMPLETED,
+                event_version: crate::events::EVENT_VERSION,
+                partition_key: uid,
+                payload: &crate::events::SetupLinkCompleted {
+                    tenant_id: tenant,
+                    user_id: user,
+                    purpose: "first_admin".to_owned(),
+                    via: "setup_link".to_owned(),
+                },
+            },
+        )
+        .await?;
         return Ok(RegOutcome::Done);
     }
     // [R5] recovery grant: lock the request.

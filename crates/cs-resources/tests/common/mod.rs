@@ -50,6 +50,22 @@ pub fn ty(
         trashable,
         content_binding: b,
         source_version: 1,
+        relations: if name == "core.tenant" {
+            vec!["admin".into(), "auditor".into(), "support".into()]
+        } else {
+            [
+                "owner",
+                "manager",
+                "editor",
+                "commenter",
+                "viewer",
+                "tenant",
+                "parent",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+        },
     }
 }
 

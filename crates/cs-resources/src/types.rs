@@ -51,11 +51,20 @@ pub struct TypeInfo {
     pub content_binding: ContentBinding,
     /// Registry row version (`resource_types.version`).
     pub source_version: i64,
+    /// Relation names of the type's schema (additive `authz.type.registered` field, slice B4a).
+    /// The creation pivot writes the `owner` tuple only when `owner` is one of them.
+    #[serde(default)]
+    pub relations: Vec<String>,
 }
 
 impl TypeInfo {
     pub fn accepts(&self, child_type: &str) -> bool {
         self.container && self.accepts.iter().any(|t| t == child_type)
+    }
+
+    /// Whether the type's schema declares `relation`.
+    pub fn has_relation(&self, relation: &str) -> bool {
+        self.relations.iter().any(|r| r == relation)
     }
 }
 
@@ -71,6 +80,15 @@ fn valid_type_name(s: &str) -> bool {
         })
 }
 
+fn valid_relation(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
 #[derive(sqlx::FromRow)]
 struct Row {
     type_name: String,
@@ -79,6 +97,7 @@ struct Row {
     trashable: bool,
     content_binding: String,
     source_version: i64,
+    relations: Vec<String>,
 }
 
 /// Access to the mirror.
@@ -90,6 +109,7 @@ impl TypeMirror {
     pub async fn apply(pool: &DomainPool, info: &TypeInfo) -> Result<(), ResourceError> {
         if !valid_type_name(&info.type_name)
             || info.accepts.iter().any(|a| !valid_type_name(a))
+            || info.relations.iter().any(|r| !valid_relation(r))
             || info.source_version < 1
         {
             return Err(ResourceError::Invalid(InvalidKind::UnknownResourceType));
@@ -99,10 +119,10 @@ impl TypeMirror {
             let info = info.clone();
             Box::pin(async move {
                 sqlx::query(
-                    "INSERT INTO type_mirror (type_name, container, accepts, trashable, content_binding, source_version, version) \
-                     VALUES ($1, $2, $3, $4, $5, $6, 1) \
+                    "INSERT INTO type_mirror (type_name, container, accepts, trashable, content_binding, source_version, relations, version) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, 1) \
                      ON CONFLICT (type_name) DO UPDATE SET container = EXCLUDED.container, accepts = EXCLUDED.accepts, \
-                       trashable = EXCLUDED.trashable, content_binding = EXCLUDED.content_binding, \
+                       trashable = EXCLUDED.trashable, content_binding = EXCLUDED.content_binding, relations = EXCLUDED.relations, \
                        source_version = EXCLUDED.source_version, version = type_mirror.version + 1, updated_at = now() \
                      WHERE type_mirror.source_version < EXCLUDED.source_version",
                 )
@@ -112,6 +132,7 @@ impl TypeMirror {
                 .bind(info.trashable)
                 .bind(info.content_binding.as_str())
                 .bind(info.source_version)
+                .bind(&info.relations)
                 .execute(tx.conn())
                 .await?;
                 Ok(())
@@ -124,7 +145,7 @@ impl TypeMirror {
     /// Look a type up inside a transaction. Unknown → `None`.
     pub async fn get(tx: &mut DomainTx, type_name: &str) -> Result<Option<TypeInfo>, DbError> {
         let row: Option<Row> = sqlx::query_as(
-            "SELECT type_name, container, accepts, trashable, content_binding, source_version \
+            "SELECT type_name, container, accepts, trashable, content_binding, source_version, relations \
              FROM type_mirror WHERE type_name = $1",
         )
         .bind(type_name)
@@ -140,6 +161,7 @@ impl TypeMirror {
                     DbError::Invalid(format!("corrupt type mirror binding {}", r.content_binding))
                 })?,
                 source_version: r.source_version,
+                relations: r.relations,
             })
         })
         .transpose()

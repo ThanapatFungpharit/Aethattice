@@ -41,6 +41,10 @@ pub struct TypeRegistered {
     pub visibility: String,
     pub state: String,
     pub version: u64,
+    /// Relation names of the type's schema (additive field, slice B4a): the resources domain
+    /// writes the creation `owner` tuple only for types with an `owner` relation (TL ruling
+    /// rev 7 (1)). Consumers decode it with a default of empty.
+    pub relations: Vec<String>,
 }
 
 /// Payload of `authz.schema.registered` (event_version 1).
@@ -107,6 +111,7 @@ async fn load_existing(tx: &mut DomainTx) -> Result<Existing, DbError> {
     for r in rows {
         let schema: Schema = cs_crypto::cbor::from_canonical(&r.13, 1 << 16)
             .map_err(|e| DbError::Invalid(format!("stored schema: {e}")))?;
+        let relations: Vec<String> = schema.relations.keys().cloned().collect();
         views.insert(
             r.0.clone(),
             TypeView {
@@ -133,6 +138,7 @@ async fn load_existing(tx: &mut DomainTx) -> Result<Existing, DbError> {
                     visibility: r.10,
                     state: r.11,
                     version: u64::try_from(r.12).unwrap_or(0),
+                    relations,
                 },
                 r.13,
             ),
@@ -338,6 +344,7 @@ async fn register_tx(
                     visibility: t.visibility.as_str().to_owned(),
                     state: "active".to_owned(),
                     version: 1,
+                    relations: s.relations.keys().cloned().collect(),
                 },
             },
         )

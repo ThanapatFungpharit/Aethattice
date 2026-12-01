@@ -1,7 +1,8 @@
 //! Identity outbox payloads added for M2 (M1 contract rev 17 §17 (c); M2 contract §9, §11.1,
-//! §12; TL ruling M2 rev 7 Q2). Payload structs and serialization only: the emitting code
-//! arrives with slice B4 (admin HTTP API). Deterministic CBOR, event_version 1, partition key
-//! = the subject user (tenant for policy changes). No secrets in any payload.
+//! §12; TL ruling M2 rev 7 Q2). `identity.setup_link.completed` is emitted by `register/finish`
+//! with a setup link (slice B4a); the others arrive with slice B4b (admin HTTP API).
+//! Deterministic CBOR, event_version 1, partition key = the subject user (tenant for policy
+//! changes). No secrets in any payload.
 //!
 //! M1 already emits `identity.tenant.created`, `identity.user.created|updated`,
 //! `identity.group.created|membership_changed`, `identity.setup_link.issued`,

@@ -24,6 +24,8 @@
 //! - [`cache`]: in-process LRU and Valkey decision caches (§6.8 [R3]).
 //! - [`heads`]: the source-head barrier with single-flight (§6.2 step 1).
 //! - [`gate`]: the node entry point combining the above with the ADS.
+//!
+//! Slice B4a: [`secrets`] (the in-memory `listing-cursor` HMAC key).
 
 // The public API returns the platform error `cs_common::Error` (App. D) directly, as the HTTP
 // layer consumes it; errors are the cold path, so its size is accepted here.
@@ -44,6 +46,7 @@ pub mod projector;
 pub mod registry;
 pub mod requirement;
 pub mod schema;
+pub mod secrets;
 pub mod signing;
 pub mod tokens;
 pub mod worker;
@@ -62,6 +65,10 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
             "0101_authz_revocation.expand.sql",
             include_str!("../migrations/authz/0101_authz_revocation.expand.sql"),
         ),
+        (
+            "0102_authz_secret_keys.expand.sql",
+            include_str!("../migrations/authz/0102_authz_secret_keys.expand.sql"),
+        ),
     ])
 }
 
@@ -70,6 +77,6 @@ mod tests {
     #[test]
     fn migrations_parse() {
         let m = super::migrations().unwrap();
-        assert_eq!(m.expected_version(), 101);
+        assert_eq!(m.expected_version(), 102);
     }
 }
