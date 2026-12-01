@@ -350,21 +350,21 @@ impl Projector {
         };
         let mut n = 0u64;
         loop {
-            let recs = match Outbox::read(self.source(d), tid, p, applied, self.cfg.read_batch).await
-            {
-                Ok(r) => r,
-                Err(DbError::OutboxGap {
-                    expected, found, ..
-                }) => {
-                    let reason = format!("outbox gap: expected {expected}, found {found:?}");
-                    self.record_stall(tenant, d, p, applied, &reason).await?;
-                    return Ok(PartitionOutcome::Stalled {
-                        position: applied,
-                        reason,
-                    });
-                }
-                Err(e) => return Err(Error::from(e)),
-            };
+            let recs =
+                match Outbox::read(self.source(d), tid, p, applied, self.cfg.read_batch).await {
+                    Ok(r) => r,
+                    Err(DbError::OutboxGap {
+                        expected, found, ..
+                    }) => {
+                        let reason = format!("outbox gap: expected {expected}, found {found:?}");
+                        self.record_stall(tenant, d, p, applied, &reason).await?;
+                        return Ok(PartitionOutcome::Stalled {
+                            position: applied,
+                            reason,
+                        });
+                    }
+                    Err(e) => return Err(Error::from(e)),
+                };
             if recs.is_empty() {
                 return Ok(PartitionOutcome::Advanced(n));
             }
@@ -591,10 +591,7 @@ impl Projector {
                     "DELETE FROM proj_principals WHERE tenant_id = $1",
                     "DELETE FROM proj_link_shares WHERE tenant_id = $1",
                 ] {
-                    sqlx::query(q)
-                        .bind(tid)
-                        .execute(tx.conn())
-                        .await?;
+                    sqlx::query(q).bind(tid).execute(tx.conn()).await?;
                 }
                 Ok(())
             })
@@ -612,8 +609,7 @@ impl Projector {
                     for r in &rows {
                         let p = Outbox::partition_for(&r.resource_id);
                         let pos = heads.get(&p).copied().unwrap_or(0);
-                        apply::upsert_resource(tx, tid, r.resource_id, &r.summary, p, pos)
-                            .await?;
+                        apply::upsert_resource(tx, tid, r.resource_id, &r.summary, p, pos).await?;
                     }
                     Ok(())
                 })
@@ -817,7 +813,7 @@ impl Projector {
             .evaluation_snapshot(move |tx| {
                 Box::pin(async move {
                     let heads = read_heads(tx, tid).await?;
-                    let rows: Vec<(Uuid, String, Option<Uuid>, Uuid, bool, i64, i64, String)> =
+                    let rows: Vec<ResourceRowRaw> =
                         sqlx::query_as(
                             "SELECT resource_id, type_name, parent_id, space_id, inherit, acl_version, generation, state \
                              FROM resources WHERE tenant_id = $1",
@@ -840,7 +836,7 @@ impl Projector {
                             },
                         })
                         .collect();
-                    let trows: Vec<(Uuid, String, String, Uuid, String, Option<Uuid>, Option<i64>)> =
+                    let trows: Vec<TupleRowRaw> =
                         sqlx::query_as(
                             "SELECT resource_id, relation, subject_kind, subject_id, subject_relation, share_id, \
                                CASE WHEN expires_at IS NULL THEN NULL ELSE floor(extract(epoch FROM expires_at) * 1000000)::bigint END \
@@ -1131,7 +1127,12 @@ impl Projector {
         for (u, s, k) in auth_users {
             let p = Outbox::partition_for(&u);
             let head = iheads.get(&p).copied().unwrap_or(0);
-            if applied.get(&("identity".to_owned(), p)).copied().unwrap_or(-1) != head {
+            if applied
+                .get(&("identity".to_owned(), p))
+                .copied()
+                .unwrap_or(-1)
+                != head
+            {
                 continue;
             }
             match proj_users.get(&u) {
@@ -1181,6 +1182,18 @@ impl Projector {
 }
 
 type LinkRow = (Uuid, Uuid, String, String, Option<i64>, i64);
+/// (resource, type, parent, space, inherit, acl_version, generation, state).
+type ResourceRowRaw = (Uuid, String, Option<Uuid>, Uuid, bool, i64, i64, String);
+/// (resource, relation, subject kind, subject, subject relation, share, expires_at µs).
+type TupleRowRaw = (
+    Uuid,
+    String,
+    String,
+    Uuid,
+    String,
+    Option<Uuid>,
+    Option<i64>,
+);
 
 #[derive(Debug, Clone)]
 struct ResRow {

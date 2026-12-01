@@ -315,10 +315,9 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
     check_profile(&cfg, dev)?;
     let telemetry = cs_common::telemetry::init(&cfg.telemetry).map_err(|e| format!("cs: {e}"))?;
     let kms = open_kms(&cfg)?.map(Arc::new);
-    let api = cfg
-        .api
-        .clone()
-        .ok_or("cs: the api and worker roles need an [api] section (admin listener, deployment domain)")?;
+    let api = cfg.api.clone().ok_or(
+        "cs: the api and worker roles need an [api] section (admin listener, deployment domain)",
+    )?;
     let mut barriers: Vec<Arc<dyn ReadinessBarrier>> = Vec::new();
     let mut identity_pool = None;
     let mut by_domain = std::collections::BTreeMap::new();
@@ -355,11 +354,16 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
         let (gate, task) = start_authz_api(&cfg, az.clone(), rs, id, kms, &iss, rx.clone()).await?;
         let rg: Arc<dyn cs_api::RevocationGate> = Arc::new(ConsumerGate(gate.consumer().clone()));
         barriers.push(Arc::new(cs_api::RevocationBarrier(rg.clone())));
-        barriers.push(Arc::new(cs_api::ProjectionBarrier { authz: az, gate: rg }));
+        barriers.push(Arc::new(cs_api::ProjectionBarrier {
+            authz: az,
+            gate: rg,
+        }));
         tasks.push(task);
         gate_ext = Some(gate);
     } else if cfg.roles.contains(&Role::Api) {
-        tracing::warn!("authorization disabled: it needs [domains.authz], [domains.resources], [domains.identity] and [kms]");
+        tracing::warn!(
+            "authorization disabled: it needs [domains.authz], [domains.resources], [domains.identity] and [kms]"
+        );
     }
     let state = ApiState::new(
         &api.deployment_domain,

@@ -160,10 +160,11 @@ pub fn dirty_bucket(tenant: Uuid) -> i16 {
 
 /// The current epoch pair of a tenant, read in `tx`.
 pub async fn current_epoch(tx: &mut DomainTx, tenant: Uuid) -> Result<Epoch, DbError> {
-    let te: Option<i64> = sqlx::query_scalar("SELECT epoch FROM tenant_epochs WHERE tenant_id = $1")
-        .bind(tenant)
-        .fetch_optional(tx.conn())
-        .await?;
+    let te: Option<i64> =
+        sqlx::query_scalar("SELECT epoch FROM tenant_epochs WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_optional(tx.conn())
+            .await?;
     let de: Option<i64> = sqlx::query_scalar("SELECT epoch FROM deployment_epoch WHERE singleton")
         .fetch_optional(tx.conn())
         .await?;
@@ -289,7 +290,8 @@ pub(crate) fn open_versioned(
     max: usize,
     version: u64,
 ) -> Result<Vec<u8>, FeedRejection> {
-    let v = sig::verify_bytes(env, context, resolver, max).map_err(|_| FeedRejection::BadSignature)?;
+    let v =
+        sig::verify_bytes(env, context, resolver, max).map_err(|_| FeedRejection::BadSignature)?;
     let value =
         cs_crypto::cbor::decode_canonical(&v.payload, max).map_err(|_| FeedRejection::Decode)?;
     let cs_crypto::cbor::Value::Map(entries) = value else {

@@ -342,9 +342,7 @@ pub fn decode_sharing<T: serde::de::DeserializeOwned>(
     payload: &[u8],
 ) -> Result<T, String> {
     if event_version != SHARING_EVENT_VERSION {
-        return Err(format!(
-            "unsupported sharing event version {event_version}"
-        ));
+        return Err(format!("unsupported sharing event version {event_version}"));
     }
     cs_crypto::cbor::from_canonical(payload, MAX_EVENT_BYTES).map_err(|e| e.to_string())
 }

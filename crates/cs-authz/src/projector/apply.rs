@@ -571,7 +571,9 @@ pub(crate) async fn apply(
                 out.push(ctx.record(RecordKind::Group, Affected::group(*group_id), None));
             }
         }
-        Event::SessionRevoked { session_id } => out.push(ctx.record(RecordKind::Session, Affected::session(*session_id), None)),
+        Event::SessionRevoked { session_id } => {
+            out.push(ctx.record(RecordKind::Session, Affected::session(*session_id), None))
+        }
         Event::CredentialsChanged { user_id } => {
             out.push(ctx.record(RecordKind::Principal, Affected::user(*user_id), None))
         }
@@ -598,8 +600,8 @@ pub(crate) async fn apply(
             .execute(tx.conn())
             .await?;
             // [R4] tightening: link audience lowered, or members lose shared-space creation.
-            let tighter = link_rank(link_sharing) < link_rank(&pl)
-                || (pm && !*members_create_shared_spaces);
+            let tighter =
+                link_rank(link_sharing) < link_rank(&pl) || (pm && !*members_create_shared_spaces);
             if tighter {
                 out.push(ctx.record(RecordKind::TenantPolicy, Affected::tenant(t), None));
                 let mut s = ctx.template.clone();

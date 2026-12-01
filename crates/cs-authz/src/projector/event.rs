@@ -218,8 +218,12 @@ pub(crate) enum Classified {
 }
 
 fn dec<T: DeserializeOwned>(r: &OutboxRecord) -> Result<T, String> {
-    cs_crypto::cbor::from_canonical(&r.payload, MAX)
-        .map_err(|e| format!("{} v{}: undecodable payload: {e}", r.event_type, r.event_version))
+    cs_crypto::cbor::from_canonical(&r.payload, MAX).map_err(|e| {
+        format!(
+            "{} v{}: undecodable payload: {e}",
+            r.event_type, r.event_version
+        )
+    })
 }
 
 fn version(r: &OutboxRecord, ok: &[i32]) -> Result<(), String> {
@@ -259,7 +263,14 @@ const IDENTITY_NO_EFFECT: &[&str] = &[
 fn classify_resources(r: &OutboxRecord) -> Result<Event, String> {
     let t = r.event_type.as_str();
     if RESOURCE_V1.contains(&t) || t == "resource.created" {
-        version(r, if t == "resource.created" { &[1, 2] } else { &[1] })?;
+        version(
+            r,
+            if t == "resource.created" {
+                &[1, 2]
+            } else {
+                &[1]
+            },
+        )?;
         let p: ResourcePayload = dec(r)?;
         return Ok(Event::Resource {
             event_type: t.to_owned(),

@@ -126,10 +126,9 @@ impl CacheEntry {
                 snapshot_id: w.snapshot_id.try_into().ok()?,
                 vector: vector_from_wire(&w.vector).ok()?,
                 epoch: Epoch::from_wire(w.epoch),
-                schema_version: w.schema.map(|(schema_id, version)| SchemaVersion {
-                    schema_id,
-                    version,
-                }),
+                schema_version: w
+                    .schema
+                    .map(|(schema_id, version)| SchemaVersion { schema_id, version }),
                 inputs: w
                     .inputs
                     .into_iter()
@@ -274,12 +273,10 @@ impl ValkeyTier {
 
     async fn get(&self, key: &str) -> Option<Vec<u8>> {
         let mut c = self.conn().await?;
-        let r: Result<Option<Vec<u8>>, _> = tokio::time::timeout(
-            self.timeout,
-            redis::cmd("GET").arg(key).query_async(&mut c),
-        )
-        .await
-        .ok()?;
+        let r: Result<Option<Vec<u8>>, _> =
+            tokio::time::timeout(self.timeout, redis::cmd("GET").arg(key).query_async(&mut c))
+                .await
+                .ok()?;
         r.ok().flatten()
     }
 
@@ -402,7 +399,8 @@ impl DecisionCache {
             && remaining_s >= 1
             && let Some(b) = e.to_bytes()
         {
-            v.set(&key.valkey_key(), &b, remaining_s.min(self.ttl_s)).await;
+            v.set(&key.valkey_key(), &b, remaining_s.min(self.ttl_s))
+                .await;
         }
     }
 }
@@ -421,7 +419,10 @@ impl RecordListener for DecisionCache {
                 && match res {
                     Some(r) => {
                         *k.resource.as_uuid() == r
-                            || e.decision.inputs.iter().any(|i| *i.resource_id.as_uuid() == r)
+                            || e.decision
+                                .inputs
+                                .iter()
+                                .any(|i| *i.resource_id.as_uuid() == r)
                     }
                     // Principal, session, group, link, tenant, epoch: every entry of the tenant.
                     None => true,

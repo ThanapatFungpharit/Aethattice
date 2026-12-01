@@ -14,8 +14,8 @@
 mod readiness;
 
 pub use readiness::{
-    BarrierFn, DomainReachable, FnBarrier, MigrationsCurrent, ProjectionBarrier,
-    ReadinessBarrier, RevocationBarrier, RevocationGate,
+    BarrierFn, DomainReachable, FnBarrier, MigrationsCurrent, ProjectionBarrier, ReadinessBarrier,
+    RevocationBarrier, RevocationGate,
 };
 
 use axum::body::Bytes;

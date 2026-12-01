@@ -220,8 +220,7 @@ impl RevocationConsumer {
             Some(t) if t.elapsed() <= self.cfg.staleness => {}
             _ => return Some(StaleReason::HeartbeatAge),
         }
-        if s
-            .pending
+        if s.pending
             .values()
             .any(|(_, t)| t.elapsed() > self.cfg.staleness)
         {
@@ -372,6 +371,7 @@ impl RevocationConsumer {
     }
 
     /// One poll: heartbeats beyond the last `hb_seq`, then the feed of every changed tenant.
+    #[allow(clippy::explicit_counter_loop)]
     pub async fn poll_once(&self) -> Result<(), Error> {
         let (started, hard) = {
             let s = self.lock();
@@ -565,7 +565,9 @@ impl RevocationConsumer {
                 p.epoch = p.epoch.max(rec_epoch);
                 // An epoch record carries the new tenant epoch.
                 if rec.kind == feed::RecordKind::Epoch
-                    && let Some(n) = rec.new_generation_or_version.and_then(|v| u64::try_from(v).ok())
+                    && let Some(n) = rec
+                        .new_generation_or_version
+                        .and_then(|v| u64::try_from(v).ok())
                 {
                     p.epoch = p.epoch.max(Epoch::new(rec_epoch.deployment, n));
                 }

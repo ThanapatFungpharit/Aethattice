@@ -36,8 +36,12 @@ impl Default for WorkerIntervals {
     }
 }
 
-async fn every<F, Fut>(period: Duration, mut shutdown: watch::Receiver<bool>, name: &'static str, f: F)
-where
+async fn every<F, Fut>(
+    period: Duration,
+    mut shutdown: watch::Receiver<bool>,
+    name: &'static str,
+    f: F,
+) where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<(), cs_common::Error>>,
 {
@@ -65,20 +69,35 @@ pub async fn run(
     shutdown: watch::Receiver<bool>,
 ) {
     let p = projector.clone();
-    let proj = every(intervals.projector, shutdown.clone(), "projector", move || {
-        let p = p.clone();
-        async move { p.run_once().await.map(|_| ()) }
-    });
+    let proj = every(
+        intervals.projector,
+        shutdown.clone(),
+        "projector",
+        move || {
+            let p = p.clone();
+            async move { p.run_once().await.map(|_| ()) }
+        },
+    );
     let hb = publisher.clone();
-    let beat = every(intervals.heartbeat, shutdown.clone(), "heartbeat", move || {
-        let hb = hb.clone();
-        async move { hb.publish_once().await.map(|_| ()) }
-    });
+    let beat = every(
+        intervals.heartbeat,
+        shutdown.clone(),
+        "heartbeat",
+        move || {
+            let hb = hb.clone();
+            async move { hb.publish_once().await.map(|_| ()) }
+        },
+    );
     let pr = publisher.clone();
-    let prune = every(intervals.prune, shutdown.clone(), "heartbeat_prune", move || {
-        let pr = pr.clone();
-        async move { pr.prune().await.map(|_| ()) }
-    });
+    let prune = every(
+        intervals.prune,
+        shutdown.clone(),
+        "heartbeat_prune",
+        move || {
+            let pr = pr.clone();
+            async move { pr.prune().await.map(|_| ()) }
+        },
+    );
     let rc = projector.clone();
     let reconcile = every(intervals.reconcile, shutdown, "reconciler", move || {
         let rc = rc.clone();

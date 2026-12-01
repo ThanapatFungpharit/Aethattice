@@ -76,7 +76,8 @@ impl OutboxSourceHeads {
         tenant: TenantId,
     ) -> Result<ConsistencyVector, Error> {
         let t = *tenant.as_uuid();
-        let (r, i) = futures::future::join(Outbox::heads(&resources, t), Outbox::heads(&identity, t)).await;
+        let (r, i) =
+            futures::future::join(Outbox::heads(&resources, t), Outbox::heads(&identity, t)).await;
         let mut comps = Vec::new();
         for (d, c, rows) in [
             (DomainId::Resources, rc, r.map_err(Error::from)?),

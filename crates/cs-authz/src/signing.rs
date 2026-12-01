@@ -112,8 +112,8 @@ pub async fn load_feed_signer(pool: &DomainPool, kms: &dyn Kms) -> Result<Artifa
             "feed key public half does not match the wrapped seed".into(),
         )));
     }
-    let key_id = KeyId::new(FEED_KEY_NAME, u32::try_from(version).unwrap_or(0))
-        .map_err(Error::internal)?;
+    let key_id =
+        KeyId::new(FEED_KEY_NAME, u32::try_from(version).unwrap_or(0)).map_err(Error::internal)?;
     Ok(ArtifactSigner {
         key_id: key_id.clone(),
         signer: Arc::new(LocalSigner::new(key_id, sk)),

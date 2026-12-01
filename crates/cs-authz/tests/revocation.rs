@@ -25,7 +25,9 @@ use cs_authz::heads::OutboxSourceHeads;
 use cs_authz::heartbeat::{self, Publisher};
 use cs_authz::policy::AuthzPolicy;
 use cs_authz::principal::Principal;
-use cs_authz::projector::{PartitionOutcome, Projector, ProjectorConfig, SourceClusters, SourceDomain};
+use cs_authz::projector::{
+    PartitionOutcome, Projector, ProjectorConfig, SourceClusters, SourceDomain,
+};
 use cs_authz::registry::Registry;
 use cs_authz::tokens::{ArtifactSigner, ContextIssuer};
 use cs_authz::worker::{self, DEPLOYMENT_CLUSTER_ID as CLUSTER, WorkerIntervals};
@@ -113,9 +115,13 @@ async fn setup() -> Option<Env> {
     reg.register_dev_fixtures(true).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let kms = LocalSoftwareKms::init(&dir.path().join("root.key"), None).unwrap();
-    let signer = cs_authz::signing::load_feed_signer(&az, &kms).await.unwrap();
+    let signer = cs_authz::signing::load_feed_signer(&az, &kms)
+        .await
+        .unwrap();
     // A second load returns the same key (unwrapped from the stored wrapped seed).
-    let again = cs_authz::signing::load_feed_signer(&az, &kms).await.unwrap();
+    let again = cs_authz::signing::load_feed_signer(&az, &kms)
+        .await
+        .unwrap();
     assert_eq!(signer.key_id, again.key_id);
     let projector = Projector::new(
         az.clone(),
@@ -379,7 +385,13 @@ impl Env {
     }
 
     /// A lifecycle event (moved, trashed, purged, inherit_changed, acl_changed) on `r`.
-    async fn lifecycle(&self, r: ResourceId, ty: &str, parent: Option<ResourceId>, event: &'static str) {
+    async fn lifecycle(
+        &self,
+        r: ResourceId,
+        ty: &str,
+        parent: Option<ResourceId>,
+        event: &'static str,
+    ) {
         let tid = self.tid();
         let tenant = self.tenant;
         let space = self.space;
@@ -560,7 +572,10 @@ impl Env {
         self.az
             .transaction(move |tx| {
                 Box::pin(async move {
-                    let v: i64 = sqlx::query_scalar(sql).bind(tid).fetch_one(tx.conn()).await?;
+                    let v: i64 = sqlx::query_scalar(sql)
+                        .bind(tid)
+                        .fetch_one(tx.conn())
+                        .await?;
                     Ok(v)
                 })
             })
@@ -591,7 +606,9 @@ impl Env {
             .transaction(move |tx| {
                 let sql = sql.clone();
                 Box::pin(async move {
-                    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(tx.conn()).await?;
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                        .execute(tx.conn())
+                        .await?;
                     Ok(())
                 })
             })
@@ -701,7 +718,11 @@ async fn wait_fresh(n: &Node, env: &Env) {
     while !n.consumer.is_fresh() {
         env.publisher.publish_once().await.unwrap();
         n.consumer.poll_once().await.unwrap();
-        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", n.consumer.staleness());
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            n.consumer.staleness()
+        );
     }
 }
 
@@ -711,7 +732,9 @@ async fn wait_fresh(n: &Node, env: &Env) {
 async fn projector_orders_is_idempotent_and_stalls_on_gap_and_unknown_events() {
     let Some(env) = setup().await else { return };
     let alice = env.user("alice").await;
-    let folder = env.create(Some(env.space), "devfixture.folder", Some(alice)).await;
+    let folder = env
+        .create(Some(env.space), "devfixture.folder", Some(alice))
+        .await;
     // Two concurrent projectors: CAS on positions, nothing applied twice.
     // A second, independent worker.
     let p2 = Projector::new(
@@ -760,8 +783,20 @@ async fn projector_orders_is_idempotent_and_stalls_on_gap_and_unknown_events() {
     // Gap: two events on one resource, the first one lost → stall, never skip.
     let bob = env.user("bob").await;
     env.projector.run_once().await.unwrap();
-    env.share(folder, rev::SHARE_CREATED, vec![user_tuple("viewer", bob, None)], vec![]).await;
-    env.share(folder, rev::SHARE_REVOKED, vec![], vec![user_tuple("viewer", bob, None)]).await;
+    env.share(
+        folder,
+        rev::SHARE_CREATED,
+        vec![user_tuple("viewer", bob, None)],
+        vec![],
+    )
+    .await;
+    env.share(
+        folder,
+        rev::SHARE_REVOKED,
+        vec![],
+        vec![user_tuple("viewer", bob, None)],
+    )
+    .await;
     let p = Outbox::partition_for(&folder.into_uuid());
     let head = Outbox::heads(&env.rs, env.tid())
         .await
@@ -774,12 +809,14 @@ async fn projector_orders_is_idempotent_and_stalls_on_gap_and_unknown_events() {
     env.rs
         .transaction(move |tx| {
             Box::pin(async move {
-                sqlx::query("DELETE FROM outbox WHERE tenant_id = $1 AND partition = $2 AND sequence = $3")
-                    .bind(tid)
-                    .bind(p)
-                    .bind(head - 1)
-                    .execute(tx.conn())
-                    .await?;
+                sqlx::query(
+                    "DELETE FROM outbox WHERE tenant_id = $1 AND partition = $2 AND sequence = $3",
+                )
+                .bind(tid)
+                .bind(p)
+                .bind(head - 1)
+                .execute(tx.conn())
+                .await?;
                 Ok(())
             })
         })
@@ -795,7 +832,8 @@ async fn projector_orders_is_idempotent_and_stalls_on_gap_and_unknown_events() {
         "{out:?}"
     );
     assert_eq!(
-        env.scalar("SELECT count(*) FROM projector_stalls WHERE tenant_id = $1").await,
+        env.scalar("SELECT count(*) FROM projector_stalls WHERE tenant_id = $1")
+            .await,
         1
     );
     // The share never reached the projection and the partition did not advance.
@@ -808,7 +846,15 @@ async fn projector_orders_is_idempotent_and_stalls_on_gap_and_unknown_events() {
     env.rs
         .transaction(move |tx| {
             Box::pin(async move {
-                append(tx, tenant, "resource.teleported", 1, other.into_uuid(), &1u8).await
+                append(
+                    tx,
+                    tenant,
+                    "resource.teleported",
+                    1,
+                    other.into_uuid(),
+                    &1u8,
+                )
+                .await
             })
         })
         .await
@@ -832,12 +878,26 @@ async fn projector_orders_is_idempotent_and_stalls_on_gap_and_unknown_events() {
 async fn crash_between_source_read_and_authz_commit_applies_exactly_once() {
     let Some(env) = setup().await else { return };
     let alice = env.user("alice").await;
-    let folder = env.create(Some(env.space), "devfixture.folder", Some(alice)).await;
+    let folder = env
+        .create(Some(env.space), "devfixture.folder", Some(alice))
+        .await;
     env.projector.run_once().await.unwrap();
     let bob = env.user("bob").await;
     env.projector.run_once().await.unwrap();
-    env.share(folder, rev::SHARE_CREATED, vec![user_tuple("viewer", bob, None)], vec![]).await;
-    env.share(folder, rev::SHARE_REVOKED, vec![], vec![user_tuple("viewer", bob, None)]).await;
+    env.share(
+        folder,
+        rev::SHARE_CREATED,
+        vec![user_tuple("viewer", bob, None)],
+        vec![],
+    )
+    .await;
+    env.share(
+        folder,
+        rev::SHARE_REVOKED,
+        vec![],
+        vec![user_tuple("viewer", bob, None)],
+    )
+    .await;
     let feed_before = env.feed_kinds().await.len();
     env.projector
         .hooks()
@@ -847,7 +907,8 @@ async fn crash_between_source_read_and_authz_commit_applies_exactly_once() {
     // Nothing committed: no record, no tuple.
     assert_eq!(env.feed_kinds().await.len(), feed_before);
     assert_eq!(
-        env.scalar("SELECT count(*) FROM proj_tuples WHERE tenant_id = $1 AND relation = 'viewer'").await,
+        env.scalar("SELECT count(*) FROM proj_tuples WHERE tenant_id = $1 AND relation = 'viewer'")
+            .await,
         0
     );
     env.projector
@@ -861,7 +922,8 @@ async fn crash_between_source_read_and_authz_commit_applies_exactly_once() {
     assert_eq!(kinds.len(), feed_before + 1, "{kinds:?}");
     assert_eq!(kinds.last().unwrap().1, "resource");
     assert_eq!(
-        env.scalar("SELECT count(*) FROM proj_tuples WHERE tenant_id = $1 AND relation = 'viewer'").await,
+        env.scalar("SELECT count(*) FROM proj_tuples WHERE tenant_id = $1 AND relation = 'viewer'")
+            .await,
         0
     );
     env.t.cleanup().await;
@@ -871,10 +933,17 @@ async fn crash_between_source_read_and_authz_commit_applies_exactly_once() {
 async fn rebuild_fails_closed_then_bumps_epoch_and_reconciler_triggers_it() {
     let Some(env) = setup().await else { return };
     let alice = env.user("alice").await;
-    let folder = env.create(Some(env.space), "devfixture.folder", Some(alice)).await;
+    let folder = env
+        .create(Some(env.space), "devfixture.folder", Some(alice))
+        .await;
     env.settle().await;
-    let epoch0 = env.scalar("SELECT epoch FROM tenant_epochs WHERE tenant_id = $1").await;
-    assert_eq!(epoch0, 1, "initial rebuild of a new tenant bumps the epoch to 1");
+    let epoch0 = env
+        .scalar("SELECT epoch FROM tenant_epochs WHERE tenant_id = $1")
+        .await;
+    assert_eq!(
+        epoch0, 1,
+        "initial rebuild of a new tenant bumps the epoch to 1"
+    );
     let n = env.node(S, None);
     wait_fresh(&n, &env).await;
     assert!(env.allowed(&n, alice, folder, "view").await.unwrap());
@@ -894,7 +963,8 @@ async fn rebuild_fails_closed_then_bumps_epoch_and_reconciler_triggers_it() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(env.projector.rebuild_tenant(env.tenant).await.unwrap());
     assert_eq!(
-        env.scalar("SELECT epoch FROM tenant_epochs WHERE tenant_id = $1").await,
+        env.scalar("SELECT epoch FROM tenant_epochs WHERE tenant_id = $1")
+            .await,
         2
     );
     assert_eq!(env.feed_kinds().await.last().unwrap().1, "epoch");
@@ -915,13 +985,18 @@ async fn rebuild_fails_closed_then_bumps_epoch_and_reconciler_triggers_it() {
             break;
         }
     }
-    assert!(!found.is_empty(), "reconciler did not detect the divergence");
+    assert!(
+        !found.is_empty(),
+        "reconciler did not detect the divergence"
+    );
     assert_eq!(
-        env.scalar("SELECT epoch FROM tenant_epochs WHERE tenant_id = $1").await,
+        env.scalar("SELECT epoch FROM tenant_epochs WHERE tenant_id = $1")
+            .await,
         3
     );
     assert_eq!(
-        env.scalar("SELECT count(*) FROM proj_tuples WHERE tenant_id = $1 AND relation = 'owner'").await,
+        env.scalar("SELECT count(*) FROM proj_tuples WHERE tenant_id = $1 AND relation = 'owner'")
+            .await,
         1
     );
     env.t.cleanup().await;
@@ -933,14 +1008,35 @@ async fn feed_is_contiguous_and_signed_under_concurrent_projectors() {
     let alice = env.user("alice").await;
     let mut folders = Vec::new();
     for _ in 0..6 {
-        folders.push(env.create(Some(env.space), "devfixture.folder", Some(alice)).await);
+        folders.push(
+            env.create(Some(env.space), "devfixture.folder", Some(alice))
+                .await,
+        );
     }
     env.projector.run_once().await.unwrap();
     let bob = env.user("bob").await;
     for f in &folders {
-        env.share(*f, rev::SHARE_CREATED, vec![user_tuple("viewer", bob, None)], vec![]).await;
-        env.share(*f, rev::SHARE_REVOKED, vec![], vec![user_tuple("viewer", bob, None)]).await;
-        env.lifecycle(*f, "devfixture.folder", Some(env.space), rev::RESOURCE_ACL_CHANGED).await;
+        env.share(
+            *f,
+            rev::SHARE_CREATED,
+            vec![user_tuple("viewer", bob, None)],
+            vec![],
+        )
+        .await;
+        env.share(
+            *f,
+            rev::SHARE_REVOKED,
+            vec![],
+            vec![user_tuple("viewer", bob, None)],
+        )
+        .await;
+        env.lifecycle(
+            *f,
+            "devfixture.folder",
+            Some(env.space),
+            rev::RESOURCE_ACL_CHANGED,
+        )
+        .await;
     }
     let p2 = env.projector.clone();
     let p3 = env.projector.clone();
@@ -956,10 +1052,13 @@ async fn feed_is_contiguous_and_signed_under_concurrent_projectors() {
     // Initial rebuild (rebuild + epoch records) + 2 per folder.
     assert_eq!(kinds.len(), 2 + 2 * folders.len(), "{kinds:?}");
     assert_eq!(
-        env.scalar("SELECT head FROM tenant_feed_heads WHERE tenant_id = $1").await,
+        env.scalar("SELECT head FROM tenant_feed_heads WHERE tenant_id = $1")
+            .await,
         kinds.len() as i64
     );
-    let resolver = cs_authz::signing::load_feed_resolver(&env.az).await.unwrap();
+    let resolver = cs_authz::signing::load_feed_resolver(&env.az)
+        .await
+        .unwrap();
     let tid = env.tid();
     let recs: Vec<Vec<u8>> = env
         .az
@@ -1035,14 +1134,18 @@ async fn two_concurrent_heartbeat_publishers_keep_heads_monotone() {
     pa.await.unwrap();
     pb.await.unwrap();
     env.publisher.publish_once().await.unwrap();
-    let resolver = cs_authz::signing::load_feed_resolver(&env.az).await.unwrap();
+    let resolver = cs_authz::signing::load_feed_resolver(&env.az)
+        .await
+        .unwrap();
     let rows: Vec<(i64, Vec<u8>)> = env
         .az
         .transaction(|tx| {
             Box::pin(async move {
-                Ok(sqlx::query_as("SELECT hb_seq, envelope FROM heartbeats ORDER BY hb_seq")
-                    .fetch_all(tx.conn())
-                    .await?)
+                Ok(
+                    sqlx::query_as("SELECT hb_seq, envelope FROM heartbeats ORDER BY hb_seq")
+                        .fetch_all(tx.conn())
+                        .await?,
+                )
             })
         })
         .await
@@ -1071,7 +1174,9 @@ async fn two_concurrent_heartbeat_publishers_keep_heads_monotone() {
 async fn consumer_goes_stale_within_s_for_every_trigger_and_fails_closed() {
     let Some(env) = setup().await else { return };
     let alice = env.user("alice").await;
-    let folder = env.create(Some(env.space), "devfixture.folder", Some(alice)).await;
+    let folder = env
+        .create(Some(env.space), "devfixture.folder", Some(alice))
+        .await;
     env.settle().await;
     let s = Duration::from_millis(1_000);
     // Starting node: stale until a newer heartbeat is observed.
@@ -1089,7 +1194,10 @@ async fn consumer_goes_stale_within_s_for_every_trigger_and_fails_closed() {
         if n.consumer.staleness() == Some(StaleReason::HeartbeatAge) {
             break;
         }
-        assert!(t0.elapsed() <= s + Duration::from_millis(300), "not stale within S");
+        assert!(
+            t0.elapsed() <= s + Duration::from_millis(300),
+            "not stale within S"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let e = env.allowed(&n, alice, folder, "view").await.unwrap_err();
@@ -1128,10 +1236,12 @@ async fn consumer_goes_stale_within_s_for_every_trigger_and_fails_closed() {
         env.az
             .transaction(move |tx| {
                 Box::pin(async move {
-                    Ok(sqlx::query_scalar("SELECT envelope FROM heartbeats WHERE hb_seq = $1")
-                        .bind(seq)
-                        .fetch_one(tx.conn())
-                        .await?)
+                    Ok(
+                        sqlx::query_scalar("SELECT envelope FROM heartbeats WHERE hb_seq = $1")
+                            .bind(seq)
+                            .fetch_one(tx.conn())
+                            .await?,
+                    )
                 })
             })
             .await
@@ -1187,7 +1297,9 @@ async fn valkey_entry_from_node_a_is_not_used_by_node_b_after_a_later_record() {
         return;
     };
     let alice = env.user("alice").await;
-    let folder = env.create(Some(env.space), "devfixture.folder", Some(alice)).await;
+    let folder = env
+        .create(Some(env.space), "devfixture.folder", Some(alice))
+        .await;
     env.settle().await;
     let a = env.node(S, Some(&url));
     let b = env.node(S, Some(&url));
@@ -1196,7 +1308,14 @@ async fn valkey_entry_from_node_a_is_not_used_by_node_b_after_a_later_record() {
     // A evaluates and writes the entry to Valkey.
     let (d, cached) = a
         .gate
-        .check(env.tenant, Principal::User(alice), folder, "view", Consistency::default(), AUD)
+        .check(
+            env.tenant,
+            Principal::User(alice),
+            folder,
+            "view",
+            Consistency::default(),
+            AUD,
+        )
         .await
         .unwrap();
     assert!(d.allow && !cached);
@@ -1206,9 +1325,17 @@ async fn valkey_entry_from_node_a_is_not_used_by_node_b_after_a_later_record() {
         principal: Principal::User(alice).subject(),
         permission: "view".into(),
     };
-    let req = b.gate.ads().requirement(env.tenant, Consistency::default()).await.unwrap();
+    let req = b
+        .gate
+        .ads()
+        .requirement(env.tenant, Consistency::default())
+        .await
+        .unwrap();
     let hit = b.cache.get(&key, &req).await;
-    assert!(matches!(hit, Some((_, cs_authz::cache::Tier::Valkey))), "B reads A's entry while it is current");
+    assert!(
+        matches!(hit, Some((_, cs_authz::cache::Tier::Valkey))),
+        "B reads A's entry while it is current"
+    );
     RecordListener::flush(b.cache.as_ref());
     // A later revocation record for the tenant (no source head moves), applied by B only.
     let s = env.signer.clone();
@@ -1239,12 +1366,27 @@ async fn valkey_entry_from_node_a_is_not_used_by_node_b_after_a_later_record() {
     env.publisher.publish_once().await.unwrap();
     b.consumer.poll_once().await.unwrap();
     assert!(b.consumer.is_fresh());
-    let req = b.gate.ads().requirement(env.tenant, Consistency::default()).await.unwrap();
-    assert!(b.cache.get(&key, &req).await.is_none(), "B must not use A's older entry");
+    let req = b
+        .gate
+        .ads()
+        .requirement(env.tenant, Consistency::default())
+        .await
+        .unwrap();
+    assert!(
+        b.cache.get(&key, &req).await.is_none(),
+        "B must not use A's older entry"
+    );
     // B evaluates afresh (still allowed: the record revoked nothing of alice's).
     let (_, cached) = b
         .gate
-        .check(env.tenant, Principal::User(alice), folder, "view", Consistency::default(), AUD)
+        .check(
+            env.tenant,
+            Principal::User(alice),
+            folder,
+            "view",
+            Consistency::default(),
+            AUD,
+        )
         .await
         .unwrap();
     assert!(!cached);
@@ -1255,7 +1397,9 @@ async fn valkey_entry_from_node_a_is_not_used_by_node_b_after_a_later_record() {
 async fn valkey_unavailable_means_misses_only() {
     let Some(env) = setup().await else { return };
     let alice = env.user("alice").await;
-    let folder = env.create(Some(env.space), "devfixture.folder", Some(alice)).await;
+    let folder = env
+        .create(Some(env.space), "devfixture.folder", Some(alice))
+        .await;
     env.settle().await;
     let n = env.node(S, Some("redis://127.0.0.1:1"));
     wait_fresh(&n, &env).await;
@@ -1270,7 +1414,9 @@ async fn valkey_unavailable_means_misses_only() {
 async fn expired_tuple_stops_granting_mid_ttl() {
     let Some(env) = setup().await else { return };
     let alice = env.user("alice").await;
-    let folder = env.create(Some(env.space), "devfixture.folder", Some(alice)).await;
+    let folder = env
+        .create(Some(env.space), "devfixture.folder", Some(alice))
+        .await;
     let bob = env.user("bob").await;
     env.settle().await;
     let exp_us = (std::time::SystemTime::now()
@@ -1278,20 +1424,43 @@ async fn expired_tuple_stops_granting_mid_ttl() {
         .unwrap()
         .as_micros() as i64)
         + 4_000_000;
-    env.share(folder, rev::SHARE_CREATED, vec![user_tuple("viewer", bob, Some(exp_us))], vec![]).await;
+    env.share(
+        folder,
+        rev::SHARE_CREATED,
+        vec![user_tuple("viewer", bob, Some(exp_us))],
+        vec![],
+    )
+    .await;
     env.settle().await;
     let n = env.node(Duration::from_secs(10), None);
     wait_fresh(&n, &env).await;
     let (d, _) = n
         .gate
-        .check(env.tenant, Principal::User(bob), folder, "view", Consistency::default(), AUD)
+        .check(
+            env.tenant,
+            Principal::User(bob),
+            folder,
+            "view",
+            Consistency::default(),
+            AUD,
+        )
         .await
         .unwrap();
     assert!(d.allow);
-    assert!(d.expires_at_ms <= exp_us / 1000, "decision expiry bounded by the tuple");
+    assert!(
+        d.expires_at_ms <= exp_us / 1000,
+        "decision expiry bounded by the tuple"
+    );
     let (_, cached) = n
         .gate
-        .check(env.tenant, Principal::User(bob), folder, "view", Consistency::default(), AUD)
+        .check(
+            env.tenant,
+            Principal::User(bob),
+            folder,
+            "view",
+            Consistency::default(),
+            AUD,
+        )
         .await
         .unwrap();
     assert!(cached, "second check is a cache hit");
@@ -1316,21 +1485,38 @@ async fn expired_tuple_stops_granting_mid_ttl() {
 async fn source_head_barrier_binds_a_committed_revocation_with_the_projector_paused() {
     let Some(env) = setup().await else { return };
     let alice = env.user("alice").await;
-    let folder = env.create(Some(env.space), "devfixture.folder", Some(alice)).await;
+    let folder = env
+        .create(Some(env.space), "devfixture.folder", Some(alice))
+        .await;
     let bob = env.user("bob").await;
     env.settle().await;
-    env.share(folder, rev::SHARE_CREATED, vec![user_tuple("viewer", bob, None)], vec![]).await;
+    env.share(
+        folder,
+        rev::SHARE_CREATED,
+        vec![user_tuple("viewer", bob, None)],
+        vec![],
+    )
+    .await;
     env.settle().await;
     let n = env.node(Duration::from_secs(10), None);
     wait_fresh(&n, &env).await;
     assert!(env.allowed(&n, bob, folder, "view").await.unwrap());
-    assert!(env.allowed(&n, bob, folder, "view").await.unwrap(), "cached allow");
+    assert!(
+        env.allowed(&n, bob, folder, "view").await.unwrap(),
+        "cached allow"
+    );
     // Pause the projector, commit the revocation, then ask: never the cached/old allow.
     env.projector
         .hooks()
         .paused
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    env.share(folder, rev::SHARE_REVOKED, vec![], vec![user_tuple("viewer", bob, None)]).await;
+    env.share(
+        folder,
+        rev::SHARE_REVOKED,
+        vec![],
+        vec![user_tuple("viewer", bob, None)],
+    )
+    .await;
     env.projector.run_once().await.unwrap();
     let e = env.allowed(&n, bob, folder, "view").await.unwrap_err();
     assert!(has_code(&e, PROJECTION_BEHIND), "{e:?}");
@@ -1345,7 +1531,11 @@ async fn source_head_barrier_binds_a_committed_revocation_with_the_projector_pau
     // Single-flight: a read is never shared with a request that arrived after it started.
     let before = n.heads.reads();
     for _ in 0..3 {
-        n.gate.ads().requirement(env.tenant, Consistency::default()).await.unwrap();
+        n.gate
+            .ads()
+            .requirement(env.tenant, Consistency::default())
+            .await
+            .unwrap();
     }
     assert_eq!(n.heads.reads() - before, 3);
     env.t.cleanup().await;
@@ -1357,17 +1547,34 @@ async fn revocation_latency_commit_to_applied_is_within_s_for_every_kind() {
     let Some(env) = setup().await else { return };
     let alice = env.user("alice").await;
     let bob = env.user("bob").await;
-    let group = env.admin.create_group(env.tenant, "eng").await.unwrap().group_id;
+    let group = env
+        .admin
+        .create_group(env.tenant, "eng")
+        .await
+        .unwrap()
+        .group_id;
     env.admin
         .add_member(env.tenant, group, Member::User(bob), None)
         .await
         .unwrap();
     let mut folders = Vec::new();
     for _ in 0..8 {
-        folders.push(env.create(Some(env.space), "devfixture.folder", Some(alice)).await);
+        folders.push(
+            env.create(Some(env.space), "devfixture.folder", Some(alice))
+                .await,
+        );
     }
     for f in &folders[..2] {
-        env.share(*f, rev::SHARE_CREATED, vec![group_tuple("viewer", group), user_tuple("viewer", bob, None)], vec![]).await;
+        env.share(
+            *f,
+            rev::SHARE_CREATED,
+            vec![
+                group_tuple("viewer", group),
+                user_tuple("viewer", bob, None),
+            ],
+            vec![],
+        )
+        .await;
     }
     env.settle().await;
     let (stx, srx) = tokio::sync::watch::channel(false);
@@ -1406,26 +1613,66 @@ async fn revocation_latency_commit_to_applied_is_within_s_for_every_kind() {
         "identity.tenant.policy_changed",
     ] {
         let target = n.consumer.applied_seq(env.tenant)
-            + if kind == "identity.tenant.policy_changed" { 2 } else { 1 };
+            + if kind == "identity.tenant.policy_changed" {
+                2
+            } else {
+                1
+            };
         let started = Instant::now();
         match kind {
             "share.revoked" => {
-                env.share(folders[0], rev::SHARE_REVOKED, vec![], vec![user_tuple("viewer", bob, None)]).await
+                env.share(
+                    folders[0],
+                    rev::SHARE_REVOKED,
+                    vec![],
+                    vec![user_tuple("viewer", bob, None)],
+                )
+                .await
             }
             "resource.acl_changed" => {
-                env.lifecycle(folders[1], "devfixture.folder", Some(env.space), rev::RESOURCE_ACL_CHANGED).await
+                env.lifecycle(
+                    folders[1],
+                    "devfixture.folder",
+                    Some(env.space),
+                    rev::RESOURCE_ACL_CHANGED,
+                )
+                .await
             }
             "resource.moved" => {
-                env.lifecycle(folders[2], "devfixture.folder", Some(env.space), rev::RESOURCE_MOVED).await
+                env.lifecycle(
+                    folders[2],
+                    "devfixture.folder",
+                    Some(env.space),
+                    rev::RESOURCE_MOVED,
+                )
+                .await
             }
             "resource.inherit_changed" => {
-                env.lifecycle(folders[3], "devfixture.folder", Some(env.space), rev::RESOURCE_INHERIT_CHANGED).await
+                env.lifecycle(
+                    folders[3],
+                    "devfixture.folder",
+                    Some(env.space),
+                    rev::RESOURCE_INHERIT_CHANGED,
+                )
+                .await
             }
             "resource.trashed" => {
-                env.lifecycle(folders[4], "devfixture.folder", Some(env.space), rev::RESOURCE_TRASHED).await
+                env.lifecycle(
+                    folders[4],
+                    "devfixture.folder",
+                    Some(env.space),
+                    rev::RESOURCE_TRASHED,
+                )
+                .await
             }
             "resource.purged" => {
-                env.lifecycle(folders[4], "devfixture.folder", Some(env.space), rev::RESOURCE_PURGED).await
+                env.lifecycle(
+                    folders[4],
+                    "devfixture.folder",
+                    Some(env.space),
+                    rev::RESOURCE_PURGED,
+                )
+                .await
             }
             "link_share.revoked" => {
                 let tenant = env.tenant;
@@ -1470,7 +1717,13 @@ async fn revocation_latency_commit_to_applied_is_within_s_for_every_kind() {
                     version: 3,
                     via: "test".into(),
                 };
-                env.id_event(idev::USER_DISABLED, bob.into_uuid(), &p, Some((bob, "disabled"))).await;
+                env.id_event(
+                    idev::USER_DISABLED,
+                    bob.into_uuid(),
+                    &p,
+                    Some((bob, "disabled")),
+                )
+                .await;
             }
             "identity.session.revoked" => {
                 let p = SessionRevoked {
@@ -1480,7 +1733,8 @@ async fn revocation_latency_commit_to_applied_is_within_s_for_every_kind() {
                     generation: 2,
                     reason: "test",
                 };
-                env.id_event("identity.session.revoked", alice.into_uuid(), &p, None).await;
+                env.id_event("identity.session.revoked", alice.into_uuid(), &p, None)
+                    .await;
             }
             "identity.credentials.changed" => {
                 let p = CredentialsChanged {
@@ -1489,7 +1743,8 @@ async fn revocation_latency_commit_to_applied_is_within_s_for_every_kind() {
                     method: "opaque",
                     reason: "test",
                 };
-                env.id_event("identity.credentials.changed", alice.into_uuid(), &p, None).await;
+                env.id_event("identity.credentials.changed", alice.into_uuid(), &p, None)
+                    .await;
             }
             _ => {
                 let p = idev::TenantPolicyChanged {
@@ -1504,23 +1759,34 @@ async fn revocation_latency_commit_to_applied_is_within_s_for_every_kind() {
                     changed_keys: vec!["link_sharing".into()],
                     via: "test".into(),
                 };
-                env.id_event(idev::TENANT_POLICY_CHANGED, env.tid(), &p, None).await;
+                env.id_event(idev::TENANT_POLICY_CHANGED, env.tid(), &p, None)
+                    .await;
             }
         }
         let committed = started.elapsed();
         while n.consumer.applied_seq(env.tenant) < target {
-            assert!(started.elapsed() < Duration::from_secs(10), "{kind}: never applied");
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{kind}: never applied"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let lat = started.elapsed().saturating_sub(committed);
-        assert!(n.consumer.is_fresh(), "{kind}: consumer stale: {:?}", n.consumer.staleness());
+        assert!(
+            n.consumer.is_fresh(),
+            "{kind}: consumer stale: {:?}",
+            n.consumer.staleness()
+        );
         results.push((kind, lat));
     }
     let _ = stx.send(true);
     wk.await.unwrap();
     cons.await.unwrap();
     for (k, l) in &results {
-        println!("revocation latency commit->applied {k}: {} ms", l.as_millis());
+        println!(
+            "revocation latency commit->applied {k}: {} ms",
+            l.as_millis()
+        );
     }
     for (k, l) in &results {
         assert!(*l <= S, "{k}: {l:?} > S");

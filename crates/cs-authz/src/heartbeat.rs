@@ -223,7 +223,10 @@ impl Publisher {
 }
 
 /// Verify and decode a heartbeat envelope.
-pub fn verify_heartbeat(env: &[u8], resolver: &dyn KeyResolver) -> Result<Heartbeat, FeedRejection> {
+pub fn verify_heartbeat(
+    env: &[u8],
+    resolver: &dyn KeyResolver,
+) -> Result<Heartbeat, FeedRejection> {
     let p = feed::open_versioned(
         env,
         Context::WatermarkHeartbeat,

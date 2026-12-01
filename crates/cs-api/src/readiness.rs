@@ -59,7 +59,9 @@ impl ReadinessBarrier for MigrationsCurrent {
 /// Revocation freshness of this API node (M2 contract §6.7). Implemented over the authz
 /// revocation consumer by the binary; `cs-api` stays independent of the authz crate.
 pub trait RevocationGate: Send + Sync {
-    /// `Err(unavailable, revocation_stale)` while the node is stale.
+    /// `Err(unavailable, revocation_stale)` while the node is stale. Returns the platform
+    /// error directly (cold path), like the rest of the HTTP layer.
+    #[allow(clippy::result_large_err)]
     fn ensure_fresh(&self) -> Result<(), cs_common::Error>;
     /// Whether a watermark heartbeat has been observed since the consumer (re)loaded.
     fn heartbeat_observed(&self) -> bool;
