@@ -233,7 +233,35 @@ impl RateLimiter {
         self.check_at(keys, unix_ms()).await
     }
 
+    /// Like [`Self::check`] with an explicit per-minute limit per key (M2 §8.3 link-resolve
+    /// limits are tenant policies). The local fallback allows limit/N per node, at least 1.
+    pub async fn check_limits(&self, keys: &[(Key, i64)]) -> AuthResult<Backend> {
+        let ks: Vec<Key> = keys.iter().map(|(k, _)| k.clone()).collect();
+        let lims: Vec<i64> = keys.iter().map(|(_, l)| *l).collect();
+        self.check_inner(&ks, Some(&lims), unix_ms()).await
+    }
+
     async fn check_at(&self, keys: &[Key], now_ms: i64) -> AuthResult<Backend> {
+        self.check_inner(keys, None, now_ms).await
+    }
+
+    async fn check_inner(
+        &self,
+        keys: &[Key],
+        limits: Option<&[i64]>,
+        now_ms: i64,
+    ) -> AuthResult<Backend> {
+        let limit_of = |i: usize, k: &Key| -> i64 {
+            limits
+                .and_then(|l| l.get(i).copied())
+                .unwrap_or_else(|| self.limits.limit(k.dimension))
+        };
+        let local_of = |i: usize, k: &Key| -> i64 {
+            match limits.and_then(|l| l.get(i).copied()) {
+                Some(l) => (l / self.limits.node_count).max(1),
+                None => self.limits.local_limit(k.dimension),
+            }
+        };
         let window = now_ms.div_euclid(WINDOW_SECS * 1000);
         let retry = u64::try_from((window + 1) * WINDOW_SECS * 1000 - now_ms)
             .unwrap_or(1000)
@@ -246,7 +274,8 @@ impl RateLimiter {
             let over = keys
                 .iter()
                 .zip(&counts)
-                .any(|(k, n)| *n > self.limits.limit(k.dimension));
+                .enumerate()
+                .any(|(i, (k, n))| *n > limit_of(i, k));
             return if over {
                 Err(rate_limited(retry))
             } else {
@@ -264,10 +293,10 @@ impl RateLimiter {
                 m.retain(|k, _| k.contains(&suffix));
             }
             let mut over = false;
-            for (k, rk) in keys.iter().zip(&rkeys) {
+            for (i, (k, rk)) in keys.iter().zip(&rkeys).enumerate() {
                 let n = m.entry(rk.clone()).or_insert(0);
                 *n += 1;
-                over |= *n > self.limits.local_limit(k.dimension);
+                over |= *n > local_of(i, k);
             }
             // Drop buckets of past windows.
             let current = format!(":{window}:");

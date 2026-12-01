@@ -40,6 +40,8 @@ pub mod idem;
 pub mod invitations;
 pub mod jws;
 pub mod keys;
+pub mod link_token;
+pub mod manage;
 pub mod me;
 pub mod mfa;
 pub mod notify;
