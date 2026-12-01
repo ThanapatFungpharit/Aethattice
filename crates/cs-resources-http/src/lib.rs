@@ -542,3 +542,37 @@ pub(crate) fn epoch_of(decisions: &[Decision]) -> Epoch {
         .max()
         .unwrap_or(Epoch::ZERO)
 }
+
+/// KMS key name of the consistency-context signing key.
+pub const CONTEXT_KEY_NAME: &str = "consistency-context";
+
+/// A resolver that accepts only versions of one named key, and only for consistency contexts
+/// and snapshot handles (the KMS resolver itself does not bind keys to contexts).
+pub struct ContextKeyResolver {
+    pub inner: Arc<dyn KeyResolver>,
+    pub key_name: String,
+}
+
+impl std::fmt::Debug for ContextKeyResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContextKeyResolver")
+            .field("key_name", &self.key_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeyResolver for ContextKeyResolver {
+    fn resolve(
+        &self,
+        key_id: &cs_crypto::sig::KeyId,
+        context: cs_crypto::sig::Context,
+    ) -> Result<cs_crypto::VerifyingKey, cs_crypto::sig::SigError> {
+        use cs_crypto::sig::Context as C;
+        if key_id.name() != self.key_name
+            || !matches!(context, C::ConsistencyContext | C::SnapshotHandle)
+        {
+            return Err(cs_crypto::sig::SigError::UnknownKey);
+        }
+        self.inner.resolve(key_id, context)
+    }
+}

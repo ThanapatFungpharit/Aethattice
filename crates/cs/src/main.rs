@@ -98,6 +98,15 @@ enum AdminCmd {
     /// Administrator-assisted account recovery (M1 contract §4, rev 10).
     #[command(subcommand)]
     Recovery(RecoveryCmd),
+    /// Grant `admin` on the tenant's `core.tenant` resource to a user (M2 contract §11.1:
+    /// recovery from lost admins). One resources-domain transaction with an outbox event; the
+    /// tenant resource must exist (the worker creates it).
+    GrantTenantAdmin {
+        #[arg(long)]
+        tenant: TenantId,
+        #[arg(long)]
+        user: UserId,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -345,22 +354,47 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
         let (Some((az, rs, id)), Some(kms)) = (authz_pools.clone(), kms.clone()) else {
             return Err("cs: the worker role needs [domains.authz], [domains.resources], [domains.identity] and [kms]".into());
         };
-        tasks.push(start_authz_worker(&cfg, az, rs, id, kms, &iss, dev, rx.clone()).await?);
+        tasks.push(
+            start_authz_worker(
+                &cfg,
+                az.clone(),
+                rs.clone(),
+                id.clone(),
+                kms,
+                &iss,
+                dev,
+                rx.clone(),
+            )
+            .await?,
+        );
+        let Some(ops) = by_domain.get(&DomainId::Operations).cloned() else {
+            return Err("cs: the worker role needs [domains.operations] (creation sagas)".into());
+        };
+        tasks.extend(start_resources_worker(rs, id, az, ops, rx.clone())?);
     }
     let mut gate_ext = None;
     if cfg.roles.contains(&Role::Api)
         && let (Some((az, rs, id)), Some(kms)) = (authz_pools.clone(), kms.clone())
     {
-        let (gate, task) =
-            start_authz_api(&cfg, az.clone(), rs, id, kms, &iss, dev, rx.clone()).await?;
+        let (gate, task) = start_authz_api(
+            &cfg,
+            az.clone(),
+            rs.clone(),
+            id,
+            kms.clone(),
+            &iss,
+            dev,
+            rx.clone(),
+        )
+        .await?;
         let rg: Arc<dyn cs_api::RevocationGate> = Arc::new(ConsumerGate(gate.consumer().clone()));
         barriers.push(Arc::new(cs_api::RevocationBarrier(rg.clone())));
         barriers.push(Arc::new(cs_api::ProjectionBarrier {
-            authz: az,
-            gate: rg,
+            authz: az.clone(),
+            gate: rg.clone(),
         }));
         tasks.push(task);
-        gate_ext = Some(gate);
+        gate_ext = Some((gate, rg, az, rs, kms));
     } else if cfg.roles.contains(&Role::Api) {
         tracing::warn!(
             "authorization disabled: it needs [domains.authz], [domains.resources], [domains.identity] and [kms]"
@@ -411,8 +445,30 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
                 dev,
             )
             .map_err(|e| format!("cs: invalid [notifier]: {}", admin_error(&e)))?;
-            let auth = auth.with_notifier(notifier);
-            routes = routes.merge(cs_identity::http::routes(Arc::new(auth)));
+            let auth = Arc::new(auth.with_notifier(notifier));
+            routes = routes.merge(cs_identity::http::routes(auth.clone()));
+            // M2 resource routes (contract §5, §7.4): need the authz gate and the operations
+            // domain (creation sagas).
+            match (&gate_ext, by_domain.get(&DomainId::Operations)) {
+                (Some((gate, rg, az, rs, kms)), Some(ops)) => {
+                    let api = build_resources_api(
+                        &cfg,
+                        gate.clone(),
+                        auth,
+                        az.clone(),
+                        rs.clone(),
+                        ops.clone(),
+                        kms.clone(),
+                        &iss,
+                        dev,
+                    )
+                    .await?;
+                    routes = routes.merge(cs_resources_http::routes(Arc::new(api), rg.clone()));
+                }
+                _ => tracing::warn!(
+                    "resource routes disabled: they need the authz gate and [domains.operations]"
+                ),
+            }
         }
         _ => tracing::warn!(
             "identity routes disabled: they need [domains.identity] and a [kms] section"
@@ -420,7 +476,7 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
     }
     // The authz gate is available to every route as an axum extension; later slices wrap their
     // protected routers with `cs_api::protected` and call `AuthzGate::check`.
-    if let Some(g) = gate_ext {
+    if let Some((g, ..)) = gate_ext {
         routes = routes.layer(axum::Extension(g));
     }
     let roles: Vec<&str> = cfg.roles.iter().map(|r| r.as_str()).collect();
@@ -613,6 +669,124 @@ async fn start_authz_api(
     Ok((gate, tokio::spawn(consumer.run(shutdown))))
 }
 
+/// The creation-saga executor over the operations and resources domains.
+fn resources_executor(
+    ops: DomainPool,
+    resources: DomainPool,
+    svc: &cs_resources::ResourceService,
+) -> Result<cs_ops::saga::SagaExecutor, String> {
+    let mut pools = std::collections::BTreeMap::new();
+    pools.insert(DomainId::Resources, resources);
+    let mut e = cs_ops::saga::SagaExecutor::new(ops, pools);
+    e.register(Arc::new(cs_resources::CreationSaga::with_router(
+        *svc.policy(),
+        svc.router().clone(),
+    )))
+    .map_err(|e| format!("cs: creation saga: {e}"))?;
+    Ok(e)
+}
+
+/// Worker role, resources tasks (M2 contract §11, §16): the resources worker (type mirror,
+/// tenant resources, personal spaces, first-admin tuples, snapshot backfill), the saga
+/// reconciler and the trash-retention purge. Each is safe with N concurrent workers.
+fn start_resources_worker(
+    resources: DomainPool,
+    identity: DomainPool,
+    authz: DomainPool,
+    ops: DomainPool,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
+    let svc = cs_resources::ResourceService::new(
+        resources.clone(),
+        cs_resources::ResourcesPolicy::default(),
+    )
+    .map_err(|e| format!("cs: resources policy: {e}"))?;
+    let exec = Arc::new(resources_executor(ops, resources, &svc)?);
+    let worker =
+        cs_resources::worker::ResourcesWorker::new(svc.clone(), exec.clone(), identity, authz);
+    let mut tasks = vec![tokio::spawn(
+        worker.run(Duration::from_millis(250), shutdown.clone()),
+    )];
+    let rec = cs_ops::saga::Reconciler::new(exec);
+    let mut s1 = shutdown.clone();
+    tasks.push(tokio::spawn(async move {
+        rec.run(Duration::from_secs(5), async move {
+            let _ = s1.wait_for(|v| *v).await;
+        })
+        .await;
+    }));
+    let mut s2 = shutdown;
+    tasks.push(tokio::spawn(async move {
+        loop {
+            if let Err(e) = svc.purge_due(100).await {
+                tracing::warn!(error = %e, "trash-retention purge pass failed");
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                _ = s2.wait_for(|v| *v) => return,
+            }
+        }
+    }));
+    Ok(tasks)
+}
+
+/// The `/api/v2` resource API (slice B4a): gate, services, consistency-context signing and
+/// verification, the in-memory `listing-cursor` key.
+#[allow(clippy::too_many_arguments)]
+async fn build_resources_api(
+    cfg: &Config,
+    gate: cs_authz::gate::AuthzGate,
+    auth: Arc<cs_identity::auth::AuthService>,
+    authz: DomainPool,
+    resources: DomainPool,
+    ops: DomainPool,
+    kms: Arc<LocalSoftwareKms>,
+    iss: &str,
+    dev: bool,
+) -> Result<cs_resources_http::ResourcesApi, String> {
+    use cs_kms::Kms as _;
+    let e = |e: cs_common::Error| format!("cs: resource API: {}", admin_error(&e));
+    let svc = cs_resources::ResourceService::new(
+        resources.clone(),
+        cs_resources::ResourcesPolicy::default(),
+    )
+    .map_err(|e| format!("cs: resources policy: {e}"))?;
+    let exec = Arc::new(resources_executor(ops, resources, &svc)?);
+    let key = kms
+        .current(cs_resources_http::CONTEXT_KEY_NAME)
+        .await
+        .map_err(|err| format!("cs: KMS consistency-context key: {err}"))?;
+    let signer = cs_authz::tokens::ArtifactSigner {
+        key_id: key,
+        signer: kms.clone(),
+    };
+    let issuer = cs_authz::tokens::ContextIssuer {
+        iss: iss.to_owned(),
+        signer: signer.clone(),
+    };
+    let cursor_keys =
+        cs_authz::secrets::load(&authz, kms.as_ref(), cs_authz::secrets::LISTING_CURSOR_KEY)
+            .await
+            .map_err(e)?;
+    cs_resources_http::ResourcesApi::new(cs_resources_http::ResourcesApiParts {
+        auth,
+        gate,
+        svc,
+        exec,
+        handles: cs_authz::handles::HandleStore::new(authz, signer),
+        resolver: Arc::new(cs_resources_http::ContextKeyResolver {
+            inner: kms,
+            key_name: cs_resources_http::CONTEXT_KEY_NAME.to_owned(),
+        }),
+        issuer: Arc::new(issuer),
+        cursor_keys,
+        aud: iss.to_owned(),
+        resources_cluster: cluster(cfg, &DomainId::Resources, dev)?,
+        idempotency_retention_hours: cfg.policy.get(PolicyKey::IdempotencyRetentionHours),
+    })
+    .map_err(e)
+}
+
 async fn migrate(path: &Path) -> Result<(), String> {
     let cfg = load(path)?;
     if cfg.domains.is_empty() {
@@ -659,8 +833,59 @@ fn member_of(member: Uuid, kind: MemberKindArg) -> Result<Member, String> {
     })
 }
 
+/// `cs admin grant-tenant-admin`: resources domain only.
+async fn grant_tenant_admin(cfg: &Config, tenant: TenantId, user: UserId) -> Result<(), String> {
+    let dc = cfg
+        .domains
+        .get(&DomainId::Resources)
+        .ok_or("cs admin: no [domains.resources] configured")?;
+    let pool = DomainPool::connect_lazy(
+        DomainId::Resources,
+        dc,
+        RetryPolicy::from_policy(&cfg.policy),
+    )
+    .map_err(|e| format!("cs admin: {e}"))?;
+    let res = async {
+        let set = migration_set(&DomainId::Resources)?;
+        let status = Migrator::status(&pool, &set)
+            .await
+            .map_err(|e| format!("cs admin: resources domain: {e}"))?;
+        if !status.is_current() {
+            return Err(format!(
+                "cs admin: resources domain migrations pending {:?}; run `cs migrate --config <file>` first",
+                status.pending
+            ));
+        }
+        let svc = cs_resources::ResourceService::new(
+            pool.clone(),
+            cs_resources::ResourcesPolicy::default(),
+        )
+        .map_err(|e| format!("cs admin: {e}"))?;
+        let actor = cs_common::id::PrincipalId::from_uuid(user.into_uuid())
+            .map_err(|e| format!("cs admin: {e}"))?;
+        let r = svc
+            .grant_tenant_admin(tenant, user, actor)
+            .await
+            .map_err(|e| admin_error(&cs_common::Error::from(e)))?;
+        match r {
+            Some(rc) => println!(
+                "granted admin tenant_id={tenant} user_id={user} acl_version={}",
+                rc.resource.acl_version
+            ),
+            None => println!("already admin tenant_id={tenant} user_id={user}"),
+        }
+        Ok(())
+    }
+    .await;
+    pool.close().await;
+    res
+}
+
 async fn admin(path: &Path, action: AdminCmd) -> Result<(), String> {
     let cfg = load(path)?;
+    if let AdminCmd::GrantTenantAdmin { tenant, user } = action {
+        return grant_tenant_admin(&cfg, tenant, user).await;
+    }
     let dc = cfg
         .domains
         .get(&DomainId::Identity)
@@ -774,6 +999,9 @@ async fn admin_run(
                 .await
                 .map_err(err)?;
             println!("membership_version={}", c.membership_version);
+        }
+        AdminCmd::GrantTenantAdmin { .. } => {
+            return Err("cs admin: grant-tenant-admin runs against the resources domain".into());
         }
         AdminCmd::SetupLink { tenant, user } => {
             let l = a.issue_setup_link(tenant, user).await.map_err(err)?;
