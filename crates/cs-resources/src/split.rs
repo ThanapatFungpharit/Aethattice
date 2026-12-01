@@ -522,6 +522,10 @@ impl ResourceService {
                             .fetch_optional(tx.conn())
                             .await?;
                             let closed = paused.flatten().ok_or_else(|| bad("split shard not closed"))?;
+                            if a > closed {
+                                // Beyond the last sequence the closed shard ever had.
+                                return fail(invalid());
+                            }
                             if a < closed {
                                 out.push(TranslatedPosition {
                                     shard: s,

@@ -153,8 +153,12 @@ impl ResourceService {
         match r.state {
             ResourceState::Creating => return Err(ResourceError::NotFound),
             ResourceState::Purged => {
-                // A stale schedule entry (crash after the final transaction): drop it.
+                // A stale schedule entry (crash after the final transaction): drop it, and
+                // complete an operation record interrupted after the root's own pivot.
                 self.drop_schedule(tenant, root).await?;
+                if self.complete_purge_record(tenant, root).await? {
+                    return Ok(report);
+                }
                 return Err(ResourceError::NotFound);
             }
             ResourceState::Active => {
@@ -285,6 +289,36 @@ impl ResourceService {
             self.crash_point("purge.batch")?;
         }
         Ok(report)
+    }
+
+    /// Mark the purge record of a purged root completed if it is not yet (every item ran
+    /// before the root, whose result was written in its own pivot). Returns whether this call
+    /// completed it.
+    async fn complete_purge_record(
+        &self,
+        tenant: TenantId,
+        root: ResourceId,
+    ) -> Result<bool, ResourceError> {
+        let op = derived_operation_id(
+            OperationKind::SubtreePurge.as_str(),
+            &[tenant.as_bytes().as_slice(), root.as_bytes().as_slice()],
+        );
+        self.pool()
+            .transaction(move |tx| {
+                Box::pin(async move {
+                    let Some(h) = load_header(tx, tenant, op, true).await? else {
+                        return Ok(false);
+                    };
+                    if matches!(h.state, OperationState::Accepted | OperationState::Running) {
+                        cas_header(tx, tenant, op, h.version, OperationState::Completed, h.item_count)
+                            .await?;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })
+            })
+            .await
+            .map_err(ResourceError::from_db)
     }
 
     /// Re-validate the caller's authorization on the purge root between batches: age fence,
