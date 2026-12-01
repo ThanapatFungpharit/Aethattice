@@ -269,13 +269,17 @@ CREATE TABLE IF NOT EXISTS journal_entries (
   PRIMARY KEY ((tenant_id, shard) HASH, sequence ASC)
 );
 
--- Resumable subtree and bulk jobs (contract §4.3, §5.6, §7.1). Logic arrives with slice B5.
+-- Resumable subtree and bulk jobs (contract §4.3, §5.6, §7.1). The header only (≤ 64 KiB,
+-- App. E); per-item rows live in bulk_operation_items (contract rev 8). An operation is written
+-- `preparing`, its items inserted in transactions of ≤ 1,000 rows, then CASed to `accepted`;
+-- only `accepted` / `running` operations execute.
 CREATE TABLE IF NOT EXISTS bulk_operations (
   tenant_id    uuid        NOT NULL,
   operation_id uuid        NOT NULL,
   kind         text        NOT NULL CHECK (kind IN ('batch_move', 'subtree_purge', 'shard_split', 'rebucket')),
   actor_id     uuid,
-  state        text        NOT NULL CHECK (state IN ('accepted', 'running', 'completed', 'blocked_for_operator')),
+  state        text        NOT NULL CHECK (state IN ('preparing', 'accepted', 'running', 'completed', 'blocked_for_operator')),
+  item_count   bigint      NOT NULL DEFAULT 0 CHECK (item_count >= 0),
   request      bytea       NOT NULL CHECK (octet_length(request) <= 65536),
   cursor       bytea       CHECK (cursor IS NULL OR octet_length(cursor) <= 65536),
   progress     bigint      NOT NULL DEFAULT 0 CHECK (progress >= 0),
@@ -285,4 +289,17 @@ CREATE TABLE IF NOT EXISTS bulk_operations (
   created_at   timestamptz NOT NULL DEFAULT now(),
   updated_at   timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY ((tenant_id, operation_id) HASH)
+);
+
+-- Items of a bulk operation (contract rev 8): one row per item, `result_code` NULL until the
+-- item's own pivot transaction writes it (App. D code or 'ok'); IDs and codes only, no names.
+CREATE TABLE IF NOT EXISTS bulk_operation_items (
+  tenant_id    uuid        NOT NULL,
+  operation_id uuid        NOT NULL,
+  item_index   bigint      NOT NULL CHECK (item_index >= 0),
+  resource_id  uuid        NOT NULL,
+  target       uuid,
+  result_code  text        CHECK (result_code IS NULL OR result_code ~ '^[a-z][a-z0-9_]{0,63}$'),
+  version      bigint      NOT NULL CHECK (version >= 1),
+  PRIMARY KEY ((tenant_id, operation_id) HASH, item_index ASC)
 );

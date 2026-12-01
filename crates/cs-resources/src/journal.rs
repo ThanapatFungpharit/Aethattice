@@ -12,10 +12,12 @@
 //!   NOTHING`).
 //! - Retention (§4.2): nothing is removed in M2 (`low_watermark` = 1). A read below the low
 //!   watermark is `cursor_expired`.
-//! - Online shard split and routing generations > 1 arrive with slice B5.
+//! - Routing and allocation live in [`crate::routing`] (generations ≥ 2 are signed and verified);
+//!   the online shard split is [`crate::split`].
 
 use crate::error::{ResourceError, fail};
-use crate::model::{JournalPosition, ResourceImage, hash_mod};
+use crate::model::{JournalPosition, ResourceImage};
+pub use crate::routing::{Router, Routing, ShardLeaf, current_routing};
 use cs_common::error::Error as CsError;
 use cs_common::id::{EventId, ResourceId, TenantId};
 use cs_db::{DbError, DomainPool, DomainTx};
@@ -80,115 +82,6 @@ impl Operation {
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|o| o.as_str() == s)
     }
-}
-
-/// A routing generation of a tenant's journal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Routing {
-    pub generation: i64,
-    pub shard_count: u32,
-}
-
-impl Routing {
-    /// The shard of `resource` under this routing. Generation 1: `hash mod J`.
-    pub fn shard_for(&self, resource: &ResourceId) -> i32 {
-        hash_mod(resource.as_uuid(), self.shard_count)
-    }
-}
-
-fn internal(msg: &str) -> DbError {
-    DbError::app(CsError::internal(std::io::Error::other(msg.to_owned())))
-}
-
-/// The tenant's current routing, initialising generation 1 with `default_shards` if absent.
-pub async fn current_routing(
-    tx: &mut DomainTx,
-    tenant: TenantId,
-    default_shards: u32,
-) -> Result<Routing, DbError> {
-    for _ in 0..2 {
-        let row: Option<(i64, i32, i32)> = sqlx::query_as(
-            "SELECT routing_generation, shard_count, octet_length(shard_map) FROM journal_routing \
-             WHERE tenant_id = $1 ORDER BY routing_generation DESC LIMIT 1",
-        )
-        .bind(tenant.as_uuid())
-        .fetch_optional(tx.conn())
-        .await?;
-        if let Some((generation, shard_count, map_len)) = row {
-            if generation != 1 || map_len != 0 {
-                // Split routing maps are interpreted by the shard-split slice (B5).
-                return Err(internal(
-                    "journal routing generation > 1 is not supported by this build",
-                ));
-            }
-            let shard_count =
-                u32::try_from(shard_count).map_err(|_| internal("corrupt shard count"))?;
-            return Ok(Routing {
-                generation,
-                shard_count,
-            });
-        }
-        let j = i32::try_from(default_shards).map_err(|_| internal("shard count out of range"))?;
-        sqlx::query(
-            "INSERT INTO journal_routing (tenant_id, routing_generation, shard_count, state) \
-             VALUES ($1, 1, $2, 'active') ON CONFLICT (tenant_id, routing_generation) DO NOTHING",
-        )
-        .bind(tenant.as_uuid())
-        .bind(j)
-        .execute(tx.conn())
-        .await?;
-    }
-    Err(internal("journal routing could not be initialised"))
-}
-
-/// Allocate the next sequence of `resource`'s shard under the counter row lock.
-pub async fn allocate(
-    tx: &mut DomainTx,
-    tenant: TenantId,
-    resource: ResourceId,
-    default_shards: u32,
-) -> Result<JournalPosition, DbError> {
-    let routing = current_routing(tx, tenant, default_shards).await?;
-    let shard = routing.shard_for(&resource);
-    for _ in 0..2 {
-        let row: Option<(i64, Option<i64>)> = sqlx::query_as(
-            "SELECT next_sequence, paused_at FROM journal_counters \
-             WHERE tenant_id = $1 AND shard = $2 FOR UPDATE",
-        )
-        .bind(tenant.as_uuid())
-        .bind(shard)
-        .fetch_optional(tx.conn())
-        .await?;
-        if let Some((next, paused)) = row {
-            if paused.is_some() {
-                // [R15]: never write to a paused shard; the caller waits outside the tx.
-                return fail(ResourceError::ShardPaused);
-            }
-            sqlx::query(
-                "UPDATE journal_counters SET next_sequence = next_sequence + 1 \
-                 WHERE tenant_id = $1 AND shard = $2",
-            )
-            .bind(tenant.as_uuid())
-            .bind(shard)
-            .execute(tx.conn())
-            .await?;
-            return Ok(JournalPosition {
-                routing_generation: routing.generation,
-                shard,
-                sequence: next,
-            });
-        }
-        sqlx::query(
-            "INSERT INTO journal_counters (tenant_id, shard, next_sequence, routing_generation) \
-             VALUES ($1, $2, 1, $3) ON CONFLICT (tenant_id, shard) DO NOTHING",
-        )
-        .bind(tenant.as_uuid())
-        .bind(shard)
-        .bind(routing.generation)
-        .execute(tx.conn())
-        .await?;
-    }
-    Err(internal("journal counter could not be initialised"))
 }
 
 fn encode_image(img: Option<&ResourceImage>) -> Result<Option<Vec<u8>>, DbError> {
@@ -444,17 +337,5 @@ mod tests {
         for o in Operation::ALL {
             assert_eq!(Operation::parse(o.as_str()), Some(o));
         }
-    }
-
-    #[test]
-    fn generation_one_is_hash_mod_j() {
-        let r = ResourceId::generate().unwrap();
-        let routing = Routing {
-            generation: 1,
-            shard_count: 64,
-        };
-        let h = blake3::hash(r.as_bytes());
-        let expect = u64::from_be_bytes(h.as_bytes()[..8].try_into().unwrap()) % 64;
-        assert_eq!(routing.shard_for(&r), i32::try_from(expect).unwrap());
     }
 }

@@ -21,13 +21,18 @@
 //! - Contract rev 6 (4): `purging → purged` deletes the resource's folder entries (all orders)
 //!   and its `folder_names` row and decrements `folder_size_shards` in the same transaction; the
 //!   resource row stays as a tombstone (E-7).
-//! - Resumable batching through `bulk_operations` (§5.6) arrives with slice B5.
+//! - Resumable through a `bulk_operations` record (§5.6, rev 8): one per root (deterministic
+//!   ID), items prepared before the root leaves `trashed`, per-item result written in the
+//!   item's `purging → purged` transaction, batch progress CASed after each batch.
 
+use crate::bulk::{
+    OperationKind, OperationState, RESULT_OK, cas_header, derived_operation_id, items_page,
+    load_header, set_result,
+};
 use crate::error::{ResourceError, fail};
 use crate::events::ResourceChange;
 use crate::fence::ResourceFence;
 use crate::folder;
-use crate::journal;
 use crate::model::{Lock, ResourceState, load};
 use crate::service::{
     PURGE_BUCKETS, ResourceService, RowUpdate, TrashTime, WriteCtx, finish, unschedule, update_row,
@@ -148,8 +153,12 @@ impl ResourceService {
         match r.state {
             ResourceState::Creating => return Err(ResourceError::NotFound),
             ResourceState::Purged => {
-                // A stale schedule entry (crash after the final transaction): drop it.
+                // A stale schedule entry (crash after the final transaction): drop it, and
+                // complete an operation record interrupted after the root's own pivot.
                 self.drop_schedule(tenant, root).await?;
+                if self.complete_purge_record(tenant, root).await? {
+                    return Ok(report);
+                }
                 return Err(ResourceError::NotFound);
             }
             ResourceState::Active => {
@@ -159,43 +168,173 @@ impl ResourceService {
             }
             ResourceState::Trashed | ResourceState::Purging => {}
         }
-        // Subtree, parents before children (breadth first); descendants are processed in
-        // reverse order (every child before its parent), the root last.
-        let subtree = self.subtree(tenant, root).await?;
-        let mut order: Vec<ResourceId> = subtree.iter().skip(1).rev().copied().collect();
-        order.push(root);
-        let batch = self.purge_batch().max(1);
-        for (n, chunk) in order.chunks(batch).enumerate() {
+        // The operation record (§5.6, rev 8): one per root, items = the subtree in purge order
+        // (descendants in reverse breadth-first order, every child before its parent, the root
+        // last), prepared before the root leaves `trashed`.
+        let op = derived_operation_id(
+            OperationKind::SubtreePurge.as_str(),
+            &[tenant.as_bytes().as_slice(), root.as_bytes().as_slice()],
+        );
+        let header = self
+            .pool()
+            .transaction(move |tx| {
+                Box::pin(async move { load_header(tx, tenant, op, false).await })
+            })
+            .await
+            .map_err(ResourceError::from_db)?
+            .map(|h| (h.state, h.item_count, h.progress));
+        if header.is_none_or(|(s, _, _)| s == OperationState::Preparing) {
+            let subtree = self.subtree(tenant, root).await?;
+            if r.state == ResourceState::Trashed {
+                self.check_purgeable(tenant, &subtree).await?;
+            }
+            let mut order: Vec<(ResourceId, Option<ResourceId>)> =
+                subtree.iter().skip(1).rev().map(|id| (*id, None)).collect();
+            order.push((root, None));
+            self.prepare_operation(
+                tenant,
+                actor,
+                op,
+                OperationKind::SubtreePurge,
+                root.as_bytes().to_vec(),
+                &order,
+            )
+            .await?;
+        } else if r.state == ResourceState::Trashed {
+            let subtree = self.subtree(tenant, root).await?;
+            self.check_purgeable(tenant, &subtree).await?;
+        }
+        let (count, mut progress) = self
+            .pool()
+            .transaction(move |tx| {
+                Box::pin(async move {
+                    let Some(h) = load_header(tx, tenant, op, true).await? else {
+                        return Err(cs_db::DbError::Invalid("purge operation missing".into()));
+                    };
+                    if h.state == OperationState::Accepted {
+                        cas_header(
+                            tx,
+                            tenant,
+                            op,
+                            h.version,
+                            OperationState::Running,
+                            h.progress,
+                        )
+                        .await?;
+                    }
+                    Ok((h.item_count, h.progress))
+                })
+            })
+            .await
+            .map_err(ResourceError::from_db)?;
+        let batch = i64::try_from(self.purge_batch().max(1)).unwrap_or(100);
+        let mut first = true;
+        while progress < count {
             let fence = match reauthorize {
                 Some(f) => Some(f().await?),
                 None => None,
             };
-            if n == 0 && r.state == ResourceState::Trashed {
-                self.check_purgeable(tenant, &subtree).await?;
+            if first && r.state == ResourceState::Trashed {
                 let fence = fence.unwrap_or_else(ResourceFence::system);
                 report
                     .outbox
                     .push(self.start_root(tenant, actor, root, &fence).await?);
+                self.crash_point("purge.root_started")?;
             } else if let Some(fence) = fence {
                 self.revalidate_root(tenant, root, &fence).await?;
             }
-            for &id in chunk {
+            first = false;
+            let from = progress;
+            let items = self
+                .pool()
+                .transaction(move |tx| {
+                    Box::pin(async move { items_page(tx, tenant, op, from, batch).await })
+                })
+                .await
+                .map_err(ResourceError::from_db)?;
+            for it in &items {
+                if it.code.is_some() {
+                    continue;
+                }
+                let id = it.resource_id;
                 let steps: &[Step] = if id == root {
                     &[Step::FinishPurge]
                 } else {
                     &[Step::SystemTrash, Step::StartPurge, Step::FinishPurge]
                 };
                 for &step in steps {
-                    if let Some(out) = self.item(tenant, id, step).await? {
+                    let rec = (step == Step::FinishPurge).then_some((op, it.index));
+                    if let Some(out) = self.item(tenant, id, step, rec).await? {
                         report.outbox.push(out);
                         if step == Step::FinishPurge {
                             report.purged.push(id);
                         }
                     }
                 }
+                self.crash_point("purge.item")?;
             }
+            let next = items.last().map_or(count, |i| i.index + 1);
+            let done = next >= count;
+            self.pool()
+                .transaction(move |tx| {
+                    Box::pin(async move {
+                        let Some(h) = load_header(tx, tenant, op, true).await? else {
+                            return Err(cs_db::DbError::Invalid("purge operation missing".into()));
+                        };
+                        if h.progress >= next {
+                            return Ok(());
+                        }
+                        let st = if done {
+                            OperationState::Completed
+                        } else {
+                            OperationState::Running
+                        };
+                        cas_header(tx, tenant, op, h.version, st, next).await
+                    })
+                })
+                .await
+                .map_err(ResourceError::from_db)?;
+            progress = next;
+            self.crash_point("purge.batch")?;
         }
         Ok(report)
+    }
+
+    /// Mark the purge record of a purged root completed if it is not yet (every item ran
+    /// before the root, whose result was written in its own pivot). Returns whether this call
+    /// completed it.
+    async fn complete_purge_record(
+        &self,
+        tenant: TenantId,
+        root: ResourceId,
+    ) -> Result<bool, ResourceError> {
+        let op = derived_operation_id(
+            OperationKind::SubtreePurge.as_str(),
+            &[tenant.as_bytes().as_slice(), root.as_bytes().as_slice()],
+        );
+        self.pool()
+            .transaction(move |tx| {
+                Box::pin(async move {
+                    let Some(h) = load_header(tx, tenant, op, true).await? else {
+                        return Ok(false);
+                    };
+                    if matches!(h.state, OperationState::Accepted | OperationState::Running) {
+                        cas_header(
+                            tx,
+                            tenant,
+                            op,
+                            h.version,
+                            OperationState::Completed,
+                            h.item_count,
+                        )
+                        .await?;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })
+            })
+            .await
+            .map_err(ResourceError::from_db)
     }
 
     /// Re-validate the caller's authorization on the purge root between batches: age fence,
@@ -305,8 +444,9 @@ impl ResourceService {
         fence: &ResourceFence,
     ) -> Result<OutboxRef, ResourceError> {
         let (fence_c, j) = (Arc::new(fence.clone()), self.policy().journal_shards);
+        let router = self.router().clone();
         self.write(fence, move |tx| {
-            let fence = fence_c.clone();
+            let (fence, router) = (fence_c.clone(), router.clone());
             Box::pin(async move {
                 let r = load(tx, tenant, root, Lock::Update).await?;
                 fence.validate(tx, tenant).await?;
@@ -322,7 +462,7 @@ impl ResourceService {
                     return fail(ResourceError::Locked);
                 }
                 folder::unlink(tx, &r).await?;
-                let pos = journal::allocate(tx, tenant, root, j).await?;
+                let pos = router.allocate(tx, tenant, root, j).await?;
                 let mut u = RowUpdate::from(&r);
                 u.state = ResourceState::Purging;
                 let after = update_row(tx, &r, &u, pos).await?;
@@ -339,13 +479,22 @@ impl ResourceService {
         tenant: TenantId,
         id: ResourceId,
         step: Step,
+        record: Option<(Uuid, i64)>,
     ) -> Result<Option<OutboxRef>, ResourceError> {
         let j = self.policy().journal_shards;
+        let router = self.router().clone();
         self.write(&ResourceFence::system(), move |tx| {
+            let router = router.clone();
             Box::pin(async move {
                 let Some(r) = load(tx, tenant, id, Lock::Update).await? else {
                     return Ok(None);
                 };
+                if let (Some((op, index)), ResourceState::Purged) = (record, r.state) {
+                    // Purged by an earlier run whose result write was in that pivot; or a
+                    // concurrent worker: make sure the item reports its outcome.
+                    set_result(tx, tenant, op, index, RESULT_OK).await?;
+                    return Ok(None);
+                }
                 let (to, change) = match (step, r.state) {
                     (Step::SystemTrash, ResourceState::Active) => (
                         ResourceState::Trashed,
@@ -378,7 +527,7 @@ impl ResourceService {
                     unschedule(tx, &r).await?;
                 }
                 folder::unlink(tx, &r).await?;
-                let pos = journal::allocate(tx, tenant, id, j).await?;
+                let pos = router.allocate(tx, tenant, id, j).await?;
                 let mut u = RowUpdate::from(&r);
                 u.state = to;
                 if step == Step::SystemTrash {
@@ -398,7 +547,12 @@ impl ResourceService {
                 } else {
                     folder::link(tx, &after).await?;
                 }
-                Ok(Some(finish(tx, None, Some(&r), &after, change).await?))
+                let out = finish(tx, None, Some(&r), &after, change).await?;
+                if let Some((op, index)) = record {
+                    // Rev 8: the item result is written in the item's own pivot transaction.
+                    set_result(tx, tenant, op, index, RESULT_OK).await?;
+                }
+                Ok(Some(out))
             })
         })
         .await

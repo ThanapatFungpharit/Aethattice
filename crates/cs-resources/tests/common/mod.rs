@@ -11,6 +11,7 @@ use cs_db::migrate::{Migrator, common_migrations};
 use cs_db::testing::TestDomains;
 use cs_ops::saga::{CrashHook, SagaExecutor};
 use cs_resources::fence::{FenceEntry, ResourceFence};
+use cs_resources::routing::Router;
 use cs_resources::types::{ContentBinding, TypeInfo, TypeMirror};
 use cs_resources::{
     CreateRequest, Created, CreationSaga, Resource, ResourceError, ResourceService,
@@ -32,6 +33,7 @@ pub struct Env {
     pub tenant: TenantId,
     pub actor: PrincipalId,
     pub policy: ResourcesPolicy,
+    pub router: Router,
 }
 
 pub fn ty(
@@ -94,7 +96,8 @@ impl Env {
             TypeMirror::apply(&pool, &info).await.unwrap();
         }
         let svc = ResourceService::new(pool, policy).unwrap();
-        let exec = Self::make_exec(&t, policy, None);
+        let router = Router::new();
+        let exec = Self::make_exec(&t, policy, &router, None);
         Some(Self {
             t,
             svc,
@@ -102,18 +105,29 @@ impl Env {
             tenant: TenantId::generate().unwrap(),
             actor: PrincipalId::generate().unwrap(),
             policy,
+            router,
         })
+    }
+
+    /// Use `router` (routing verifier, split trigger) for the service and the creation saga.
+    pub fn with_router(mut self, router: Router) -> Self {
+        self.svc = self.svc.clone().with_router(router.clone());
+        self.exec = Self::make_exec(&self.t, self.policy, &router, None);
+        self.router = router;
+        self
     }
 
     fn make_exec(
         t: &TestDomains,
         policy: ResourcesPolicy,
+        router: &Router,
         crash: Option<CrashHook>,
     ) -> SagaExecutor {
         let mut pools = BTreeMap::new();
         pools.insert(RES, t.pool(&RES).clone());
         let mut e = SagaExecutor::new(t.pool(&OPS).clone(), pools).with_max_forward_attempts(3);
-        e.register(Arc::new(CreationSaga::new(policy))).unwrap();
+        e.register(Arc::new(CreationSaga::with_router(policy, router.clone())))
+            .unwrap();
         match crash {
             Some(h) => e.with_crash_hook(h),
             None => e,
@@ -121,7 +135,7 @@ impl Env {
     }
 
     pub fn exec_with(&self, crash: Option<CrashHook>) -> SagaExecutor {
-        Self::make_exec(&self.t, self.policy, crash)
+        Self::make_exec(&self.t, self.policy, &self.router, crash)
     }
 
     pub fn pool(&self) -> &DomainPool {

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
 cs-common.workspace = true
 cs-crypto.workspace = true
@@ -25,6 +26,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 cs-db = { workspace = true, features = ["testing"] }
+ed25519-dalek.workspace = true
 
 [lints]
 workspace = true

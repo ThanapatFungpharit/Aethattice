@@ -5,15 +5,14 @@
 //!   from the (already written) row, [`unlink`] deletes them by exact key using the (not yet
 //!   rewritten) row. Every mutation therefore re-keys its entry once (`modified_at` changes).
 //! - Every entry write reads `folder_layout` `FOR SHARE` inside its transaction and writes
-//!   according to the layout read under that lock ([R9]). The layout stays at one bucket in this
-//!   slice; a layout that is being re-bucketed is refused until slice B5 adds dual writes.
+//!   according to the layout read under that lock ([R9]), dual-writing while the folder is
+//!   being re-bucketed ([`crate::layout`]).
 //! - Names: `folder_names` holds the name of every creating, active or purging child.
 //! - Size: one of 16 sub-counters (`hash(entry_id) mod 16`) changes per entry insert / removal,
 //!   never a single parent counter (26-3).
 
 use crate::error::{ResourceError, fail};
-use crate::model::{Resource, ResourceState, hash_mod};
-use cs_common::error::{Error as CsError, ErrorCode};
+use crate::model::{Resource, ResourceState, hash_mod, stable_hash};
 use cs_common::id::{ResourceId, TenantId};
 use cs_db::{DbError, DomainTx};
 
@@ -37,52 +36,33 @@ pub async fn create_layout(
     Ok(())
 }
 
-/// Read the layout of `parent` `FOR SHARE` and return the bucket count to write with.
-async fn layout_buckets(
-    tx: &mut DomainTx,
-    tenant: TenantId,
-    parent: ResourceId,
-) -> Result<u32, DbError> {
-    for _ in 0..2 {
-        let row: Option<(i32, String)> = sqlx::query_as(
-            "SELECT buckets, state FROM folder_layout WHERE tenant_id = $1 AND parent_id = $2 FOR SHARE",
-        )
-        .bind(tenant.as_uuid())
-        .bind(parent.as_uuid())
-        .fetch_optional(tx.conn())
-        .await?;
-        match row {
-            Some((buckets, state)) => {
-                if state != "stable" {
-                    // Dual writes during re-bucketing are slice B5.
-                    return fail(ResourceError::platform(
-                        CsError::new(ErrorCode::Unavailable)
-                            .with_retry_after_ms(1000)
-                            .with_detail("The folder is being reorganized. Retry shortly."),
-                    ));
-                }
-                return u32::try_from(buckets)
-                    .map_err(|_| DbError::Invalid("corrupt folder layout".into()));
-            }
-            None => create_layout(tx, tenant, parent).await?,
-        }
-    }
-    Err(DbError::Invalid(
-        "folder layout could not be initialised".into(),
-    ))
-}
-
 fn visible(state: ResourceState) -> bool {
     !state.is_invisible()
 }
 
-/// Insert the entry rows of `r` under its parent. The row must already be written.
+const INSERT_NAME: &str = "INSERT INTO folder_entries (tenant_id, parent_id, bucket, name_key, entry_id, name, type_name, state_visible, trashed, modified_at) \
+     SELECT tenant_id, $2, $3, name_key, resource_id, name, type_name, $5, $6, modified_at FROM resources WHERE tenant_id = $1 AND resource_id = $4";
+const INSERT_MODIFIED: &str = "INSERT INTO folder_entries_modified (tenant_id, parent_id, bucket, modified_at, entry_id, name, name_key, type_name, state_visible, trashed) \
+     SELECT tenant_id, $2, $3, modified_at, resource_id, name, name_key, type_name, $5, $6 FROM resources WHERE tenant_id = $1 AND resource_id = $4";
+const INSERT_TYPE: &str = "INSERT INTO folder_entries_type (tenant_id, parent_id, bucket, type_name, name_key, entry_id, name, state_visible, trashed, modified_at) \
+     SELECT tenant_id, $2, $3, type_name, name_key, resource_id, name, $5, $6, modified_at FROM resources WHERE tenant_id = $1 AND resource_id = $4";
+// While a layout is changing, the writer's version wins over any copy of the same key.
+const UPSERT_NAME: &str = " ON CONFLICT (tenant_id, parent_id, bucket, name_key, entry_id) DO UPDATE SET name = EXCLUDED.name, \
+     type_name = EXCLUDED.type_name, state_visible = EXCLUDED.state_visible, trashed = EXCLUDED.trashed, modified_at = EXCLUDED.modified_at";
+const UPSERT_MODIFIED: &str = " ON CONFLICT (tenant_id, parent_id, bucket, modified_at, entry_id) DO UPDATE SET name = EXCLUDED.name, \
+     name_key = EXCLUDED.name_key, type_name = EXCLUDED.type_name, state_visible = EXCLUDED.state_visible, trashed = EXCLUDED.trashed";
+const UPSERT_TYPE: &str = " ON CONFLICT (tenant_id, parent_id, bucket, type_name, name_key, entry_id) DO UPDATE SET name = EXCLUDED.name, \
+     state_visible = EXCLUDED.state_visible, trashed = EXCLUDED.trashed, modified_at = EXCLUDED.modified_at";
+
+/// Insert the entry rows of `r` under its parent. The row must already be written. Follows
+/// the layout read `FOR SHARE` ([R9]): one bucket when stable, old and new buckets while
+/// migrating (dual write), the new bucket once switched.
 pub async fn link(tx: &mut DomainTx, r: &Resource) -> Result<(), DbError> {
     let Some(parent) = r.parent_id else {
         return Ok(());
     };
-    let buckets = layout_buckets(tx, r.tenant_id, parent).await?;
-    let bucket = hash_mod(r.resource_id.as_uuid(), buckets);
+    let layout = crate::layout::for_write(tx, r.tenant_id, parent).await?;
+    let h = stable_hash(r.resource_id.as_uuid());
     let (t, p, id) = (
         r.tenant_id.as_uuid(),
         parent.as_uuid(),
@@ -90,83 +70,96 @@ pub async fn link(tx: &mut DomainTx, r: &Resource) -> Result<(), DbError> {
     );
     let vis = visible(r.state);
     let trashed = r.state == ResourceState::Trashed;
-    for sql in [
-        "INSERT INTO folder_entries (tenant_id, parent_id, bucket, name_key, entry_id, name, type_name, state_visible, trashed, modified_at) \
-         SELECT tenant_id, $2, $3, name_key, resource_id, name, type_name, $5, $6, modified_at FROM resources WHERE tenant_id = $1 AND resource_id = $4",
-        "INSERT INTO folder_entries_modified (tenant_id, parent_id, bucket, modified_at, entry_id, name, name_key, type_name, state_visible, trashed) \
-         SELECT tenant_id, $2, $3, modified_at, resource_id, name, name_key, type_name, $5, $6 FROM resources WHERE tenant_id = $1 AND resource_id = $4",
-        "INSERT INTO folder_entries_type (tenant_id, parent_id, bucket, type_name, name_key, entry_id, name, state_visible, trashed, modified_at) \
-         SELECT tenant_id, $2, $3, type_name, name_key, resource_id, name, $5, $6, modified_at FROM resources WHERE tenant_id = $1 AND resource_id = $4",
-    ] {
-        let n = sqlx::query(sql)
-            .bind(t)
-            .bind(p)
-            .bind(bucket)
-            .bind(id)
-            .bind(vis)
-            .bind(trashed)
-            .execute(tx.conn())
-            .await?
-            .rows_affected();
-        if n != 1 {
-            return Err(DbError::Invalid("folder entry source row missing".into()));
+    let stable = layout.is_stable();
+    for bucket in layout.write_buckets(h) {
+        for (ins, ups) in [
+            (INSERT_NAME, UPSERT_NAME),
+            (INSERT_MODIFIED, UPSERT_MODIFIED),
+            (INSERT_TYPE, UPSERT_TYPE),
+        ] {
+            let sql = if stable {
+                ins.to_owned()
+            } else {
+                format!("{ins}{ups}")
+            };
+            let n = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(t)
+                .bind(p)
+                .bind(bucket)
+                .bind(id)
+                .bind(vis)
+                .bind(trashed)
+                .execute(tx.conn())
+                .await?
+                .rows_affected();
+            if n != 1 {
+                return Err(DbError::Invalid("folder entry source row missing".into()));
+            }
         }
     }
     Ok(())
 }
 
-/// Delete the entry rows of `r` (its current, not yet rewritten state) under its parent.
+/// Delete the entry rows of `r` (its current, not yet rewritten state) under its parent,
+/// in every bucket the layout read `FOR SHARE` says it may occupy ([R9]).
 pub async fn unlink(tx: &mut DomainTx, r: &Resource) -> Result<(), DbError> {
     let Some(parent) = r.parent_id else {
         return Ok(());
     };
-    let buckets = layout_buckets(tx, r.tenant_id, parent).await?;
-    let bucket = hash_mod(r.resource_id.as_uuid(), buckets);
+    let layout = crate::layout::for_write(tx, r.tenant_id, parent).await?;
+    let h = stable_hash(r.resource_id.as_uuid());
     let (t, p, id) = (
         r.tenant_id.as_uuid(),
         parent.as_uuid(),
         r.resource_id.as_uuid(),
     );
-    let n1 = sqlx::query(
-        "DELETE FROM folder_entries WHERE tenant_id = $1 AND parent_id = $2 AND bucket = $3 AND name_key = $4 AND entry_id = $5",
-    )
-    .bind(t)
-    .bind(p)
-    .bind(bucket)
-    .bind(&r.name_key)
-    .bind(id)
-    .execute(tx.conn())
-    .await?
-    .rows_affected();
-    let n2 = sqlx::query(
-        "DELETE FROM folder_entries_modified WHERE tenant_id = $1 AND parent_id = $2 AND bucket = $3 \
-         AND modified_at = (SELECT modified_at FROM resources WHERE tenant_id = $1 AND resource_id = $4) AND entry_id = $4",
-    )
-    .bind(t)
-    .bind(p)
-    .bind(bucket)
-    .bind(id)
-    .execute(tx.conn())
-    .await?
-    .rows_affected();
-    let n3 = sqlx::query(
-        "DELETE FROM folder_entries_type WHERE tenant_id = $1 AND parent_id = $2 AND bucket = $3 AND type_name = $4 \
-         AND name_key = $5 AND entry_id = $6",
-    )
-    .bind(t)
-    .bind(p)
-    .bind(bucket)
-    .bind(&r.type_name)
-    .bind(&r.name_key)
-    .bind(id)
-    .execute(tx.conn())
-    .await?
-    .rows_affected();
-    if (n1, n2, n3) != (1, 1, 1) {
-        return Err(DbError::Invalid(format!(
-            "folder entries of {} out of sync ({n1}, {n2}, {n3})",
-            r.resource_id
-        )));
+    for (bucket, required) in layout.delete_buckets(h) {
+        let n1 = sqlx::query(
+            "DELETE FROM folder_entries WHERE tenant_id = $1 AND parent_id = $2 AND bucket = $3 AND name_key = $4 AND entry_id = $5",
+        )
+        .bind(t)
+        .bind(p)
+        .bind(bucket)
+        .bind(&r.name_key)
+        .bind(id)
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+        let n2 = sqlx::query(
+            "DELETE FROM folder_entries_modified WHERE tenant_id = $1 AND parent_id = $2 AND bucket = $3 \
+             AND modified_at = (SELECT modified_at FROM resources WHERE tenant_id = $1 AND resource_id = $4) AND entry_id = $4",
+        )
+        .bind(t)
+        .bind(p)
+        .bind(bucket)
+        .bind(id)
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+        let n3 = sqlx::query(
+            "DELETE FROM folder_entries_type WHERE tenant_id = $1 AND parent_id = $2 AND bucket = $3 AND type_name = $4 \
+             AND name_key = $5 AND entry_id = $6",
+        )
+        .bind(t)
+        .bind(p)
+        .bind(bucket)
+        .bind(&r.type_name)
+        .bind(&r.name_key)
+        .bind(id)
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+        let ok = if required {
+            (n1, n2, n3) == (1, 1, 1)
+        } else {
+            n1 <= 1 && n2 <= 1 && n3 <= 1
+        };
+        if !ok {
+            return Err(DbError::Invalid(format!(
+                "folder entries of {} out of sync ({n1}, {n2}, {n3})",
+                r.resource_id
+            )));
+        }
     }
     Ok(())
 }

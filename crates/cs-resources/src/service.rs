@@ -24,6 +24,7 @@ use crate::model::{
 };
 use crate::name::ResourceName;
 use crate::policy::{PolicyRangeError, ResourcesPolicy};
+use crate::routing::Router;
 use crate::types::TypeMirror;
 use cs_common::error::{Error as CsError, ErrorCode};
 use cs_common::id::{PrincipalId, ResourceId, TenantId};
@@ -67,12 +68,28 @@ pub struct RestoreTarget {
 }
 
 /// The resources-domain hierarchy service.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResourceService {
     pool: DomainPool,
     policy: ResourcesPolicy,
     create_deadline: Duration,
     purge_batch: usize,
+    router: Router,
+    listing: crate::layout::LayoutPolicy,
+    crash: Option<CrashHook>,
+}
+
+/// Crash injection for tests of resumable operations: called with a step name after the step
+/// committed; returning true aborts the operation there (as if the process died).
+pub type CrashHook = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+impl std::fmt::Debug for ResourceService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResourceService")
+            .field("policy", &self.policy)
+            .field("router", &self.router)
+            .finish_non_exhaustive()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -483,6 +500,98 @@ pub(crate) async fn destination(
     Ok(Destination { chain })
 }
 
+/// The move transaction (contract §5.3). With `idempotent`, a resource already under
+/// `new_parent` is left untouched (`None`): bulk items resumed after a crash (§5.6).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn move_tx(
+    tx: &mut DomainTx,
+    ctx: WriteCtx,
+    id: ResourceId,
+    new_parent: ResourceId,
+    if_match: Option<i64>,
+    fence: &ResourceFence,
+    policy: ResourcesPolicy,
+    router: &Router,
+    idempotent: bool,
+) -> Result<Option<MutationReceipt>, DbError> {
+    let (r, src_anc) = lock_target(tx, ctx.tenant, id, fence, false).await?;
+    if idempotent && r.parent_id == Some(new_parent) {
+        // Already at the destination (a resumed bulk item): nothing to write.
+        return Ok(None);
+    }
+    let Some(old_parent) = r.parent_id else {
+        // Spaces and the tenant resource have no parent and cannot be moved.
+        return fail(ResourceError::Invalid(InvalidKind::TypeNotAccepted));
+    };
+    // Destination chain FOR SHARE: conflicts with a concurrent move's FOR UPDATE
+    // of any chain member, so opposite moves serialize and the loser sees the cycle.
+    let dest_chain = chain(tx, ctx.tenant, new_parent, Lock::Share).await?;
+    let Some(dest_chain) = dest_chain else {
+        return fail(ResourceError::NotFound);
+    };
+    if dest_chain[0].state.is_invisible() {
+        return fail(ResourceError::NotFound);
+    }
+    if dest_chain[0].state == ResourceState::Trashed || hides(&dest_chain[1..]) {
+        return fail(ResourceError::Trashed);
+    }
+    check_if_match(&r, if_match)?;
+    if dest_chain.iter().any(|n| n.id == id) {
+        return fail(ResourceError::Invalid(InvalidKind::MoveIntoDescendant));
+    }
+    let t = TypeMirror::require(tx, &dest_chain[0].type_name).await?;
+    if !t.accepts(&r.type_name) {
+        return fail(ResourceError::Invalid(InvalidKind::TypeNotAccepted));
+    }
+    let dest = Destination { chain: dest_chain };
+    let src_space = src_anc.last().map_or(r.space_id, |n| n.id);
+    if dest.space() != src_space && !policy.allow_cross_space_moves {
+        return fail(ResourceError::platform(
+            CsError::new(ErrorCode::PermissionDenied)
+                .with_detail("Cross-space moves are disabled by policy."),
+        ));
+    }
+    let new_depth = dest.child_depth();
+    if new_depth + i32::from(r.height_bound) > MAX_DEPTH {
+        return fail(ResourceError::Invalid(InvalidKind::DepthLimit));
+    }
+    if old_parent != new_parent {
+        folder::claim_name(tx, ctx.tenant, new_parent, &r.name_key, id).await?;
+        folder::release_name(tx, ctx.tenant, old_parent, &r.name_key, id).await?;
+    }
+    folder::unlink(tx, &r).await?;
+    folder::add_size(tx, ctx.tenant, old_parent, id, -1).await?;
+    let pos = router
+        .allocate(tx, ctx.tenant, id, policy.journal_shards)
+        .await?;
+    let mut u = RowUpdate::from(&r);
+    u.parent_id = Some(new_parent);
+    u.depth = i16::try_from(new_depth).unwrap_or(256);
+    u.generation = r.generation + 1;
+    let after = update_row(tx, &r, &u, pos).await?;
+    folder::link(tx, &after).await?;
+    folder::add_size(tx, ctx.tenant, new_parent, id, 1).await?;
+    raise_bounds(tx, ctx.tenant, &dest.chain, r.height_bound).await?;
+    let out = finish(
+        tx,
+        Some(ctx.actor),
+        Some(&r),
+        &after,
+        ResourceChange::Moved {
+            old_parent: Some(old_parent),
+            new_parent,
+            old_space: src_space,
+            new_space: dest.space(),
+            new_generation: after.generation,
+        },
+    )
+    .await?;
+    Ok(Some(MutationReceipt {
+        resource: after,
+        outbox: vec![out],
+    }))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Service
 // ---------------------------------------------------------------------------------------------
@@ -496,7 +605,48 @@ impl ResourceService {
             policy,
             create_deadline: crate::create::DEADLINE,
             purge_batch: PURGE_BATCH,
+            router: Router::new(),
+            listing: crate::layout::LayoutPolicy::from_policy(&policy),
+            crash: None,
         })
+    }
+
+    /// Use `router` for journal allocation (verifying key for generations ≥ 2, split trigger).
+    pub fn with_router(mut self, router: Router) -> Self {
+        self.router = router;
+        self
+    }
+
+    /// The journal router (share it with the creation saga).
+    pub fn router(&self) -> &Router {
+        &self.router
+    }
+
+    /// Override the re-bucketing thresholds below their policy ranges. Tests only: contract
+    /// OP-2 exercises the mechanisms at reduced thresholds; deployments use the policy.
+    pub fn with_layout_policy_for_tests(mut self, l: crate::layout::LayoutPolicy) -> Self {
+        self.listing = l;
+        self
+    }
+
+    pub fn layout_policy(&self) -> crate::layout::LayoutPolicy {
+        self.listing
+    }
+
+    /// Install a crash hook (tests of crash injection).
+    pub fn with_crash_hook(mut self, h: CrashHook) -> Self {
+        self.crash = Some(h);
+        self
+    }
+
+    /// Simulate a crash after `step` if the hook asks for it.
+    pub(crate) fn crash_point(&self, step: &str) -> Result<(), ResourceError> {
+        match &self.crash {
+            Some(h) if h(step) => Err(ResourceError::platform(CsError::internal(
+                std::io::Error::other(format!("injected crash after {step}")),
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// Override the creation saga's pre-pivot deadline (tests of the deadline abort path).
@@ -603,8 +753,9 @@ impl ResourceService {
     ) -> Result<MutationReceipt, ResourceError> {
         let name = Arc::new(ResourceName::parse(new_name)?);
         let (ctx, fence_c, j) = (*ctx, Arc::new(fence.clone()), self.policy.journal_shards);
+        let router = self.router.clone();
         self.write(fence, move |tx| {
-            let (name, fence) = (name.clone(), fence_c.clone());
+            let (name, fence, router) = (name.clone(), fence_c.clone(), router.clone());
             Box::pin(async move {
                 let (r, _) = lock_target(tx, ctx.tenant, id, &fence, false).await?;
                 check_if_match(&r, if_match)?;
@@ -615,7 +766,7 @@ impl ResourceService {
                     folder::release_name(tx, ctx.tenant, parent, &r.name_key, id).await?;
                 }
                 folder::unlink(tx, &r).await?;
-                let pos = journal::allocate(tx, ctx.tenant, id, j).await?;
+                let pos = router.allocate(tx, ctx.tenant, id, j).await?;
                 let mut u = RowUpdate::from(&r);
                 u.name = name.as_str().to_owned();
                 u.name_key = name.key().to_vec();
@@ -651,13 +802,14 @@ impl ResourceService {
     ) -> Result<MutationReceipt, ResourceError> {
         let md = Arc::new(canonical_metadata(metadata)?);
         let (ctx, fence_c, j) = (*ctx, Arc::new(fence.clone()), self.policy.journal_shards);
+        let router = self.router.clone();
         self.write(fence, move |tx| {
-            let (md, fence) = (md.clone(), fence_c.clone());
+            let (md, fence, router) = (md.clone(), fence_c.clone(), router.clone());
             Box::pin(async move {
                 let (r, _) = lock_target(tx, ctx.tenant, id, &fence, false).await?;
                 check_if_match(&r, if_match)?;
                 folder::unlink(tx, &r).await?;
-                let pos = journal::allocate(tx, ctx.tenant, id, j).await?;
+                let pos = router.allocate(tx, ctx.tenant, id, j).await?;
                 let mut u = RowUpdate::from(&r);
                 u.metadata = Some(md.as_str().to_owned());
                 let after = update_row(tx, &r, &u, pos).await?;
@@ -690,79 +842,15 @@ impl ResourceService {
         fence: &ResourceFence,
     ) -> Result<MutationReceipt, ResourceError> {
         let (ctx, fence_c, policy) = (*ctx, Arc::new(fence.clone()), self.policy);
+        let router = self.router.clone();
         self.write(fence, move |tx| {
-            let fence = fence_c.clone();
+            let (fence, router) = (fence_c.clone(), router.clone());
             Box::pin(async move {
-                let (r, src_anc) = lock_target(tx, ctx.tenant, id, &fence, false).await?;
-                let Some(old_parent) = r.parent_id else {
-                    // Spaces and the tenant resource have no parent and cannot be moved.
-                    return fail(ResourceError::Invalid(InvalidKind::TypeNotAccepted));
-                };
-                // Destination chain FOR SHARE: conflicts with a concurrent move's FOR UPDATE
-                // of any chain member, so opposite moves serialize and the loser sees the cycle.
-                let dest_chain = chain(tx, ctx.tenant, new_parent, Lock::Share).await?;
-                let Some(dest_chain) = dest_chain else {
-                    return fail(ResourceError::NotFound);
-                };
-                if dest_chain[0].state.is_invisible() {
-                    return fail(ResourceError::NotFound);
-                }
-                if dest_chain[0].state == ResourceState::Trashed || hides(&dest_chain[1..]) {
-                    return fail(ResourceError::Trashed);
-                }
-                check_if_match(&r, if_match)?;
-                if dest_chain.iter().any(|n| n.id == id) {
-                    return fail(ResourceError::Invalid(InvalidKind::MoveIntoDescendant));
-                }
-                let t = TypeMirror::require(tx, &dest_chain[0].type_name).await?;
-                if !t.accepts(&r.type_name) {
-                    return fail(ResourceError::Invalid(InvalidKind::TypeNotAccepted));
-                }
-                let dest = Destination { chain: dest_chain };
-                let src_space = src_anc.last().map_or(r.space_id, |n| n.id);
-                if dest.space() != src_space && !policy.allow_cross_space_moves {
-                    return fail(ResourceError::platform(
-                        CsError::new(ErrorCode::PermissionDenied)
-                            .with_detail("Cross-space moves are disabled by policy."),
-                    ));
-                }
-                let new_depth = dest.child_depth();
-                if new_depth + i32::from(r.height_bound) > MAX_DEPTH {
-                    return fail(ResourceError::Invalid(InvalidKind::DepthLimit));
-                }
-                if old_parent != new_parent {
-                    folder::claim_name(tx, ctx.tenant, new_parent, &r.name_key, id).await?;
-                    folder::release_name(tx, ctx.tenant, old_parent, &r.name_key, id).await?;
-                }
-                folder::unlink(tx, &r).await?;
-                folder::add_size(tx, ctx.tenant, old_parent, id, -1).await?;
-                let pos = journal::allocate(tx, ctx.tenant, id, policy.journal_shards).await?;
-                let mut u = RowUpdate::from(&r);
-                u.parent_id = Some(new_parent);
-                u.depth = i16::try_from(new_depth).unwrap_or(256);
-                u.generation = r.generation + 1;
-                let after = update_row(tx, &r, &u, pos).await?;
-                folder::link(tx, &after).await?;
-                folder::add_size(tx, ctx.tenant, new_parent, id, 1).await?;
-                raise_bounds(tx, ctx.tenant, &dest.chain, r.height_bound).await?;
-                let out = finish(
-                    tx,
-                    Some(ctx.actor),
-                    Some(&r),
-                    &after,
-                    ResourceChange::Moved {
-                        old_parent: Some(old_parent),
-                        new_parent,
-                        old_space: src_space,
-                        new_space: dest.space(),
-                        new_generation: after.generation,
-                    },
+                move_tx(
+                    tx, ctx, id, new_parent, if_match, &fence, policy, &router, false,
                 )
-                .await?;
-                Ok(MutationReceipt {
-                    resource: after,
-                    outbox: vec![out],
-                })
+                .await?
+                .ok_or_else(|| corrupt("move wrote nothing"))
             })
         })
         .await
@@ -777,8 +865,9 @@ impl ResourceService {
         fence: &ResourceFence,
     ) -> Result<MutationReceipt, ResourceError> {
         let (ctx, fence_c, policy) = (*ctx, Arc::new(fence.clone()), self.policy);
+        let router = self.router.clone();
         self.write(fence, move |tx| {
-            let fence = fence_c.clone();
+            let (fence, router) = (fence_c.clone(), router.clone());
             Box::pin(async move {
                 let (r, _) = lock_target(tx, ctx.tenant, id, &fence, false).await?;
                 check_if_match(&r, if_match)?;
@@ -798,7 +887,9 @@ impl ResourceService {
                     folder::release_name(tx, ctx.tenant, parent, &r.name_key, id).await?;
                 }
                 folder::unlink(tx, &r).await?;
-                let pos = journal::allocate(tx, ctx.tenant, id, policy.journal_shards).await?;
+                let pos = router
+                    .allocate(tx, ctx.tenant, id, policy.journal_shards)
+                    .await?;
                 let mut u = RowUpdate::from(&r);
                 u.state = ResourceState::Trashed;
                 u.trashed_by = Some(format!("user:{}", ctx.actor));
@@ -842,8 +933,9 @@ impl ResourceService {
             .transpose()?;
         let args = Arc::new((target.new_parent, new_name));
         let (ctx, fence_c, policy) = (*ctx, Arc::new(fence.clone()), self.policy);
+        let router = self.router.clone();
         self.write(fence, move |tx| {
-            let (args, fence) = (args.clone(), fence_c.clone());
+            let (args, fence, router) = (args.clone(), fence_c.clone(), router.clone());
             Box::pin(async move {
                 let (explicit_parent, new_name) = (&args.0, &args.1);
                 let (r, src_anc) = lock_target(tx, ctx.tenant, id, &fence, true).await?;
@@ -906,7 +998,9 @@ impl ResourceService {
                 }
                 unschedule(tx, &r).await?;
                 folder::unlink(tx, &r).await?;
-                let pos = journal::allocate(tx, ctx.tenant, id, policy.journal_shards).await?;
+                let pos = router
+                    .allocate(tx, ctx.tenant, id, policy.journal_shards)
+                    .await?;
                 let after = update_row(tx, &r, &u, pos).await?;
                 folder::link(tx, &after).await?;
                 let moved_to = match (r.parent_id, after.parent_id) {
