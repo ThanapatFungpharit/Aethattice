@@ -265,7 +265,8 @@ impl ResourceService {
         tenant: TenantId,
         id: ResourceId,
     ) -> Result<Vec<RelationTuple>, ResourceError> {
-        let rows: Vec<(String, String, Uuid, String, Option<Uuid>, Option<i64>)> = self
+        type TupleRow = (String, String, Uuid, String, Option<Uuid>, Option<i64>);
+        let rows: Vec<TupleRow> = self
             .pool()
             .transaction(move |tx| {
                 Box::pin(async move {

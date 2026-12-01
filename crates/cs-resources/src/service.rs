@@ -894,6 +894,27 @@ impl ResourceService {
             .map_err(ResourceError::from_db)
     }
 
+    /// One row in any state and whether a trashed or purging ancestor hides it, read in one
+    /// transaction (the API's D.3-1 error selection, slice B4a).
+    pub async fn locate(
+        &self,
+        tenant: TenantId,
+        id: ResourceId,
+    ) -> Result<Option<(Resource, bool)>, ResourceError> {
+        self.pool
+            .transaction(move |tx| {
+                Box::pin(async move {
+                    let Some(r) = load(tx, tenant, id, Lock::None).await? else {
+                        return Ok(None);
+                    };
+                    let hidden = hides(&ancestors(tx, tenant, r.parent_id, Lock::None).await?);
+                    Ok(Some((r, hidden)))
+                })
+            })
+            .await
+            .map_err(ResourceError::from_db)
+    }
+
     /// Whether `id` is hidden by a trashed or purging ancestor.
     pub async fn is_hidden(&self, tenant: TenantId, id: ResourceId) -> Result<bool, ResourceError> {
         self.pool

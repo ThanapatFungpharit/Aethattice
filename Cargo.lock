@@ -1145,6 +1145,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "cs-resources-http"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "blake3",
+ "cs-api",
+ "cs-authz",
+ "cs-common",
+ "cs-crypto",
+ "cs-db",
+ "cs-identity",
+ "cs-kms",
+ "cs-ops",
+ "cs-resources",
+ "futures",
+ "http-body-util",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "cs-storage-node"
 version = "0.0.0"
 
