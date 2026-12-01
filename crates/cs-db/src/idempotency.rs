@@ -212,6 +212,53 @@ impl IdempotencyRecords {
         Ok(())
     }
 
+    /// Read-only look at a key (multi-transaction operations such as resumable bulk jobs, M2
+    /// slice B4a): `None` for a new or expired key; the stored response of a completed request
+    /// with the same digest; `idempotency_mismatch` for a different digest; `outcome_unknown`
+    /// for an in-progress record. Nothing is written.
+    pub async fn peek(
+        pool: &DomainPool,
+        scope: &IdempotencyScope,
+        digest: RequestDigest,
+    ) -> Result<Option<StoredResponse>, DbError> {
+        let scope = Arc::new(scope.clone());
+        let row: Option<Row> = pool
+            .transaction(move |tx| {
+                let scope = scope.clone();
+                Box::pin(async move {
+                    Ok(sqlx::query_as(
+                        "SELECT request_digest, state, response FROM idempotency_records \
+                         WHERE tenant_id = $1 AND principal_id = $2 AND key = $3 AND expires_at > now()",
+                    )
+                    .bind(scope.tenant_id.as_uuid())
+                    .bind(scope.principal_id.as_uuid())
+                    .bind(scope.key.as_str())
+                    .fetch_optional(tx.conn())
+                    .await?)
+                })
+            })
+            .await?;
+        let Some(row) = row else { return Ok(None) };
+        if row.request_digest.as_slice() != digest.as_slice() {
+            return Err(DbError::app(
+                CsError::new(ErrorCode::IdempotencyMismatch)
+                    .with_detail("This Idempotency-Key was already used with a different request."),
+            ));
+        }
+        match (row.state.as_str(), row.response) {
+            ("completed", Some(resp)) => Ok(Some(
+                cs_crypto::cbor::from_canonical(&resp, MAX_RESPONSE_BYTES)
+                    .map_err(|e| DbError::Invalid(format!("stored response: {e}")))?,
+            )),
+            ("in_progress", _) => Err(DbError::app(
+                CsError::new(ErrorCode::OutcomeUnknown).with_detail(
+                    "The original request may have committed. Retry with the same Idempotency-Key.",
+                ),
+            )),
+            _ => Err(DbError::Invalid("inconsistent idempotency record".into())),
+        }
+    }
+
     /// Run a single-domain idempotent operation: one transaction containing the record and
     /// the effect. `effect` runs only for a new (or expired) key; duplicates get the stored
     /// response. `effect` is re-runnable (40001/40P01 retries).

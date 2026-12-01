@@ -17,7 +17,9 @@
 //! re-diagnosed error.
 
 use crate::error::{InvalidKind, ResourceError, fail};
-use crate::events::ResourceChange;
+use crate::events::{
+    RESOURCE_CREATED, RESOURCE_CREATED_V2, ResourceChange, ResourceCreatedV2, ResourceSummary,
+};
 use crate::fence::{FenceEntry, ResourceFence};
 use crate::folder;
 use crate::model::{
@@ -27,8 +29,8 @@ use crate::name::ResourceName;
 use crate::policy::ResourcesPolicy;
 use crate::routing::Router;
 use crate::service::{
-    Destination, RowUpdate, WriteCtx, canonical_metadata, destination, finish, raise_bounds,
-    update_row,
+    Destination, RowUpdate, WriteCtx, canonical_metadata, destination, finish, finish_with,
+    raise_bounds, update_row,
 };
 use crate::types::{ContentBinding, TypeMirror};
 use cs_common::error::{Error as CsError, ErrorCode};
@@ -290,12 +292,33 @@ impl CreationSaga {
         u.state = ResourceState::Active;
         let after = update_row(tx, &r, &u, pos).await?;
         folder::link(tx, &after).await?;
-        let out = finish(
+        // TL ruling rev 7 (1): the pivot writes the owner tuple for types with an `owner`
+        // relation and announces the initial tuples in `resource.created` v2.
+        let t = TypeMirror::require(tx, &after.type_name).await?;
+        let mut initial_tuples = Vec::new();
+        if t.has_relation(crate::acl::OWNER)
+            && let Some(owner) = after.owner_id
+        {
+            let tuple = crate::acl::user_tuple(crate::acl::OWNER, owner);
+            crate::acl::insert_tuple(tx, tenant, id, &tuple).await?;
+            initial_tuples.push(tuple);
+        }
+        let ev = ResourceCreatedV2 {
+            tenant_id: tenant,
+            resource_id: id,
+            actor: Some(ctx.actor.into_uuid()),
+            journal: after.journal,
+            resource: ResourceSummary::from(&after),
+            initial_tuples,
+        };
+        let out = finish_with(
             tx,
-            Some(ctx.actor),
             Some(&r),
             &after,
-            ResourceChange::Created,
+            ResourceChange::Created.journal_operation(),
+            RESOURCE_CREATED,
+            RESOURCE_CREATED_V2,
+            &ev,
         )
         .await?;
         Ok(StepDone {

@@ -28,6 +28,9 @@ use crate::routing::Router;
 use crate::types::TypeMirror;
 use cs_common::error::{Error as CsError, ErrorCode};
 use cs_common::id::{PrincipalId, ResourceId, TenantId};
+use cs_db::idempotency::{
+    Begin, IdempotencyRecords, IdempotencyScope, RequestDigest, StoredResponse,
+};
 use cs_db::outbox::{NewEvent, Outbox};
 use cs_db::{DbError, DomainPool, DomainTx, TxFuture};
 use cs_ops::saga::OutboxRef;
@@ -56,6 +59,44 @@ pub struct MutationReceipt {
     pub resource: Resource,
     /// Committed outbox positions (one per mutation).
     pub outbox: Vec<OutboxRef>,
+}
+
+/// The idempotency record of one HTTP write (D.3, App. C rule C4). `render` builds the stored
+/// response from the committed receipt inside the write transaction (no signing, no network:
+/// consistency tokens are issued from the stored positions after commit).
+#[derive(Clone)]
+pub struct IdemSpec {
+    pub scope: IdempotencyScope,
+    pub digest: RequestDigest,
+    pub retention_hours: i64,
+    #[allow(clippy::type_complexity)]
+    pub render: Arc<dyn Fn(&MutationReceipt) -> Result<StoredResponse, DbError> + Send + Sync>,
+}
+
+impl std::fmt::Debug for IdemSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdemSpec")
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The outcome of an idempotent write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Idempotent<T> {
+    /// Executed now.
+    Fresh(T),
+    /// A completed earlier request with the same key and digest: its stored response.
+    Replay(StoredResponse),
+}
+
+pub(crate) fn fresh<T>(r: Idempotent<T>) -> Result<T, ResourceError> {
+    match r {
+        Idempotent::Fresh(t) => Ok(t),
+        Idempotent::Replay(_) => Err(ResourceError::platform(CsError::internal(
+            std::io::Error::other("replay without an idempotency record"),
+        ))),
+    }
 }
 
 /// Restore target (contract §5.4).
@@ -348,6 +389,7 @@ pub(crate) async fn finish(
     change: ResourceChange,
 ) -> Result<OutboxRef, DbError> {
     let op = change.journal_operation();
+    let event_type = change.event_type();
     let ev = ResourceEvent {
         tenant_id: after.tenant_id,
         resource_id: after.resource_id,
@@ -356,14 +398,37 @@ pub(crate) async fn finish(
         resource: ResourceSummary::from(after),
         change,
     };
+    finish_with(
+        tx,
+        before,
+        after,
+        op,
+        event_type,
+        crate::events::EVENT_VERSION,
+        &ev,
+    )
+    .await
+}
+
+/// Append an outbox event with an explicit payload and version (e.g. `resource.created` v2,
+/// `resource.acl_changed`) and the journal entry of a mutation whose row is written.
+pub(crate) async fn finish_with<P: serde::Serialize + Sync>(
+    tx: &mut DomainTx,
+    before: Option<&Resource>,
+    after: &Resource,
+    op: journal::Operation,
+    event_type: &'static str,
+    event_version: i32,
+    payload: &P,
+) -> Result<OutboxRef, DbError> {
     let pos = Outbox::append(
         tx,
         NewEvent {
             tenant_id: Some(after.tenant_id),
-            event_type: ev.change.event_type(),
-            event_version: crate::events::EVENT_VERSION,
+            event_type,
+            event_version,
             partition_key: after.resource_id.into_uuid(),
-            payload: &ev,
+            payload,
         },
     )
     .await?;
@@ -703,6 +768,110 @@ impl ResourceService {
         }
     }
 
+    /// [`Self::write`] with an optional idempotency record claimed and completed in the same
+    /// transaction as the effect (App. C rule C4, D.3): a completed record replays its stored
+    /// response; a different request under the same key is `idempotency_mismatch`.
+    pub(crate) async fn write_idem<F>(
+        &self,
+        fence: &ResourceFence,
+        idem: Option<&IdemSpec>,
+        f: F,
+    ) -> Result<Idempotent<MutationReceipt>, ResourceError>
+    where
+        F: for<'c> Fn(&'c mut DomainTx) -> TxFuture<'c, MutationReceipt> + Send + Sync + 'static,
+    {
+        let idem = idem.cloned().map(Arc::new);
+        let f = Arc::new(f);
+        self.write(fence, move |tx| {
+            let (idem, f) = (idem.clone(), f.clone());
+            Box::pin(async move {
+                if let Some(i) = &idem {
+                    match IdempotencyRecords::begin(tx, &i.scope, &i.digest, i.retention_hours)
+                        .await?
+                    {
+                        Begin::Replay(r) => return Ok(Idempotent::Replay(r)),
+                        Begin::Started => {}
+                    }
+                }
+                let receipt = f(tx).await?;
+                if let Some(i) = &idem {
+                    let stored = (i.render)(&receipt)?;
+                    IdempotencyRecords::complete(tx, &i.scope, &stored).await?;
+                }
+                Ok(Idempotent::Fresh(receipt))
+            })
+        })
+        .await
+    }
+
+    // Non-idempotent entry points (tests, workers): the same transactions without a record.
+
+    pub async fn rename(
+        &self,
+        ctx: &WriteCtx,
+        id: ResourceId,
+        new_name: &str,
+        if_match: Option<i64>,
+        fence: &ResourceFence,
+    ) -> Result<MutationReceipt, ResourceError> {
+        fresh(
+            self.rename_idem(ctx, id, new_name, if_match, fence, None)
+                .await?,
+        )
+    }
+
+    pub async fn update_metadata(
+        &self,
+        ctx: &WriteCtx,
+        id: ResourceId,
+        metadata: &serde_json::Value,
+        if_match: Option<i64>,
+        fence: &ResourceFence,
+    ) -> Result<MutationReceipt, ResourceError> {
+        fresh(
+            self.update_metadata_idem(ctx, id, metadata, if_match, fence, None)
+                .await?,
+        )
+    }
+
+    pub async fn move_resource(
+        &self,
+        ctx: &WriteCtx,
+        id: ResourceId,
+        new_parent: ResourceId,
+        if_match: Option<i64>,
+        fence: &ResourceFence,
+    ) -> Result<MutationReceipt, ResourceError> {
+        fresh(
+            self.move_resource_idem(ctx, id, new_parent, if_match, fence, None)
+                .await?,
+        )
+    }
+
+    pub async fn trash(
+        &self,
+        ctx: &WriteCtx,
+        id: ResourceId,
+        if_match: Option<i64>,
+        fence: &ResourceFence,
+    ) -> Result<MutationReceipt, ResourceError> {
+        fresh(self.trash_idem(ctx, id, if_match, fence, None).await?)
+    }
+
+    pub async fn restore(
+        &self,
+        ctx: &WriteCtx,
+        id: ResourceId,
+        target: &RestoreTarget,
+        if_match: Option<i64>,
+        fence: &ResourceFence,
+    ) -> Result<MutationReceipt, ResourceError> {
+        fresh(
+            self.restore_idem(ctx, id, target, if_match, fence, None)
+                .await?,
+        )
+    }
+
     /// Read one resource row (no authorization; existence hiding is the caller's). `creating`,
     /// `purging` and `purged` rows are `not_found` (D.3-1 step 1).
     pub async fn get(&self, tenant: TenantId, id: ResourceId) -> Result<Resource, ResourceError> {
@@ -725,6 +894,27 @@ impl ResourceService {
             .map_err(ResourceError::from_db)
     }
 
+    /// One row in any state and whether a trashed or purging ancestor hides it, read in one
+    /// transaction (the API's D.3-1 error selection, slice B4a).
+    pub async fn locate(
+        &self,
+        tenant: TenantId,
+        id: ResourceId,
+    ) -> Result<Option<(Resource, bool)>, ResourceError> {
+        self.pool
+            .transaction(move |tx| {
+                Box::pin(async move {
+                    let Some(r) = load(tx, tenant, id, Lock::None).await? else {
+                        return Ok(None);
+                    };
+                    let hidden = hides(&ancestors(tx, tenant, r.parent_id, Lock::None).await?);
+                    Ok(Some((r, hidden)))
+                })
+            })
+            .await
+            .map_err(ResourceError::from_db)
+    }
+
     /// Whether `id` is hidden by a trashed or purging ancestor.
     pub async fn is_hidden(&self, tenant: TenantId, id: ResourceId) -> Result<bool, ResourceError> {
         self.pool
@@ -743,18 +933,19 @@ impl ResourceService {
     }
 
     /// Rename (contract §5.2). Permission: `edit`.
-    pub async fn rename(
+    pub async fn rename_idem(
         &self,
         ctx: &WriteCtx,
         id: ResourceId,
         new_name: &str,
         if_match: Option<i64>,
         fence: &ResourceFence,
-    ) -> Result<MutationReceipt, ResourceError> {
+        idem: Option<&IdemSpec>,
+    ) -> Result<Idempotent<MutationReceipt>, ResourceError> {
         let name = Arc::new(ResourceName::parse(new_name)?);
         let (ctx, fence_c, j) = (*ctx, Arc::new(fence.clone()), self.policy.journal_shards);
         let router = self.router.clone();
-        self.write(fence, move |tx| {
+        self.write_idem(fence, idem, move |tx| {
             let (name, fence, router) = (name.clone(), fence_c.clone(), router.clone());
             Box::pin(async move {
                 let (r, _) = lock_target(tx, ctx.tenant, id, &fence, false).await?;
@@ -792,18 +983,19 @@ impl ResourceService {
     }
 
     /// Update metadata (contract §5.2). Permission: `edit`. Type-schema validation is M5.
-    pub async fn update_metadata(
+    pub async fn update_metadata_idem(
         &self,
         ctx: &WriteCtx,
         id: ResourceId,
         metadata: &serde_json::Value,
         if_match: Option<i64>,
         fence: &ResourceFence,
-    ) -> Result<MutationReceipt, ResourceError> {
+        idem: Option<&IdemSpec>,
+    ) -> Result<Idempotent<MutationReceipt>, ResourceError> {
         let md = Arc::new(canonical_metadata(metadata)?);
         let (ctx, fence_c, j) = (*ctx, Arc::new(fence.clone()), self.policy.journal_shards);
         let router = self.router.clone();
-        self.write(fence, move |tx| {
+        self.write_idem(fence, idem, move |tx| {
             let (md, fence, router) = (md.clone(), fence_c.clone(), router.clone());
             Box::pin(async move {
                 let (r, _) = lock_target(tx, ctx.tenant, id, &fence, false).await?;
@@ -833,17 +1025,18 @@ impl ResourceService {
 
     /// Move (contract §5.3). Permissions: `edit` + `move_out` (source parent) +
     /// `create_child` (destination); the fence covers all of their inputs.
-    pub async fn move_resource(
+    pub async fn move_resource_idem(
         &self,
         ctx: &WriteCtx,
         id: ResourceId,
         new_parent: ResourceId,
         if_match: Option<i64>,
         fence: &ResourceFence,
-    ) -> Result<MutationReceipt, ResourceError> {
+        idem: Option<&IdemSpec>,
+    ) -> Result<Idempotent<MutationReceipt>, ResourceError> {
         let (ctx, fence_c, policy) = (*ctx, Arc::new(fence.clone()), self.policy);
         let router = self.router.clone();
-        self.write(fence, move |tx| {
+        self.write_idem(fence, idem, move |tx| {
             let (fence, router) = (fence_c.clone(), router.clone());
             Box::pin(async move {
                 move_tx(
@@ -857,16 +1050,17 @@ impl ResourceService {
     }
 
     /// Trash (contract §5.4, F.1 `active → trashed`). Permission: `delete`.
-    pub async fn trash(
+    pub async fn trash_idem(
         &self,
         ctx: &WriteCtx,
         id: ResourceId,
         if_match: Option<i64>,
         fence: &ResourceFence,
-    ) -> Result<MutationReceipt, ResourceError> {
+        idem: Option<&IdemSpec>,
+    ) -> Result<Idempotent<MutationReceipt>, ResourceError> {
         let (ctx, fence_c, policy) = (*ctx, Arc::new(fence.clone()), self.policy);
         let router = self.router.clone();
-        self.write(fence, move |tx| {
+        self.write_idem(fence, idem, move |tx| {
             let (fence, router) = (fence_c.clone(), router.clone());
             Box::pin(async move {
                 let (r, _) = lock_target(tx, ctx.tenant, id, &fence, false).await?;
@@ -918,14 +1112,15 @@ impl ResourceService {
 
     /// Restore (contract §5.4, F.1 `trashed → active`). Permission: `delete` (and
     /// `create_child` on an explicit new parent).
-    pub async fn restore(
+    pub async fn restore_idem(
         &self,
         ctx: &WriteCtx,
         id: ResourceId,
         target: &RestoreTarget,
         if_match: Option<i64>,
         fence: &ResourceFence,
-    ) -> Result<MutationReceipt, ResourceError> {
+        idem: Option<&IdemSpec>,
+    ) -> Result<Idempotent<MutationReceipt>, ResourceError> {
         let new_name = target
             .new_name
             .as_deref()
@@ -934,7 +1129,7 @@ impl ResourceService {
         let args = Arc::new((target.new_parent, new_name));
         let (ctx, fence_c, policy) = (*ctx, Arc::new(fence.clone()), self.policy);
         let router = self.router.clone();
-        self.write(fence, move |tx| {
+        self.write_idem(fence, idem, move |tx| {
             let (args, fence, router) = (args.clone(), fence_c.clone(), router.clone());
             Box::pin(async move {
                 let (explicit_parent, new_name) = (&args.0, &args.1);

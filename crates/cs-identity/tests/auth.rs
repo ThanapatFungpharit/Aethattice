@@ -413,6 +413,16 @@ async fn register_login_tokens_and_grant_rules() {
         .await,
         1
     );
+    // M2 contract §11.1 (slice B4a): completing the first-admin setup link emits
+    // `identity.setup_link.completed` in the same transaction.
+    assert_eq!(
+        scalar_i64(
+            e.pool(),
+            "SELECT count(*) FROM outbox WHERE event_type = 'identity.setup_link.completed'"
+        )
+        .await,
+        1
+    );
     let kv: String = e
         .pool()
         .read_snapshot(|tx| {

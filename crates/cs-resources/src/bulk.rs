@@ -645,6 +645,49 @@ impl ResourceService {
         }
     }
 
+    /// The destination of a batch move (for the API's per-item authorizer); `not_found` for
+    /// another kind or an absent operation.
+    pub async fn batch_move_destination(
+        &self,
+        tenant: TenantId,
+        operation_id: Uuid,
+    ) -> Result<ResourceId, ResourceError> {
+        self.pool()
+            .transaction(move |tx| {
+                Box::pin(async move {
+                    let Some(h) = load_header(tx, tenant, operation_id, false).await? else {
+                        return fail(ResourceError::NotFound);
+                    };
+                    if h.kind != OperationKind::BatchMove {
+                        return fail(ResourceError::NotFound);
+                    }
+                    let req: BatchMoveRequest = cs_crypto::cbor::from_canonical(&h.request, 65536)
+                        .map_err(|_| bad("corrupt batch move request"))?;
+                    Ok(req.destination)
+                })
+            })
+            .await
+            .map_err(ResourceError::from_db)
+    }
+
+    /// The creator of an operation, if it exists.
+    pub async fn operation_actor(
+        &self,
+        tenant: TenantId,
+        operation_id: Uuid,
+    ) -> Result<Option<Uuid>, ResourceError> {
+        self.pool()
+            .transaction(move |tx| {
+                Box::pin(async move {
+                    Ok(load_header(tx, tenant, operation_id, false)
+                        .await?
+                        .and_then(|h| h.actor))
+                })
+            })
+            .await
+            .map_err(ResourceError::from_db)
+    }
+
     /// `GET /api/v2/operations/{id}`: the operation with up to `limit` (≤ 1,000) item results
     /// from index `items_from`. Only the creator and tenant auditors may read it; everyone else
     /// gets `not_found`, exactly as for an absent operation.

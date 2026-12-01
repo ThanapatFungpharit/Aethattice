@@ -1,0 +1,742 @@
+# OpenAPI 3.1 for /api/v2 (M2 contract rev 11 §18, row 3.4-1). M0 and M1 routes are included
+# retroactively. Every operation lists the App. D codes it can return (`x-cs-codes`) and the
+# `errors[].code` details (`x-cs-error-details`). Routes written `{id}:verb` are dispatched inside
+# the `/api/v2/resources/{id}` route (custom methods). The test
+# `cs-resources-http/tests/openapi.rs` checks this file against the router in both directions.
+openapi: 3.1.0
+info:
+  title: Cloud System workspace platform API
+  version: "2.0.0-m2"
+  description: Public client API. Errors are RFC 9457 problem documents (App. D).
+servers:
+  - url: https://{deployment_domain}
+    variables:
+      deployment_domain:
+        default: example.test
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      summary: "Liveness (M0 §7)."
+      security: []
+      x-cs-codes: ["internal"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Process alive."
+        default: {$ref: '#/components/responses/Problem'}
+  /readyz:
+    get:
+      summary: "Readiness barriers (M0 §7, M2 §16)."
+      security: []
+      x-cs-codes: ["internal", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Every barrier passes."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/opaque/login/start:
+    post:
+      summary: "OPAQUE login, step 1 (M1 §2.1)."
+      x-cs-milestone: M1
+      security: []
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Credential response and login_txn."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/opaque/login/finish:
+    post:
+      summary: "OPAQUE login, step 2; issues the session (M1 §2.1, §2.4)."
+      x-cs-milestone: M1
+      security: []
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["dpop_first_party_required", "mfa_required"]
+      responses:
+        '200':
+          description: "Tokens, or mfa_required."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/opaque/register/start:
+    post:
+      summary: "OPAQUE registration with a setup-link grant or the session (M1 §2.1 rev 9)."
+      x-cs-milestone: M1
+      security: []
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "permission_denied", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["registration_grant_required", "step_up_required"]
+      responses:
+        '200':
+          description: "Registration response."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/opaque/register/finish:
+    post:
+      summary: "OPAQUE registration upload; consumes a setup link (emits identity.setup_link.completed, M2 §11.1)."
+      x-cs-milestone: M1
+      security: []
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["registration_grant_required"]
+      responses:
+        '204':
+          description: "Registered."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/token/refresh:
+    post:
+      summary: "Refresh-token rotation (M1 §3)."
+      x-cs-milestone: M1
+      security: []
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["use_dpop_nonce"]
+      responses:
+        '200':
+          description: "New tokens."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/logout:
+    post:
+      summary: "Sign out (M1 §3)."
+      x-cs-milestone: M1
+      x-cs-codes: ["idempotency_mismatch", "internal", "outcome_unknown", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '204':
+          description: "Signed out."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/jwks:
+    get:
+      summary: "Access-token verification keys (M1 §3)."
+      x-cs-milestone: M1
+      security: []
+      x-cs-codes: ["internal", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "JWK set."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/opaque/reauth/start:
+    post:
+      summary: "Password step-up, step 1 (M1 rev 7)."
+      x-cs-milestone: M1
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Credential response."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/opaque/reauth/finish:
+    post:
+      summary: "Password step-up, step 2 (M1 rev 7)."
+      x-cs-milestone: M1
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '204':
+          description: "Step-up recorded."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/me:
+    get:
+      summary: "The signed-in user (M1 rev 7)."
+      x-cs-milestone: M1
+      x-cs-codes: ["internal", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["mfa_required"]
+      responses:
+        '200':
+          description: "User and session."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/webauthn/register/start:
+    post:
+      summary: "Passkey registration, step 1 (M1 rev 10)."
+      x-cs-milestone: M1
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["step_up_required"]
+      responses:
+        '200':
+          description: "Creation options."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/webauthn/register/finish:
+    post:
+      summary: "Passkey registration, step 2 (M1 rev 10)."
+      x-cs-milestone: M1
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Passkey."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/webauthn/login/start:
+    post:
+      summary: "Passkey sign-in, step 1 (M1 rev 10)."
+      x-cs-milestone: M1
+      security: []
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Request options."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/webauthn/login/finish:
+    post:
+      summary: "Passkey sign-in, step 2 (M1 rev 10)."
+      x-cs-milestone: M1
+      security: []
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["dpop_first_party_required"]
+      responses:
+        '200':
+          description: "Tokens."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/webauthn/assert/start:
+    post:
+      summary: "Passkey MFA / step-up, step 1 (M1 rev 10/11)."
+      x-cs-milestone: M1
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Request options."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/webauthn/assert/finish:
+    post:
+      summary: "Passkey MFA / step-up, step 2 (M1 rev 10/11)."
+      x-cs-milestone: M1
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Tokens or step-up."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/mfa/recovery-code:
+    post:
+      summary: "Recovery-code MFA (M1 rev 11)."
+      x-cs-milestone: M1
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Tokens."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/recovery/start:
+    post:
+      summary: "Start email recovery (M1 §4); always 202."
+      x-cs-milestone: M1
+      security: []
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '202':
+          description: "Accepted."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/auth/recovery/status:
+    post:
+      summary: "Recovery request status (M1 §4)."
+      x-cs-milestone: M1
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "rate_limited", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Status."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/me/sessions:
+    get:
+      summary: "The user's sessions (M1 rev 11)."
+      x-cs-milestone: M1
+      x-cs-codes: ["internal", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Sessions."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/me/sessions/{sid}:
+    delete:
+      summary: "Revoke a session (M1 rev 11)."
+      x-cs-milestone: M1
+      x-cs-codes: ["idempotency_mismatch", "internal", "not_found", "outcome_unknown", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '204':
+          description: "Revoked."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/me/passkeys:
+    get:
+      summary: "The user's passkeys (M1 rev 10)."
+      x-cs-milestone: M1
+      x-cs-codes: ["internal", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Passkeys."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/me/passkeys/{id}:
+    delete:
+      summary: "Remove a passkey (M1 rev 10)."
+      x-cs-milestone: M1
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "not_found", "outcome_unknown", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["step_up_required"]
+      responses:
+        '204':
+          description: "Removed."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/me/recovery-codes:
+    get:
+      summary: "Recovery-code status (M1 rev 11)."
+      x-cs-milestone: M1
+      x-cs-codes: ["internal", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Status."
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      summary: "Generate new recovery codes (M1 rev 11)."
+      x-cs-milestone: M1
+      x-cs-codes: ["idempotency_mismatch", "internal", "outcome_unknown", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["step_up_required"]
+      responses:
+        '200':
+          description: "Codes (shown once)."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/me/recovery-requests:
+    get:
+      summary: "Pending recovery requests (M1 §4)."
+      x-cs-milestone: M1
+      x-cs-codes: ["internal", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: "Requests."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/me/recovery-requests/{id}:
+    delete:
+      summary: "Cancel a recovery request (M1 §4)."
+      x-cs-milestone: M1
+      x-cs-codes: ["idempotency_mismatch", "internal", "not_found", "outcome_unknown", "unauthenticated", "unavailable"]
+      x-cs-error-details: []
+      responses:
+        '204':
+          description: "Cancelled."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/me/recovery-requests/{id}/approve:
+    post:
+      summary: "Approve a recovery request (M1 rev 10)."
+      x-cs-milestone: M1
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "not_found", "outcome_unknown", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["step_up_required"]
+      responses:
+        '204':
+          description: "Approved."
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources:
+    post:
+      summary: "Create a resource under `parent` (creation saga, 201 after the pivot; §5.1). Permission: `create_child` on the parent."
+      parameters:
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateResource'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "depth_limit", "group_complexity_limit", "idempotency_key_required", "invalid_metadata", "invalid_name", "name_exists", "projection_behind", "projection_rebuilding", "revocation_stale", "type_not_accepted", "unknown_resource_type"]
+      responses:
+        '201':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Resource'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources:batchMove:
+    post:
+      summary: "Batch move (≤ 10,000 items, one destination; §5.6). 202 with the operation; every item is re-authorized as a move."
+      parameters:
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BatchMove'}
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '202':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OperationAccepted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources/{id}:
+    get:
+      summary: "Read a resource (`view`). ETag = `\"<version>\"`."
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN `cs:{tenant}:{type}:{id}`; another tenant's URN is `not_found`."}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "not_found", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Resource'}
+        default: {$ref: '#/components/responses/Problem'}
+    patch:
+      summary: "Rename or update metadata (exactly one; `edit`; optional If-Match; §5.2)."
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN `cs:{tenant}:{type}:{id}`; another tenant's URN is `not_found`."}
+        - {"$ref": "#/components/parameters/IfMatch"}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateResource'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "invalid_metadata", "invalid_name", "name_exists", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Resource'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources/{id}:move:
+    post:
+      summary: "Move (`edit` + `move_out` on the source parent + `create_child` on the destination; §5.3)."
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN `cs:{tenant}:{type}:{id}`; another tenant's URN is `not_found`."}
+        - {"$ref": "#/components/parameters/IfMatch"}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MoveResource'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "depth_limit", "group_complexity_limit", "idempotency_key_required", "move_into_descendant", "name_exists", "projection_behind", "projection_rebuilding", "revocation_stale", "type_not_accepted"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Resource'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources/{id}:trash:
+    post:
+      summary: "Trash (`delete`; F.1 active → trashed; §5.4)."
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN `cs:{tenant}:{type}:{id}`; another tenant's URN is `not_found`."}
+        - {"$ref": "#/components/parameters/IfMatch"}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Resource'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources/{id}:restore:
+    post:
+      summary: "Restore (`delete`; a new parent also needs `create_child`; §5.4)."
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN `cs:{tenant}:{type}:{id}`; another tenant's URN is `not_found`."}
+        - {"$ref": "#/components/parameters/IfMatch"}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RestoreResource'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "depth_limit", "group_complexity_limit", "idempotency_key_required", "invalid_name", "move_into_descendant", "name_exists", "projection_behind", "projection_rebuilding", "revocation_stale", "type_not_accepted"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Resource'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources/{id}:purge:
+    post:
+      summary: "Explicit purge of a trashed resource and its subtree (`delete`, policy allow_explicit_purge; §5.5)."
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN `cs:{tenant}:{type}:{id}`; another tenant's URN is `not_found`."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "purge_requires_m3", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Purged'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources/{id}/children:
+    get:
+      summary: "Live listing of a folder's children (§7; `view`-filtered)."
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN `cs:{tenant}:{type}:{id}`; another tenant's URN is `not_found`."}
+        - {"name": "order", "in": "query", "schema": {"type": "string", "enum": ["name", "modified", "type"]}}
+        - {"name": "page_size", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200}}
+        - {"name": "cursor", "in": "query", "schema": {"type": "string"}}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["cursor_expired", "internal", "invalid_request", "not_found", "permission_denied", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "cursor_invalid", "group_complexity_limit", "invalid_page_size", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ChildrenPage'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/spaces:
+    get:
+      summary: "Spaces the caller can view (ADS lookup; §7.4)."
+      parameters:
+        - {"name": "page_size", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200}}
+        - {"name": "cursor", "in": "query", "schema": {"type": "string"}}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["cursor_expired", "internal", "invalid_request", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "cursor_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SpacesPage'}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      summary: "Create a shared space owned by the caller (`create_shared_space` on core.tenant)."
+      parameters:
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateSpace'}
+      x-cs-codes: ["idempotency_mismatch", "internal", "invalid_request", "outcome_unknown", "permission_denied", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "invalid_name", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '201':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Resource'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/spaces/{id}/trash:
+    get:
+      summary: "Trashed resources of a space the caller can view (§5.4)."
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN `cs:{tenant}:{type}:{id}`; another tenant's URN is `not_found`."}
+        - {"name": "page_size", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200}}
+        - {"name": "cursor", "in": "query", "schema": {"type": "string"}}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["cursor_expired", "internal", "invalid_request", "not_found", "permission_denied", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "cursor_invalid", "group_complexity_limit", "invalid_page_size", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TrashPage'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/operations/{id}:
+    get:
+      summary: "A bulk operation (creator or tenant auditors; others `not_found`)."
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        - {"name": "items_from", "in": "query", "schema": {"type": "integer", "minimum": 0}}
+        - {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 0, "maximum": 1000}}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "not_found", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Operation'}
+        default: {$ref: '#/components/responses/Problem'}
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: M1 access token (`Bearer`, or `DPoP` with a proof for bound tokens).
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Required on every mutation (App. C rule C4); 1 to 255 visible ASCII characters.
+      schema: {type: string, minLength: 1, maxLength: 255}
+    Consistency:
+      name: CS-Consistency
+      in: header
+      required: false
+      description: Up to 4 comma-separated consistency contexts or vector handles; merged server-side (§6.3).
+      schema: {type: string}
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: Strong ETag `"<version>"`; mismatch is `precondition_failed`.
+      schema: {type: string}
+  responses:
+    Problem:
+      description: RFC 9457 problem document (App. D).
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, code, detail, instance, request_id, retryable]
+      properties:
+        type: {type: string}
+        title: {type: string}
+        status: {type: integer}
+        code: {type: string}
+        detail: {type: string}
+        instance: {type: string}
+        request_id: {type: string}
+        retryable: {type: boolean}
+        retry_after_ms: {type: integer}
+        consistency_token: {type: string}
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              pointer: {type: string}
+              code: {type: string}
+              detail: {type: string}
+    Resource:
+      type: object
+      description: A resource. Mutation responses add `consistency_token` (also in the CS-Consistency header).
+      required: [id, urn, type, name, space_id, state, inherit, metadata, version]
+      properties:
+        id: {type: string, format: uuid}
+        urn: {type: string}
+        type: {type: string}
+        name: {type: string}
+        parent_id: {type: [string, "null"], format: uuid}
+        space_id: {type: string, format: uuid}
+        space_kind: {type: [string, "null"], enum: [personal, shared, app_private, null]}
+        state: {type: string, enum: [active, trashed]}
+        owner_id: {type: [string, "null"], format: uuid}
+        inherit: {type: boolean}
+        metadata: {type: object}
+        created_at_us: {type: integer}
+        modified_at_us: {type: integer}
+        trashed_at_us: {type: [integer, "null"]}
+        version: {type: integer}
+        consistency_token: {type: string}
+    CreateResource:
+      type: object
+      additionalProperties: false
+      required: [type, parent, name]
+      properties:
+        type: {type: string}
+        parent: {type: string}
+        name: {type: string}
+        metadata: {type: object}
+    UpdateResource:
+      type: object
+      additionalProperties: false
+      description: Exactly one of name or metadata.
+      properties:
+        name: {type: string}
+        metadata: {type: object}
+    MoveResource:
+      type: object
+      additionalProperties: false
+      required: [parent]
+      properties:
+        parent: {type: string}
+    RestoreResource:
+      type: object
+      additionalProperties: false
+      properties:
+        parent: {type: string}
+        name: {type: string}
+    CreateSpace:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {type: string}
+    BatchMove:
+      type: object
+      additionalProperties: false
+      required: [items, destination]
+      properties:
+        items: {type: array, minItems: 1, maxItems: 10000, items: {type: string}}
+        destination: {type: string}
+    OperationAccepted:
+      type: object
+      properties:
+        operation_id: {type: string, format: uuid}
+        state: {type: string}
+    Operation:
+      type: object
+      properties:
+        operation_id: {type: string, format: uuid}
+        kind: {type: string}
+        state: {type: string, enum: [preparing, accepted, running, completed, blocked_for_operator]}
+        item_count: {type: integer}
+        progress: {type: integer}
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              index: {type: integer}
+              resource_id: {type: string, format: uuid}
+              code: {type: [string, "null"]}
+    Purged:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        state: {const: purged}
+        consistency_token: {type: string}
+    ChildrenPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string, format: uuid}
+              name: {type: string}
+              type: {type: string}
+              modified_at_us: {type: integer}
+        next_cursor: {type: [string, "null"]}
+    TrashPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string, format: uuid}
+              name: {type: string}
+              type: {type: string}
+              parent_id: {type: [string, "null"]}
+              trashed_at_us: {type: integer}
+              trashed_by: {type: [string, "null"]}
+        next_cursor: {type: [string, "null"]}
+    SpacesPage:
+      type: object
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/Resource'}}
+        next_cursor: {type: [string, "null"]}

@@ -861,6 +861,7 @@ dependencies = [
  "cs-kms",
  "cs-ops",
  "cs-resources",
+ "cs-resources-http",
  "tempfile",
  "tokio",
  "tracing",
@@ -1141,6 +1142,34 @@ dependencies = [
  "tracing",
  "unicase",
  "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
+name = "cs-resources-http"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "blake3",
+ "cs-api",
+ "cs-authz",
+ "cs-common",
+ "cs-crypto",
+ "cs-db",
+ "cs-identity",
+ "cs-kms",
+ "cs-ops",
+ "cs-resources",
+ "futures",
+ "http-body-util",
+ "regex",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
  "uuid",
 ]
 
