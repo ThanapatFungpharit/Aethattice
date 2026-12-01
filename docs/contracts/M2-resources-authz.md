@@ -1,4 +1,4 @@
-# M2 Contracts: Resources and Authorization (FROZEN rev 12)
+# M2 Contracts: Resources and Authorization (FROZEN rev 13)
 
 - Status: **frozen for M2**, revision 4 (owner decisions 2026-11-27 after QA review of rev 1; rev 4 changes OP-5). Rev 2 resolved QA review M2-R1 … M2-R22, each tagged `[Rn]`; rev 3 records the owner decisions OP-1 … OP-8 (§0.2), tagged `[OP-n]`. Changes require Team Leader approval and a changelog entry at the bottom of this file.
 - Spec: v2.4.3 (errata C1–C14). §2.6, §3.4, §4 (4.1–4.4, 4.6), §5.1 (guests), §5.5 (`av`), §5.7, §6 (6.1–6.6, 6.8; 6.7 only the ancestry-handle format), §13.1.1 (cursor fields reused), §14.1–14.3, §15.2, §18, §19.1, §19.3, App. B (B-12), C, D, E, F.1, H.2, H.5, I.2, L.5, L.6.
@@ -592,3 +592,9 @@ Plus: log-scan for link tokens, link passwords, invitation links, cursors' HMAC 
   - **(3) Owner relations:** `authz.type.registered` carries the type's relation names, and `type_mirror.relations` stores them, so the resources domain knows which types have an `owner` relation.
   - **(4) Idempotent replays:** a replayed mutation returns the original status and body. Its consistency token is re-signed from the stored positions, so the signature and `iat` differ while the vector, epoch and affected list are identical. D.3 "returns the original result" is read semantically for signed tokens, because signing cannot happen inside the transaction.
   - **(5) Idempotency of creation and batchMove:** it rests on the saga idempotency key and the derived operation ID.
+- 2026-12-02 rev 13 (TL rulings on frontend F1+F2 questions):
+  - **(1) Rejected tokens:** on `consistency_token_invalid` the SDK drops every token the request sent. This never weakens freshness, because the server applies the source-head barrier (§6.2) to every request anyway.
+  - **(2) More than 4 tokens:** the SDK sends the 4 most recent; older ones are carried forward when a write's response merges them. For the same reason as (1), this costs no correctness.
+  - **(3) `projection_behind`:** the problem's `consistency_token` (the unsatisfied requirement) is not adopted, and retries resend the original tokens. The requirement is the same.
+  - **(4) Container types:** with no type-registry API in M2, the shell hard-codes which types are containers and creates folders as `devfixture.folder`, which exists only under `--dev`. It hides the action when the server answers `unknown_resource_type`. M5 replaces this with a registry API and Drive types.
+  - **(5) Shell URLs:** shell pages live in the root hash (`/#/trash`, `/#/shared`); the path space `/{app-id}/…`, `/s/{token}` and `/r/{urn}` stays as §14.1 defines.
