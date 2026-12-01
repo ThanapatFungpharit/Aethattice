@@ -20,12 +20,12 @@ use crate::error::{InvalidKind, ResourceError, fail};
 use crate::events::ResourceChange;
 use crate::fence::{FenceEntry, ResourceFence};
 use crate::folder;
-use crate::routing::Router;
 use crate::model::{
     Lock, MAX_DEPTH, Resource, ResourceState, SpaceKind, TYPE_SPACE, TYPE_TENANT, load,
 };
 use crate::name::ResourceName;
 use crate::policy::ResourcesPolicy;
+use crate::routing::Router;
 use crate::service::{
     Destination, RowUpdate, WriteCtx, canonical_metadata, destination, finish, raise_bounds,
     update_row,
@@ -218,7 +218,10 @@ impl CreationSaga {
         if let Some(p) = input.parent_id {
             folder::claim_name(tx, tenant, p, name.key(), id).await?;
         }
-        let pos = self.router.allocate(tx, tenant, id, self.policy.journal_shards).await?;
+        let pos = self
+            .router
+            .allocate(tx, tenant, id, self.policy.journal_shards)
+            .await?;
         let space_id = match &dest {
             Some(d) => d.space(),
             None => id,
@@ -279,7 +282,10 @@ impl CreationSaga {
             ));
         }
         folder::unlink(tx, &r).await?;
-        let pos = self.router.allocate(tx, tenant, id, self.policy.journal_shards).await?;
+        let pos = self
+            .router
+            .allocate(tx, tenant, id, self.policy.journal_shards)
+            .await?;
         let mut u = RowUpdate::from(&r);
         u.state = ResourceState::Active;
         let after = update_row(tx, &r, &u, pos).await?;
@@ -320,7 +326,10 @@ impl CreationSaga {
             folder::release_name(tx, tenant, p, &r.name_key, id).await?;
         }
         folder::unlink(tx, &r).await?;
-        let pos = self.router.allocate(tx, tenant, id, self.policy.journal_shards).await?;
+        let pos = self
+            .router
+            .allocate(tx, tenant, id, self.policy.journal_shards)
+            .await?;
         let mut u = RowUpdate::from(&r);
         u.state = ResourceState::Purged;
         let after = update_row(tx, &r, &u, pos).await?;

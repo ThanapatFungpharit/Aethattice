@@ -144,9 +144,8 @@ pub struct OperationView {
 /// Re-authorizes one item right before its transaction: returns the fence of a fresh decision
 /// covering the item's inputs (move: `edit` on the item, `move_out` on its parent,
 /// `create_child` on the destination), or the App. D error that denies it.
-pub type ItemAuthorize<'a> = &'a (dyn Fn(ResourceId) -> BoxFuture<'a, Result<ResourceFence, ResourceError>>
-             + Send
-             + Sync);
+pub type ItemAuthorize<'a> =
+    &'a (dyn Fn(ResourceId) -> BoxFuture<'a, Result<ResourceFence, ResourceError>> + Send + Sync);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct BatchMoveRequest {
@@ -481,16 +480,21 @@ impl ResourceService {
                     let Some(h) = load_header(tx, tenant, operation_id, true).await? else {
                         return fail(ResourceError::NotFound);
                     };
-                    if h.kind != OperationKind::BatchMove
-                        || h.actor != Some(actor.into_uuid())
-                    {
+                    if h.kind != OperationKind::BatchMove || h.actor != Some(actor.into_uuid()) {
                         return fail(ResourceError::NotFound);
                     }
                     let req: BatchMoveRequest = cs_crypto::cbor::from_canonical(&h.request, 65536)
                         .map_err(|_| bad("corrupt batch move request"))?;
                     if h.state == OperationState::Accepted {
-                        cas_header(tx, tenant, operation_id, h.version, OperationState::Running, h.progress)
-                            .await?;
+                        cas_header(
+                            tx,
+                            tenant,
+                            operation_id,
+                            h.version,
+                            OperationState::Running,
+                            h.progress,
+                        )
+                        .await?;
                     }
                     Ok((h, req.destination))
                 })
@@ -499,7 +503,9 @@ impl ResourceService {
             .map_err(ResourceError::from_db)?;
         match header.state {
             OperationState::Preparing => {
-                return Err(ResourceError::Conflict("the operation is still being prepared"));
+                return Err(ResourceError::Conflict(
+                    "the operation is still being prepared",
+                ));
             }
             OperationState::Completed | OperationState::BlockedForOperator => {
                 report.completed = header.state == OperationState::Completed;
@@ -513,7 +519,9 @@ impl ResourceService {
             let items = self
                 .pool()
                 .transaction(move |tx| {
-                    Box::pin(async move { items_page(tx, tenant, operation_id, progress, batch).await })
+                    Box::pin(
+                        async move { items_page(tx, tenant, operation_id, progress, batch).await },
+                    )
                 })
                 .await
                 .map_err(ResourceError::from_db)?;
@@ -659,7 +667,8 @@ impl ResourceService {
                     if !(is_auditor || h.actor == Some(caller.into_uuid())) {
                         return fail(ResourceError::NotFound);
                     }
-                    let items = items_page(tx, tenant, operation_id, items_from.max(0), limit).await?;
+                    let items =
+                        items_page(tx, tenant, operation_id, items_from.max(0), limit).await?;
                     Ok(OperationView {
                         operation_id,
                         kind: h.kind,

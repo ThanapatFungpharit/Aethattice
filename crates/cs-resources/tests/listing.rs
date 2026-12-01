@@ -159,14 +159,22 @@ fn assert_guarantees(order: ListOrder, got: &[ListEntry], stable: &BTreeSet<Reso
         *count.entry(e.resource_id).or_default() += 1;
     }
     for s in stable {
-        assert_eq!(count.get(s).copied(), Some(1), "stable entry {s} not exactly once");
+        assert_eq!(
+            count.get(s).copied(),
+            Some(1),
+            "stable entry {s} not exactly once"
+        );
     }
 }
 
 async fn names_in(env: &Env, parent: ResourceId, prefix: &str, n: usize) -> Vec<ResourceId> {
     let mut v = Vec::new();
     for i in 0..n {
-        v.push(env.item(parent, &format!("{prefix}{i:04}")).await.resource_id);
+        v.push(
+            env.item(parent, &format!("{prefix}{i:04}"))
+                .await
+                .resource_id,
+        );
     }
     v
 }
@@ -180,7 +188,11 @@ async fn listing_orders_pages_and_folder_recheck() {
     let f = env.folder(space.resource_id, "f").await;
     let mut ids = names_in(&env, f.resource_id, "item", 9).await;
     for i in 0..4 {
-        ids.push(env.folder(f.resource_id, &format!("sub{i}")).await.resource_id);
+        ids.push(
+            env.folder(f.resource_id, &format!("sub{i}"))
+                .await
+                .resource_id,
+        );
     }
     let all: BTreeSet<ResourceId> = ids.iter().copied().collect();
     let authz = TestAuthz::default();
@@ -198,17 +210,27 @@ async fn listing_orders_pages_and_folder_recheck() {
     // Filtering: denied and trashed children are not listed.
     authz.deny.lock().unwrap().insert(ids[0]);
     let fence = env.fence(&[ids[1]]).await;
-    env.svc.trash(&env.ctx(), ids[1], None, &fence).await.unwrap();
+    env.svc
+        .trash(&env.ctx(), ids[1], None, &fence)
+        .await
+        .unwrap();
     let got = list_all(&env, &authz, f.resource_id, ListOrder::Name, 3).await;
     assert_eq!(got.len(), all.len() - 2);
-    assert!(got.iter().all(|e| e.resource_id != ids[0] && e.resource_id != ids[1]));
+    assert!(
+        got.iter()
+            .all(|e| e.resource_id != ids[0] && e.resource_id != ids[1])
+    );
     authz.deny.lock().unwrap().clear();
 
     // [R10]: the second page is checked at (at least) the first page's requirement.
     let s = sub(&env);
     let p1 = env
         .svc
-        .list_children(&req(&env, &s, f.resource_id, ListOrder::Name, 2, None), &keys(), &authz)
+        .list_children(
+            &req(&env, &s, f.resource_id, ListOrder::Name, 2, None),
+            &keys(),
+            &authz,
+        )
         .await
         .unwrap();
     let r1 = req_value(p1.requirement.as_ref());
@@ -240,7 +262,11 @@ async fn listing_orders_pages_and_folder_recheck() {
     assert_eq!(e.code(), ErrorCode::PermissionDenied);
     let e = env
         .svc
-        .list_children(&req(&env, &s, f.resource_id, ListOrder::Name, 2, None), &keys(), &authz)
+        .list_children(
+            &req(&env, &s, f.resource_id, ListOrder::Name, 2, None),
+            &keys(),
+            &authz,
+        )
         .await
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::NotFound);
@@ -249,7 +275,10 @@ async fn listing_orders_pages_and_folder_recheck() {
     // Folder trashed: resource_trashed with view, not_found without; hidden subfolder too.
     let sub_folder = ids[ids.len() - 1];
     let fence = env.fence(&[f.resource_id]).await;
-    env.svc.trash(&env.ctx(), f.resource_id, None, &fence).await.unwrap();
+    env.svc
+        .trash(&env.ctx(), f.resource_id, None, &fence)
+        .await
+        .unwrap();
     let e = env
         .svc
         .list_children(
@@ -262,7 +291,11 @@ async fn listing_orders_pages_and_folder_recheck() {
     assert_eq!(e.code(), ErrorCode::ResourceTrashed);
     let e = env
         .svc
-        .list_children(&req(&env, &s, sub_folder, ListOrder::Name, 2, None), &keys(), &authz)
+        .list_children(
+            &req(&env, &s, sub_folder, ListOrder::Name, 2, None),
+            &keys(),
+            &authz,
+        )
         .await
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::ResourceTrashed);
@@ -281,7 +314,11 @@ async fn listing_orders_pages_and_folder_recheck() {
     let ghost = ResourceId::generate().unwrap();
     let e = env
         .svc
-        .list_children(&req(&env, &s, ghost, ListOrder::Name, 2, None), &keys(), &authz)
+        .list_children(
+            &req(&env, &s, ghost, ListOrder::Name, 2, None),
+            &keys(),
+            &authz,
+        )
         .await
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::NotFound);
@@ -300,7 +337,11 @@ async fn cursor_tamper_tenant_principal_expiry_and_rotation() {
     let s = sub(&env);
     let p1 = env
         .svc
-        .list_children(&req(&env, &s, f.resource_id, ListOrder::Name, 2, None), &keys(), &authz)
+        .list_children(
+            &req(&env, &s, f.resource_id, ListOrder::Name, 2, None),
+            &keys(),
+            &authz,
+        )
         .await
         .unwrap();
     let c = p1.next_cursor.unwrap();
@@ -329,7 +370,12 @@ async fn cursor_tamper_tenant_principal_expiry_and_rotation() {
     // other folder.
     let mut other = req(&env, &s, f.resource_id, ListOrder::Name, 2, Some(&c));
     other.tenant = TenantId::generate().unwrap();
-    invalid(env.svc.list_children(&other, &keys(), &authz).await.unwrap_err());
+    invalid(
+        env.svc
+            .list_children(&other, &keys(), &authz)
+            .await
+            .unwrap_err(),
+    );
     let s2 = "user:00000000-0000-7000-8000-000000000001".to_owned();
     invalid(
         env.svc
@@ -364,7 +410,11 @@ async fn cursor_tamper_tenant_principal_expiry_and_rotation() {
     // Expiry (policy listing_cursor_ttl).
     let mut late = req(&env, &s, f.resource_id, ListOrder::Name, 2, Some(&c));
     late.now_s = NOW + env.policy.listing_cursor_ttl.as_secs();
-    let e = env.svc.list_children(&late, &keys(), &authz).await.unwrap_err();
+    let e = env
+        .svc
+        .list_children(&late, &keys(), &authz)
+        .await
+        .unwrap_err();
     assert_eq!(e.code(), ErrorCode::CursorExpired);
     // Rotation: the previous key stays accepted, the one before is not.
     let rotated = CursorKeys {
@@ -373,7 +423,11 @@ async fn cursor_tamper_tenant_principal_expiry_and_rotation() {
     };
     let p2 = env
         .svc
-        .list_children(&req(&env, &s, f.resource_id, ListOrder::Name, 2, Some(&c)), &rotated, &authz)
+        .list_children(
+            &req(&env, &s, f.resource_id, ListOrder::Name, 2, Some(&c)),
+            &rotated,
+            &authz,
+        )
         .await
         .unwrap();
     let twice = CursorKeys {
@@ -382,20 +436,32 @@ async fn cursor_tamper_tenant_principal_expiry_and_rotation() {
     };
     invalid(
         env.svc
-            .list_children(&req(&env, &s, f.resource_id, ListOrder::Name, 2, Some(&c)), &twice, &authz)
+            .list_children(
+                &req(&env, &s, f.resource_id, ListOrder::Name, 2, Some(&c)),
+                &twice,
+                &authz,
+            )
             .await
             .unwrap_err(),
     );
     // A cursor issued under key 2 continues under the twice-rotated set.
     let c2 = p2.next_cursor.unwrap();
     env.svc
-        .list_children(&req(&env, &s, f.resource_id, ListOrder::Name, 2, Some(&c2)), &twice, &authz)
+        .list_children(
+            &req(&env, &s, f.resource_id, ListOrder::Name, 2, Some(&c2)),
+            &twice,
+            &authz,
+        )
         .await
         .unwrap();
     // Page size bounds.
     let e = env
         .svc
-        .list_children(&req(&env, &s, f.resource_id, ListOrder::Name, 201, None), &keys(), &authz)
+        .list_children(
+            &req(&env, &s, f.resource_id, ListOrder::Name, 201, None),
+            &keys(),
+            &authz,
+        )
         .await
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::InvalidRequest);
@@ -424,15 +490,25 @@ async fn scan_budget_bounds_every_page() {
     let s = sub(&env);
     let p1 = env
         .svc
-        .list_children(&req(&env, &s, f.resource_id, ListOrder::Name, 100, None), &keys(), &authz)
+        .list_children(
+            &req(&env, &s, f.resource_id, ListOrder::Name, 100, None),
+            &keys(),
+            &authz,
+        )
         .await
         .unwrap();
     assert!(p1.items.is_empty(), "budget hit before any visible row");
     assert_eq!(p1.scanned, 4096);
-    let c = p1.next_cursor.expect("an empty page still carries a cursor");
+    let c = p1
+        .next_cursor
+        .expect("an empty page still carries a cursor");
     let p2 = env
         .svc
-        .list_children(&req(&env, &s, f.resource_id, ListOrder::Name, 100, Some(&c)), &keys(), &authz)
+        .list_children(
+            &req(&env, &s, f.resource_id, ListOrder::Name, 100, Some(&c)),
+            &keys(),
+            &authz,
+        )
         .await
         .unwrap();
     assert!(p2.scanned <= 4096);
@@ -468,9 +544,16 @@ async fn mutate(env: &Env, folder: ResourceId, other: ResourceId, vol: &[Resourc
                 .map(|_| ())
         }
         2 if r.state == cs_resources::ResourceState::Active => {
-            let to = if r.parent_id == Some(folder) { other } else { folder };
+            let to = if r.parent_id == Some(folder) {
+                other
+            } else {
+                folder
+            };
             let fence = env.fence(&[id, to]).await;
-            env.svc.move_resource(&ctx, id, to, None, &fence).await.map(|_| ())
+            env.svc
+                .move_resource(&ctx, id, to, None, &fence)
+                .await
+                .map(|_| ())
         }
         3 if r.state == cs_resources::ResourceState::Active => {
             let fence = env.fence(&[id]).await;
@@ -550,8 +633,13 @@ async fn assert_entries_consistent(env: &Env, folder: ResourceId, b: u32) {
         .unwrap()
         .into_iter()
         .collect();
-    for table in ["folder_entries", "folder_entries_modified", "folder_entries_type"] {
-        let sql = format!("SELECT bucket, entry_id FROM {table} WHERE tenant_id = $1 AND parent_id = $2");
+    for table in [
+        "folder_entries",
+        "folder_entries_modified",
+        "folder_entries_type",
+    ] {
+        let sql =
+            format!("SELECT bucket, entry_id FROM {table} WHERE tenant_id = $1 AND parent_id = $2");
         let rows: Vec<(i32, Uuid)> = env
             .pool()
             .transaction(move |tx| {
@@ -623,7 +711,10 @@ async fn rebucket_stepwise(
         }
     };
     let driver = async {
-        assert!(stepper.start_rebucket(env.tenant, f, target).await.is_err(), "crash after start");
+        assert!(
+            stepper.start_rebucket(env.tenant, f, target).await.is_err(),
+            "crash after start"
+        );
         let mut cursor: Option<String> = None;
         let mut got: Vec<ListEntry> = Vec::new();
         let mut complete_listings = 0;
@@ -702,17 +793,30 @@ async fn rebucketing_grow_and_shrink_with_writers_at_every_step_and_crashes() {
 
     // Grow 1 → 8, every step separated by a crash, a writer and a listing page.
     let steps = rebucket_stepwise(&env, f.resource_id, other.resource_id, &vol, &stable, 8).await;
-    assert!(steps >= 4, "started, copy, switch, cleanup, finish ({steps})");
-    assert_eq!(layout_of(&env, f.resource_id).await, (8, "stable".to_owned()));
+    assert!(
+        steps >= 4,
+        "started, copy, switch, cleanup, finish ({steps})"
+    );
+    assert_eq!(
+        layout_of(&env, f.resource_id).await,
+        (8, "stable".to_owned())
+    );
     assert_entries_consistent(&env, f.resource_id, 8).await;
     let authz = TestAuthz::default();
     for order in [ListOrder::Name, ListOrder::Modified, ListOrder::Type] {
-        assert_guarantees(order, &list_all(&env, &authz, f.resource_id, order, 6).await, &stable);
+        assert_guarantees(
+            order,
+            &list_all(&env, &authz, f.resource_id, order, 6).await,
+            &stable,
+        );
     }
 
     // Shrink 8 → 1 with the same protocol.
     rebucket_stepwise(&env, f.resource_id, other.resource_id, &vol, &stable, 1).await;
-    assert_eq!(layout_of(&env, f.resource_id).await, (1, "stable".to_owned()));
+    assert_eq!(
+        layout_of(&env, f.resource_id).await,
+        (1, "stable".to_owned())
+    );
     assert_entries_consistent(&env, f.resource_id, 1).await;
     assert_entries_consistent(&env, other.resource_id, 1).await;
     env.cleanup().await;
@@ -730,11 +834,19 @@ async fn size_trigger_grows_and_shrinks_with_hysteresis() {
     let space = env.space("s").await;
     let f = env.folder(space.resource_id, "f").await;
     let ids = names_in(&env, f.resource_id, "n", 11).await;
-    let r = env.svc.check_layout(env.tenant, f.resource_id).await.unwrap();
+    let r = env
+        .svc
+        .check_layout(env.tenant, f.resource_id)
+        .await
+        .unwrap();
     assert_eq!(r.operation_id, None, "below the threshold nothing happens");
     let mut ids = ids;
     ids.push(env.item(f.resource_id, "n0011").await.resource_id);
-    let r = env.svc.check_layout(env.tenant, f.resource_id).await.unwrap();
+    let r = env
+        .svc
+        .check_layout(env.tenant, f.resource_id)
+        .await
+        .unwrap();
     assert_eq!(r.buckets, Some(4));
     assert_entries_consistent(&env, f.resource_id, 4).await;
     // Hysteresis: shrink only below threshold / 4 = 3 entries (purge reduces the size).
@@ -743,12 +855,23 @@ async fn size_trigger_grows_and_shrinks_with_hysteresis() {
         env.svc.trash(&env.ctx(), *id, None, &fence).await.unwrap();
         env.purge(*id).await.unwrap();
     }
-    let r = env.svc.check_layout(env.tenant, f.resource_id).await.unwrap();
+    let r = env
+        .svc
+        .check_layout(env.tenant, f.resource_id)
+        .await
+        .unwrap();
     assert_eq!(r.operation_id, None, "3 entries: not below threshold / 4");
     let fence = env.fence(&[ids[9]]).await;
-    env.svc.trash(&env.ctx(), ids[9], None, &fence).await.unwrap();
+    env.svc
+        .trash(&env.ctx(), ids[9], None, &fence)
+        .await
+        .unwrap();
     env.purge(ids[9]).await.unwrap();
-    let r = env.svc.check_layout(env.tenant, f.resource_id).await.unwrap();
+    let r = env
+        .svc
+        .check_layout(env.tenant, f.resource_id)
+        .await
+        .unwrap();
     assert_eq!(r.buckets, Some(1));
     assert_entries_consistent(&env, f.resource_id, 1).await;
     // The re-bucketing operations are recorded and completed.
@@ -805,7 +928,10 @@ async fn trash_listing_per_space() {
     }
     let want: Vec<ResourceId> = ids.iter().copied().filter(|i| *i != ids[2]).collect();
     assert_eq!(got.iter().map(|e| e.resource_id).collect::<Vec<_>>(), want);
-    assert!(got.windows(2).all(|w| w[0].trashed_at_us <= w[1].trashed_at_us));
+    assert!(
+        got.windows(2)
+            .all(|w| w[0].trashed_at_us <= w[1].trashed_at_us)
+    );
     assert!(got.iter().all(|e| e.parent_id == Some(f.resource_id)));
     // No view on the space: not_found.
     authz.deny.lock().unwrap().insert(space.resource_id);

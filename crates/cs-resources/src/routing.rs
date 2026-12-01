@@ -310,9 +310,7 @@ impl Router {
             || p.shard_count != shard_count
             || p.leaves != leaves
         {
-            return Err(internal(
-                "journal routing row does not match its signature",
-            ));
+            return Err(internal("journal routing row does not match its signature"));
         }
         let r = Routing {
             generation,
@@ -545,13 +543,20 @@ mod tests {
         let kid = KeyId::new("journal-routing", 1).unwrap();
         let signer = LocalSigner::new(kid.clone(), sk);
         let mut res = StaticKeyResolver::new();
-        res.insert(kid.clone(), signer.verifying_key(), &[Context::JournalRouting]);
+        res.insert(
+            kid.clone(),
+            signer.verifying_key(),
+            &[Context::JournalRouting],
+        );
         let tenant = TenantId::generate().unwrap();
         let g2 = Routing::initial(8).split(3).unwrap();
         let env = sign_routing(tenant, &g2, &signer, &kid).unwrap();
         let map = g2.encode_map().unwrap();
         let router = Router::new().with_resolver(Arc::new(res));
-        assert_eq!(router.verify_row(tenant, 2, 8, &map, Some(&env)).unwrap(), g2);
+        assert_eq!(
+            router.verify_row(tenant, 2, 8, &map, Some(&env)).unwrap(),
+            g2
+        );
         let fresh = Router {
             cache: Arc::default(),
             ..router.clone()
@@ -562,6 +567,10 @@ mod tests {
         assert!(fresh.verify_row(other, 2, 8, &map, Some(&env)).is_err());
         assert!(fresh.verify_row(tenant, 3, 8, &map, Some(&env)).is_err());
         // No resolver: refused.
-        assert!(Router::new().verify_row(tenant, 2, 8, &map, Some(&env)).is_err());
+        assert!(
+            Router::new()
+                .verify_row(tenant, 2, 8, &map, Some(&env))
+                .is_err()
+        );
     }
 }

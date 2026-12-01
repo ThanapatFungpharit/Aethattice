@@ -18,13 +18,13 @@ use crate::events::{ResourceChange, ResourceEvent, ResourceSummary};
 use crate::fence::ResourceFence;
 use crate::folder;
 use crate::journal;
-use crate::routing::Router;
 use crate::model::{
     JournalPosition, Lock, MAX_DEPTH, MAX_METADATA_BYTES, Resource, ResourceImage, ResourceState,
     SpaceKind, hash_mod, load,
 };
 use crate::name::ResourceName;
 use crate::policy::{PolicyRangeError, ResourcesPolicy};
+use crate::routing::Router;
 use crate::types::TypeMirror;
 use cs_common::error::{Error as CsError, ErrorCode};
 use cs_common::id::{PrincipalId, ResourceId, TenantId};
@@ -561,7 +561,9 @@ pub(crate) async fn move_tx(
     }
     folder::unlink(tx, &r).await?;
     folder::add_size(tx, ctx.tenant, old_parent, id, -1).await?;
-    let pos = router.allocate(tx, ctx.tenant, id, policy.journal_shards).await?;
+    let pos = router
+        .allocate(tx, ctx.tenant, id, policy.journal_shards)
+        .await?;
     let mut u = RowUpdate::from(&r);
     u.parent_id = Some(new_parent);
     u.depth = i16::try_from(new_depth).unwrap_or(256);
@@ -844,9 +846,11 @@ impl ResourceService {
         self.write(fence, move |tx| {
             let (fence, router) = (fence_c.clone(), router.clone());
             Box::pin(async move {
-                move_tx(tx, ctx, id, new_parent, if_match, &fence, policy, &router, false)
-                    .await?
-                    .ok_or_else(|| corrupt("move wrote nothing"))
+                move_tx(
+                    tx, ctx, id, new_parent, if_match, &fence, policy, &router, false,
+                )
+                .await?
+                .ok_or_else(|| corrupt("move wrote nothing"))
             })
         })
         .await
@@ -883,7 +887,9 @@ impl ResourceService {
                     folder::release_name(tx, ctx.tenant, parent, &r.name_key, id).await?;
                 }
                 folder::unlink(tx, &r).await?;
-                let pos = router.allocate(tx, ctx.tenant, id, policy.journal_shards).await?;
+                let pos = router
+                    .allocate(tx, ctx.tenant, id, policy.journal_shards)
+                    .await?;
                 let mut u = RowUpdate::from(&r);
                 u.state = ResourceState::Trashed;
                 u.trashed_by = Some(format!("user:{}", ctx.actor));
@@ -992,7 +998,9 @@ impl ResourceService {
                 }
                 unschedule(tx, &r).await?;
                 folder::unlink(tx, &r).await?;
-                let pos = router.allocate(tx, ctx.tenant, id, policy.journal_shards).await?;
+                let pos = router
+                    .allocate(tx, ctx.tenant, id, policy.journal_shards)
+                    .await?;
                 let after = update_row(tx, &r, &u, pos).await?;
                 folder::link(tx, &after).await?;
                 let moved_to = match (r.parent_id, after.parent_id) {

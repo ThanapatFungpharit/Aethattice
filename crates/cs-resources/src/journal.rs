@@ -338,5 +338,4 @@ mod tests {
             assert_eq!(Operation::parse(o.as_str()), Some(o));
         }
     }
-
 }

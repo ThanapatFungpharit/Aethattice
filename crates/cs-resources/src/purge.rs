@@ -177,7 +177,9 @@ impl ResourceService {
         );
         let header = self
             .pool()
-            .transaction(move |tx| Box::pin(async move { load_header(tx, tenant, op, false).await }))
+            .transaction(move |tx| {
+                Box::pin(async move { load_header(tx, tenant, op, false).await })
+            })
             .await
             .map_err(ResourceError::from_db)?
             .map(|h| (h.state, h.item_count, h.progress));
@@ -210,8 +212,15 @@ impl ResourceService {
                         return Err(cs_db::DbError::Invalid("purge operation missing".into()));
                     };
                     if h.state == OperationState::Accepted {
-                        cas_header(tx, tenant, op, h.version, OperationState::Running, h.progress)
-                            .await?;
+                        cas_header(
+                            tx,
+                            tenant,
+                            op,
+                            h.version,
+                            OperationState::Running,
+                            h.progress,
+                        )
+                        .await?;
                     }
                     Ok((h.item_count, h.progress))
                 })
@@ -310,8 +319,15 @@ impl ResourceService {
                         return Ok(false);
                     };
                     if matches!(h.state, OperationState::Accepted | OperationState::Running) {
-                        cas_header(tx, tenant, op, h.version, OperationState::Completed, h.item_count)
-                            .await?;
+                        cas_header(
+                            tx,
+                            tenant,
+                            op,
+                            h.version,
+                            OperationState::Completed,
+                            h.item_count,
+                        )
+                        .await?;
                         return Ok(true);
                     }
                     Ok(false)

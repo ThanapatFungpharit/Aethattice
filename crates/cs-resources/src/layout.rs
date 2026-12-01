@@ -108,7 +108,11 @@ impl Layout {
         match (self.state, self.target) {
             (LayoutState::Migrating, Some(t)) => {
                 let new = bucket_of(h, t);
-                if new == old { vec![old] } else { vec![old, new] }
+                if new == old {
+                    vec![old]
+                } else {
+                    vec![old, new]
+                }
             }
             (LayoutState::Switched, Some(t)) => vec![bucket_of(h, t)],
             _ => vec![old],
@@ -312,7 +316,9 @@ async fn save_cursor(
     .await?
     .rows_affected();
     if n != 1 {
-        return fail(ResourceError::Conflict("re-bucketing progress changed concurrently"));
+        return fail(ResourceError::Conflict(
+            "re-bucketing progress changed concurrently",
+        ));
     }
     Ok(())
 }
@@ -772,7 +778,9 @@ async fn rebucket_step(
             save_cursor(tx, tenant, id, version, &cur, removed, false).await?;
             Ok(Step::Cleaned(id))
         }
-        _ => Err(bad("re-bucketing operation phase does not match the layout state")),
+        _ => Err(bad(
+            "re-bucketing operation phase does not match the layout state",
+        )),
     }
 }
 

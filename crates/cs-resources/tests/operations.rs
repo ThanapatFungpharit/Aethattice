@@ -35,7 +35,10 @@ fn is_crash(e: &ResourceError) -> bool {
 /// crashes after the first commit of every step, and every retry makes progress because the
 /// next occurrence of the same step passes.
 fn parity_hook(parity: usize, log: Arc<std::sync::Mutex<Vec<String>>>) -> CrashHook {
-    let n = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<String, usize>::new()));
+    let n = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        usize,
+    >::new()));
     Arc::new(move |step: &str| {
         let mut m = n.lock().unwrap();
         let c = m.entry(step.to_owned()).or_insert(0);
@@ -52,13 +55,21 @@ fn parity_hook(parity: usize, log: Arc<std::sync::Mutex<Vec<String>>>) -> CrashH
 async fn items(env: &Env, parent: ResourceId, prefix: &str, n: usize) -> Vec<ResourceId> {
     let mut v = Vec::new();
     for i in 0..n {
-        v.push(env.item(parent, &format!("{prefix}{i:03}")).await.resource_id);
+        v.push(
+            env.item(parent, &format!("{prefix}{i:03}"))
+                .await
+                .resource_id,
+        );
     }
     v
 }
 
 async fn count_ops(env: &Env, id: ResourceId, op: &str) -> usize {
-    env.journal_ops(id).await.iter().filter(|o| *o == op).count()
+    env.journal_ops(id)
+        .await
+        .iter()
+        .filter(|o| *o == op)
+        .count()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -107,7 +118,11 @@ async fn batch_move_crash_after_every_step_resumes_exactly_once() {
         assert!(crashed.contains("bulk.item") || crashed.contains("bulk.batch"));
         for id in &ids {
             assert_eq!(env.get(*id).await.parent_id, Some(dst.resource_id));
-            assert_eq!(count_ops(&env, *id, "move").await, 1, "one move journal entry per item");
+            assert_eq!(
+                count_ops(&env, *id, "move").await,
+                1,
+                "one move journal entry per item"
+            );
         }
         let v = env
             .svc
@@ -189,7 +204,11 @@ async fn per_item_reauthorization_stops_remaining_items_and_visibility() {
     );
     for (i, id) in ids[..6].iter().enumerate() {
         let parent = env.get(*id).await.parent_id;
-        let want = if i < 3 { dst.resource_id } else { src.resource_id };
+        let want = if i < 3 {
+            dst.resource_id
+        } else {
+            src.resource_id
+        };
         assert_eq!(parent, Some(want), "item {i}");
     }
     // An item that does not exist reports not_found when authorization allows it.
@@ -226,7 +245,12 @@ async fn per_item_reauthorization_stops_remaining_items_and_visibility() {
         .await
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::NotFound);
-    assert!(env.svc.get_operation(env.tenant, op, stranger, true, 0, 10).await.is_ok());
+    assert!(
+        env.svc
+            .get_operation(env.tenant, op, stranger, true, 0, 10)
+            .await
+            .is_ok()
+    );
     let e = env
         .svc
         .get_operation(TenantId::generate().unwrap(), op, env.actor, true, 0, 10)
@@ -236,7 +260,11 @@ async fn per_item_reauthorization_stops_remaining_items_and_visibility() {
     // Another caller cannot execute the operation.
     let mut other = env.ctx();
     other.actor = stranger;
-    let e = env.svc.run_batch_move(&other, op, &allow).await.unwrap_err();
+    let e = env
+        .svc
+        .run_batch_move(&other, op, &allow)
+        .await
+        .unwrap_err();
     assert_eq!(e.code(), ErrorCode::NotFound);
     // Limits: empty, duplicates, > 10,000.
     for bad in [vec![], vec![ids[0], ids[0]]] {
@@ -247,7 +275,9 @@ async fn per_item_reauthorization_stops_remaining_items_and_visibility() {
             .unwrap_err();
         assert_eq!(e.code(), ErrorCode::InvalidRequest);
     }
-    let many: Vec<ResourceId> = (0..10_001).map(|_| ResourceId::generate().unwrap()).collect();
+    let many: Vec<ResourceId> = (0..10_001)
+        .map(|_| ResourceId::generate().unwrap())
+        .collect();
     let e = env
         .svc
         .start_batch_move(&ctx, new_op(), dst.resource_id, &many)
@@ -298,7 +328,13 @@ async fn preparing_operation_executes_nothing() {
         .start_batch_move(&ctx, op, dst.resource_id, &ids)
         .await
         .unwrap();
-    assert!(env.svc.run_batch_move(&ctx, op, &allow).await.unwrap().completed);
+    assert!(
+        env.svc
+            .run_batch_move(&ctx, op, &allow)
+            .await
+            .unwrap()
+            .completed
+    );
     // A different request under the same operation ID is refused.
     let e = env
         .svc
@@ -316,7 +352,9 @@ async fn subtree_purge_runs_on_operation_record_with_crashes() {
     };
     let space = env.space("s").await;
     for parity in [0usize, 1] {
-        let root = env.folder(space.resource_id, &format!("root{parity}")).await;
+        let root = env
+            .folder(space.resource_id, &format!("root{parity}"))
+            .await;
         let sub = env.folder(root.resource_id, "sub").await;
         let mut all = vec![root.resource_id, sub.resource_id];
         all.extend(items(&env, root.resource_id, "a", 3).await);
@@ -387,8 +425,15 @@ fn routing_keys() -> (Keys, Router) {
         ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]),
     );
     let mut res = StaticKeyResolver::new();
-    res.insert(kid.clone(), signer.verifying_key(), &[Context::JournalRouting]);
-    (Keys { signer, kid }, Router::new().with_resolver(Arc::new(res)))
+    res.insert(
+        kid.clone(),
+        signer.verifying_key(),
+        &[Context::JournalRouting],
+    );
+    (
+        Keys { signer, kid },
+        Router::new().with_resolver(Arc::new(res)),
+    )
 }
 
 async fn split_env() -> Option<(Env, Keys)> {
@@ -451,7 +496,10 @@ async fn assert_single_acceptor(env: &Env) {
         assert!(accepting.len() <= 1, "hash {h}: {accepting:?} accept");
         let leaf = routing.shard_for_hash(h);
         if accepting.is_empty() {
-            assert!(paused.contains(&leaf), "hash {h} has no shard but is not paused");
+            assert!(
+                paused.contains(&leaf),
+                "hash {h} has no shard but is not paused"
+            );
         }
     }
     // Counters of non-leaf, non-paused shards may exist (children before publish) but no
@@ -477,11 +525,19 @@ async fn shard_split_crash_after_every_step_never_two_acceptors() {
             for id in ids {
                 let fence = env.fence(&[*id]).await;
                 let name = format!("{}x{round}", env.get(*id).await.name);
-                env.svc.rename(&env.ctx(), *id, &name, None, &fence).await.unwrap();
+                env.svc
+                    .rename(&env.ctx(), *id, &name, None, &fence)
+                    .await
+                    .unwrap();
             }
         }
     };
-    let steps = ["split.paused", "split.children", "split.published", "split.resumed"];
+    let steps = [
+        "split.paused",
+        "split.children",
+        "split.published",
+        "split.resumed",
+    ];
     for (shard, step) in steps.iter().enumerate() {
         let shard = i32::try_from(shard).unwrap();
         let st = (*step).to_owned();
@@ -555,7 +611,9 @@ async fn shard_split_crash_after_every_step_never_two_acceptors() {
 
     // Journal: contiguous per shard; a closed parent ends at paused_at; every entry sits in
     // the shard its own routing generation assigns to its resource.
-    JournalReader::verify_contiguity(env.pool(), env.tenant).await.unwrap();
+    JournalReader::verify_contiguity(env.pool(), env.tenant)
+        .await
+        .unwrap();
     for (s, next, paused) in counters(&env).await {
         if let Some(p) = paused {
             assert_eq!(next - 1, p, "closed shard {s} wrote after its pause");
@@ -587,23 +645,41 @@ async fn shard_split_crash_after_every_step_never_two_acceptors() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(routing.shard_for(&ResourceId::from_uuid(rid).unwrap()), shard);
+        assert_eq!(
+            routing.shard_for(&ResourceId::from_uuid(rid).unwrap()),
+            shard
+        );
     }
 
     // translate(): gen-1 positions of a split shard become its remaining range + children.
     let ctr = counters(&env).await;
     let paused0 = ctr.iter().find(|c| c.0 == 0).unwrap().2.unwrap();
-    let out = env.svc.translate(env.tenant, &[(0, 0), (1, 10_000)], 1).await;
-    assert!(out.is_err(), "position beyond the head of a closed shard is still accepted?");
     let out = env
         .svc
-        .translate(env.tenant, &[(0, 0), (2, ctr.iter().find(|c| c.0 == 2).unwrap().2.unwrap())], 1)
+        .translate(env.tenant, &[(0, 0), (1, 10_000)], 1)
+        .await;
+    assert!(
+        out.is_err(),
+        "position beyond the head of a closed shard is still accepted?"
+    );
+    let out = env
+        .svc
+        .translate(
+            env.tenant,
+            &[
+                (0, 0),
+                (2, ctr.iter().find(|c| c.0 == 2).unwrap().2.unwrap()),
+            ],
+            1,
+        )
         .await
         .unwrap();
     let kids0 = Routing::child_ids(4, 0).unwrap();
     let kids_child = Routing::child_ids(4, kids0[0]).unwrap();
-    let shards: Vec<(i32, i64, Option<i64>)> =
-        out.iter().map(|p| (p.shard, p.after, p.closed_at)).collect();
+    let shards: Vec<(i32, i64, Option<i64>)> = out
+        .iter()
+        .map(|p| (p.shard, p.after, p.closed_at))
+        .collect();
     let mut want = vec![(0, 0, Some(paused0))];
     if paused0 == 0 {
         want.clear();
@@ -634,11 +710,17 @@ async fn unsigned_or_unverifiable_routing_generations_are_refused() {
         .await
         .unwrap();
     let fence = env.fence(&[id]).await;
-    env.svc.rename(&env.ctx(), id, "y", None, &fence).await.unwrap();
+    env.svc
+        .rename(&env.ctx(), id, "y", None, &fence)
+        .await
+        .unwrap();
     // A service without the routing key refuses generation 2.
     let blind = ResourceService::new(env.pool().clone(), env.policy).unwrap();
     let fence = env.fence(&[id]).await;
-    let e = blind.rename(&env.ctx(), id, "z", None, &fence).await.unwrap_err();
+    let e = blind
+        .rename(&env.ctx(), id, "z", None, &fence)
+        .await
+        .unwrap_err();
     assert_eq!(e.code(), ErrorCode::Internal);
     // An unsigned generation 3 is refused by everyone (fail closed).
     env.exec_sql(&format!(
@@ -649,7 +731,11 @@ async fn unsigned_or_unverifiable_routing_generations_are_refused() {
     ))
     .await;
     let fence = env.fence(&[id]).await;
-    let e = env.svc.rename(&env.ctx(), id, "z", None, &fence).await.unwrap_err();
+    let e = env
+        .svc
+        .rename(&env.ctx(), id, "z", None, &fence)
+        .await
+        .unwrap_err();
     assert_eq!(e.code(), ErrorCode::Internal);
     env.cleanup().await;
 }
@@ -673,10 +759,16 @@ async fn measured_trigger_reports_hot_shards() {
     while start.elapsed() < Duration::from_millis(700) {
         let fence = env.fence(&[id]).await;
         let name = format!("n{}", start.elapsed().as_micros());
-        env.svc.rename(&env.ctx(), id, &name, None, &fence).await.unwrap();
+        env.svc
+            .rename(&env.ctx(), id, &name, None, &fence)
+            .await
+            .unwrap();
     }
     let routing = current_routing(&env).await;
     let due = trigger.due(std::time::Instant::now());
-    assert!(due.contains(&(env.tenant, routing.shard_for(&id))), "{due:?}");
+    assert!(
+        due.contains(&(env.tenant, routing.shard_for(&id))),
+        "{due:?}"
+    );
     env.cleanup().await;
 }

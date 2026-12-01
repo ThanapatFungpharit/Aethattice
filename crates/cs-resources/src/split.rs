@@ -553,30 +553,60 @@ mod tests {
 
     #[test]
     fn trigger_needs_sustained_p99_or_rate() {
-        let t = SplitTrigger::with_thresholds(Duration::from_millis(5), Duration::from_secs(10), 50);
+        let t =
+            SplitTrigger::with_thresholds(Duration::from_millis(5), Duration::from_secs(10), 50);
         let tenant = TenantId::generate().unwrap();
         let start = Instant::now();
         // High waits but only for 2 s of a 10 s window: not sustained.
         for i in 0..100u64 {
-            t.record_at(tenant, 3, Duration::from_millis(20), start + Duration::from_millis(i * 20));
+            t.record_at(
+                tenant,
+                3,
+                Duration::from_millis(20),
+                start + Duration::from_millis(i * 20),
+            );
         }
         assert!(t.due(start + Duration::from_secs(2)).is_empty());
         // Sustained over the window: due.
-        let t = SplitTrigger::with_thresholds(Duration::from_millis(5), Duration::from_secs(10), 1_000_000);
+        let t = SplitTrigger::with_thresholds(
+            Duration::from_millis(5),
+            Duration::from_secs(10),
+            1_000_000,
+        );
         for i in 0..200u64 {
-            t.record_at(tenant, 3, Duration::from_millis(20), start + Duration::from_millis(i * 50));
+            t.record_at(
+                tenant,
+                3,
+                Duration::from_millis(20),
+                start + Duration::from_millis(i * 50),
+            );
         }
         assert_eq!(t.due(start + Duration::from_secs(10)), vec![(tenant, 3)]);
         // Low waits, low rate: not due.
-        let t = SplitTrigger::with_thresholds(Duration::from_millis(5), Duration::from_secs(10), 1_000_000);
+        let t = SplitTrigger::with_thresholds(
+            Duration::from_millis(5),
+            Duration::from_secs(10),
+            1_000_000,
+        );
         for i in 0..200u64 {
-            t.record_at(tenant, 1, Duration::from_micros(100), start + Duration::from_millis(i * 50));
+            t.record_at(
+                tenant,
+                1,
+                Duration::from_micros(100),
+                start + Duration::from_millis(i * 50),
+            );
         }
         assert!(t.due(start + Duration::from_secs(10)).is_empty());
         // Rate above budget (20/s > 10/s) over the window: due.
-        let t = SplitTrigger::with_thresholds(Duration::from_millis(5), Duration::from_secs(10), 10);
+        let t =
+            SplitTrigger::with_thresholds(Duration::from_millis(5), Duration::from_secs(10), 10);
         for i in 0..200u64 {
-            t.record_at(tenant, 2, Duration::from_micros(100), start + Duration::from_millis(i * 50));
+            t.record_at(
+                tenant,
+                2,
+                Duration::from_micros(100),
+                start + Duration::from_millis(i * 50),
+            );
         }
         assert_eq!(t.due(start + Duration::from_secs(10)), vec![(tenant, 2)]);
     }

@@ -309,7 +309,9 @@ fn decode_cursor(
     if text.len() > MAX_CURSOR_TEXT {
         return Err(cursor_invalid());
     }
-    let rest = text.strip_prefix(CURSOR_PREFIX).ok_or_else(cursor_invalid)?;
+    let rest = text
+        .strip_prefix(CURSOR_PREFIX)
+        .ok_or_else(cursor_invalid)?;
     let (p, t) = rest.split_once('.').ok_or_else(cursor_invalid)?;
     let payload = URL_SAFE_NO_PAD.decode(p).map_err(|_| cursor_invalid())?;
     let tag = URL_SAFE_NO_PAD.decode(t).map_err(|_| cursor_invalid())?;
@@ -539,23 +541,25 @@ async fn fetch_stream(
     };
     Ok(rows
         .into_iter()
-        .map(|(bucket, name_key, entry, name, type_name, visible, trashed, modified_us)| {
-            let key = match order {
-                ListOrder::Name => Key::Name(name_key),
-                ListOrder::Modified => Key::Modified(Reverse(modified_us)),
-                ListOrder::Type => Key::Type(type_name.clone(), name_key),
-            };
-            Cand {
-                key,
-                entry,
-                bucket,
-                name,
-                type_name,
-                visible,
-                trashed,
-                modified_us,
-            }
-        })
+        .map(
+            |(bucket, name_key, entry, name, type_name, visible, trashed, modified_us)| {
+                let key = match order {
+                    ListOrder::Name => Key::Name(name_key),
+                    ListOrder::Modified => Key::Modified(Reverse(modified_us)),
+                    ListOrder::Type => Key::Type(type_name.clone(), name_key),
+                };
+                Cand {
+                    key,
+                    entry,
+                    bucket,
+                    name,
+                    type_name,
+                    visible,
+                    trashed,
+                    modified_us,
+                }
+            },
+        )
         .collect())
 }
 
@@ -744,7 +748,12 @@ impl ResourceService {
                         let rebuild = prev_layout != Some(cur);
                         let buckets: Vec<(usize, i32)> = if rebuild {
                             (0..cur.0)
-                                .map(|b| (usize::try_from(b).unwrap_or(0), i32::try_from(b).unwrap_or(0)))
+                                .map(|b| {
+                                    (
+                                        usize::try_from(b).unwrap_or(0),
+                                        i32::try_from(b).unwrap_or(0),
+                                    )
+                                })
                                 .collect()
                         } else {
                             needs.iter().map(|(i, b, _)| (*i, *b)).collect()
@@ -762,7 +771,8 @@ impl ResourceService {
                                 break;
                             }
                             let n = chunk.min(left);
-                            let rows = fetch_stream(tx, tenant, folder, order, b, pos.as_ref(), n).await?;
+                            let rows =
+                                fetch_stream(tx, tenant, folder, order, b, pos.as_ref(), n).await?;
                             left -= rows.len();
                             let exhausted = rows.len() < n;
                             out.push((i, rows, exhausted));
@@ -822,15 +832,15 @@ impl ResourceService {
                     .filter_map(|c| ResourceId::from_uuid(c.entry).ok())
                     .collect();
                 if ids.len() != pending.len() {
-                    return Err(ResourceError::platform(CsError::internal(std::io::Error::other(
-                        "corrupt folder entry id",
-                    ))));
+                    return Err(ResourceError::platform(CsError::internal(
+                        std::io::Error::other("corrupt folder entry id"),
+                    )));
                 }
                 let v = authz.check_view(requirement.as_ref(), &ids).await?;
                 if v.allowed.len() != ids.len() {
-                    return Err(ResourceError::platform(CsError::internal(std::io::Error::other(
-                        "authorizer returned a wrong number of decisions",
-                    ))));
+                    return Err(ResourceError::platform(CsError::internal(
+                        std::io::Error::other("authorizer returned a wrong number of decisions"),
+                    )));
                 }
                 requirement = Some(v.requirement);
                 for (c, ok) in pending.into_iter().zip(v.allowed) {
@@ -1008,8 +1018,9 @@ impl ResourceService {
                 pos = Some((us, id));
                 if ok {
                     items.push(TrashEntry {
-                        resource_id: ResourceId::from_uuid(id)
-                            .map_err(|_| ResourceError::platform(CsError::new(ErrorCode::Internal)))?,
+                        resource_id: ResourceId::from_uuid(id).map_err(|_| {
+                            ResourceError::platform(CsError::new(ErrorCode::Internal))
+                        })?,
                         name,
                         type_name,
                         parent_id: parent.and_then(|p| ResourceId::from_uuid(p).ok()),
@@ -1122,7 +1133,10 @@ mod tests {
         let other = encode_cursor(&k1, &payload(TenantId::generate().unwrap(), f, 100)).unwrap();
         assert!(decode_cursor(&ks, &other, &b, 50).is_err(), "wrong tenant");
         let wrong_sub = Binding { sub: "user:b", ..b };
-        assert!(decode_cursor(&ks, &c, &wrong_sub, 50).is_err(), "wrong principal");
+        assert!(
+            decode_cursor(&ks, &c, &wrong_sub, 50).is_err(),
+            "wrong principal"
+        );
         let wrong_order = Binding {
             order: "type",
             sub: "user:a",
