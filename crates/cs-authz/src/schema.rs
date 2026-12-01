@@ -117,6 +117,25 @@ impl Role {
     fn parse(s: &str) -> Option<Role> {
         Role::ALL.into_iter().find(|r| r.as_str() == s)
     }
+
+    /// Parse a role name in any ASCII case (`viewer`, `Viewer`; the API and events use
+    /// lower case).
+    pub fn parse_any(s: &str) -> Option<Role> {
+        Role::ALL
+            .into_iter()
+            .find(|r| r.as_str().eq_ignore_ascii_case(s))
+    }
+
+    /// The lower-case wire name (`viewer` … `owner`).
+    pub fn wire(self) -> &'static str {
+        match self {
+            Role::Viewer => "viewer",
+            Role::Commenter => "commenter",
+            Role::Editor => "editor",
+            Role::Manager => "manager",
+            Role::Owner => "owner",
+        }
+    }
 }
 
 /// A permitted subject type of a relation.
@@ -948,6 +967,23 @@ fn validate_schema(s: &Schema, all: &BTreeMap<String, TypeView>) -> Result<(), S
         prev = Some((role, eff));
     }
     Ok(())
+}
+
+/// The permissions holding exactly `role`'s relations on a resource grants (symbolic
+/// evaluation, as the role-ordering validation uses). Used to determine a principal's effective
+/// role (§8.1 `role_above_own`): a principal has role R on a resource when it holds every
+/// permission of R there.
+pub fn role_permissions(s: &Schema, role: Role) -> BTreeSet<String> {
+    let rels: BTreeSet<&str> = s
+        .roles
+        .get(&role)
+        .map(|v| v.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    s.permissions
+        .keys()
+        .filter(|perm| grants_symbolically(s, perm, &rels, &mut BTreeSet::new()))
+        .cloned()
+        .collect()
 }
 
 /// Whether holding exactly `rels` on a resource (and nothing anywhere else) grants `perm`.

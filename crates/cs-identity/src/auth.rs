@@ -461,6 +461,17 @@ pub struct AuthService {
     pub(crate) notifier: Arc<dyn Notifier>,
     /// Dummy Argon2id hash for unknown recovery-code IDs (same timing path, rev 11).
     pub(crate) dummy_code_hash: OnceCell<String>,
+    /// (M1 rev 17) Source of the `av` claim: the tenant's authorization epoch pair, read from
+    /// the authz domain outside every identity transaction. `None`: tokens carry no `av`.
+    pub(crate) epochs: Option<Arc<dyn AuthzEpochs>>,
+}
+
+/// Reads a tenant's authorization epoch pair `[deployment, tenant]` (erratum C14) for the
+/// access-token claim `av` (M1 rev 17, M2 §17 (a)). Implemented over the authz domain by
+/// `cs-authz`; called before the issuing transaction, never inside it.
+#[async_trait::async_trait]
+pub trait AuthzEpochs: Send + Sync {
+    async fn epoch(&self, tenant: TenantId) -> Result<[u64; 2], Error>;
 }
 
 impl std::fmt::Debug for AuthService {
@@ -516,7 +527,30 @@ impl AuthService {
             limiter: Arc::new(RateLimiter::local_only(RateLimits::default())),
             notifier: Arc::new(crate::notify::Discard),
             dummy_code_hash: OnceCell::new(),
+            epochs: None,
         }
+    }
+
+    /// Set the `av` epoch source (M1 rev 17).
+    pub fn with_epochs(mut self, epochs: Arc<dyn AuthzEpochs>) -> Self {
+        self.epochs = Some(epochs);
+        self
+    }
+
+    /// The session policy for one issuance in `tenant`, with `av` read now (outside any
+    /// transaction). An unreadable epoch omits the claim: `av` is only a floor; every request
+    /// is still bound by the source-head barrier (M2 §6.2).
+    pub(crate) async fn issue_policy(&self, tenant: TenantId) -> SessionPolicy {
+        let mut p = self.policy;
+        if let Some(e) = &self.epochs {
+            match e.epoch(tenant).await {
+                Ok(av) => p.av = Some(av),
+                Err(err) => {
+                    tracing::warn!(code = %err.code(), "authorization epoch unavailable; access token issued without av")
+                }
+            }
+        }
+        p
     }
 
     /// Replace the rate limiter (`cs serve`: policy limits, `[cluster] node_count`, Valkey).
@@ -913,7 +947,7 @@ impl AuthService {
         }
         let kid = self.signing_kid().await?;
         let kid_enc = kid.clone();
-        let policy = self.policy;
+        let policy = self.issue_policy(tenant).await;
         let source = source.to_owned();
         let ua = user_agent.map(str::to_owned);
         let ran = crate::idem::run(
@@ -1095,6 +1129,12 @@ impl AuthService {
                 Box::pin(async move {
                     Ok(sqlx::query_as(
                         "SELECT u.user_id, u.login FROM setup_links l \
+                         JOIN users u ON u.tenant_id = l.tenant_id AND u.user_id = l.user_id \
+                         JOIN tenants t ON t.tenant_id = l.tenant_id \
+                         WHERE l.tenant_id = $1 AND l.token_hash = $2 AND l.state = 'active' \
+                           AND l.expires_at > now() AND u.status = 'invited' AND t.state = 'active' \
+                         UNION ALL \
+                         SELECT u.user_id, u.login FROM invitations l \
                          JOIN users u ON u.tenant_id = l.tenant_id AND u.user_id = l.user_id \
                          JOIN tenants t ON t.tenant_id = l.tenant_id \
                          WHERE l.tenant_id = $1 AND l.token_hash = $2 AND l.state = 'active' \
@@ -1467,7 +1507,7 @@ impl AuthService {
         let parsed = token::parse(refresh_token).map_err(|_| unauthenticated())?;
         let (tenant, hash) = (parsed.tenant_id, parsed.hash);
         let key = idempotency_key.to_owned();
-        let policy = self.policy;
+        let policy = self.issue_policy(tenant).await;
         // rev 8: the binding decision is made under the token's row lock; a replay store
         // outage fails closed (503) before anything is touched.
         let proof = match self.proof_without_token(tenant, ctx).await {
@@ -2017,7 +2057,23 @@ async fn register_finish_in_tx(
     .execute(tx.conn())
     .await?
     .rows_affected();
-    if used == 1 {
+    // M2 §8.2 / §12: a guest or member invitation is used the same way (no first-admin event).
+    let invited = if used == 1 {
+        0
+    } else {
+        sqlx::query(
+            "UPDATE invitations SET state = 'used', used_at = now(), version = version + 1 \
+             WHERE tenant_id = $1 AND token_hash = $2 AND user_id = $3 \
+               AND state = 'active' AND expires_at > now()",
+        )
+        .bind(tenant.as_uuid())
+        .bind(&grant)
+        .bind(uid)
+        .execute(tx.conn())
+        .await?
+        .rows_affected()
+    };
+    if used == 1 || invited == 1 {
         let activated = sqlx::query(
             "UPDATE users SET status = 'active', version = version + 1, updated_at = now() \
              WHERE tenant_id = $1 AND user_id = $2 AND status = 'invited'",
@@ -2064,22 +2120,24 @@ async fn register_finish_in_tx(
         .await?;
         // M2 contract §11.1, M1 rev 17 (c): first-admin setup completed (every setup link has
         // purpose `first_admin`); the resources worker grants `admin` on core.tenant.
-        Outbox::append(
-            tx,
-            NewEvent {
-                tenant_id: Some(tenant),
-                event_type: crate::events::SETUP_LINK_COMPLETED,
-                event_version: crate::events::EVENT_VERSION,
-                partition_key: uid,
-                payload: &crate::events::SetupLinkCompleted {
-                    tenant_id: tenant,
-                    user_id: user,
-                    purpose: "first_admin".to_owned(),
-                    via: "setup_link".to_owned(),
+        if used == 1 {
+            Outbox::append(
+                tx,
+                NewEvent {
+                    tenant_id: Some(tenant),
+                    event_type: crate::events::SETUP_LINK_COMPLETED,
+                    event_version: crate::events::EVENT_VERSION,
+                    partition_key: uid,
+                    payload: &crate::events::SetupLinkCompleted {
+                        tenant_id: tenant,
+                        user_id: user,
+                        purpose: "first_admin".to_owned(),
+                        via: "setup_link".to_owned(),
+                    },
                 },
-            },
-        )
-        .await?;
+            )
+            .await?;
+        }
         return Ok(RegOutcome::Done);
     }
     // [R5] recovery grant: lock the request.

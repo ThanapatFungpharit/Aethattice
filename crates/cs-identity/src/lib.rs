@@ -46,6 +46,7 @@ pub mod ratelimit;
 pub mod recovery;
 pub use cs_identity_wire::login;
 pub mod session;
+pub mod tenant_policy;
 pub mod token;
 pub mod webauthn;
 pub mod wire;
@@ -75,6 +76,10 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
         (
             "0104_idempotency_secret_expiry.expand.sql",
             include_str!("../migrations/identity/0104_idempotency_secret_expiry.expand.sql"),
+        ),
+        (
+            "0105_directory_invitations.expand.sql",
+            include_str!("../migrations/identity/0105_directory_invitations.expand.sql"),
         ),
     ])
 }

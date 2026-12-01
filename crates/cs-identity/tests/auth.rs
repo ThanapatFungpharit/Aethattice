@@ -890,6 +890,7 @@ async fn access_token_verification_rejects_tampering() {
         jti: "j".into(),
         cnf: None,
         scp: None,
+        av: None,
     };
     let tok = tokens.sign(claims.clone()).await.unwrap();
     assert!(tokens.verify(&tok, now).await.is_ok());

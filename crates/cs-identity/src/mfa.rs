@@ -28,7 +28,6 @@ use crate::token;
 use cs_common::id::{TenantId, UserId};
 use cs_common::secret::Secret;
 use cs_db::{DbError, DomainTx};
-use std::collections::BTreeMap;
 
 /// `methods` values (rev 11).
 pub const METHOD_WEBAUTHN: &str = "webauthn";
@@ -77,15 +76,12 @@ impl Factors {
     }
 }
 
-/// The tenant's `mfa_required` override from `tenants.policy` (deterministic CBOR map of
-/// text → integer); `None` when absent or not 0/1.
+/// The tenant's `mfa_required` override from `tenants.policy` (the tenant policy document,
+/// [`crate::tenant_policy`]; M1 documents included); `None` when absent or not 0/1.
 pub fn tenant_override(policy_cbor: &[u8]) -> Option<bool> {
-    let m: BTreeMap<String, i64> = cs_crypto::cbor::from_canonical(policy_cbor, 65536).ok()?;
-    match m.get("mfa_required") {
-        Some(0) => Some(false),
-        Some(1) => Some(true),
-        _ => None,
-    }
+    crate::tenant_policy::TenantPolicy::from_doc(policy_cbor)
+        .ok()?
+        .mfa_required
 }
 
 /// Read the user's factors inside the caller's transaction.
@@ -183,7 +179,7 @@ impl AuthService {
             .await?
             .ok_or_else(unauthenticated)?;
         let (policy, source, ua) = (
-            self.policy,
+            self.issue_policy(tenant).await,
             source.to_owned(),
             user_agent.map(str::to_owned),
         );
@@ -295,6 +291,7 @@ mod tests {
 
     #[test]
     fn tenant_override_reads_policy_map() {
+        use std::collections::BTreeMap;
         let enc = |m: BTreeMap<String, i64>| cs_crypto::cbor::to_canonical(&m).unwrap();
         assert_eq!(tenant_override(&enc(BTreeMap::new())), None);
         let mut m = BTreeMap::new();

@@ -748,11 +748,27 @@ impl Projector {
         let signer = self.signer.clone();
         let rh = res_snap.heads.clone();
         let ih = id_snap.heads.clone();
+        let policy = id_snap.policy.clone();
         self.lease_tx(tid, me, move |tx, tid| {
             let signer = signer.clone();
             let rh = rh.clone();
             let ih = ih.clone();
+            let policy = policy.clone();
             Box::pin(async move {
+                // Rev 10 (5): the projected tenant policy as of the identity snapshot.
+                if let Some((link, members)) = &policy {
+                    sqlx::query(
+                        "INSERT INTO proj_tenant_policies (tenant_id, link_sharing, members_create_shared_spaces, version) \
+                         VALUES ($1, $2, $3, 1) ON CONFLICT (tenant_id) DO UPDATE SET link_sharing = EXCLUDED.link_sharing, \
+                           members_create_shared_spaces = EXCLUDED.members_create_shared_spaces, \
+                           version = proj_tenant_policies.version + 1, updated_at = now()",
+                    )
+                    .bind(tid)
+                    .bind(link)
+                    .bind(*members)
+                    .execute(tx.conn())
+                    .await?;
+                }
                 for (d, heads) in [
                     (SourceDomain::Resources, &rh),
                     (SourceDomain::Identity, &ih),
@@ -921,10 +937,18 @@ impl Projector {
                     .bind(tid)
                     .fetch_all(tx.conn())
                     .await?;
+                    // Rev 10 (5): the tenant policy is re-read from the same snapshot.
+                    let doc: Option<Vec<u8>> =
+                        sqlx::query_scalar("SELECT policy FROM tenants WHERE tenant_id = $1")
+                            .bind(tid)
+                            .fetch_optional(tx.conn())
+                            .await?;
+                    let policy = doc.as_deref().map(policy_values).transpose()?;
                     Ok(IdentitySnapshot {
                         heads,
                         users,
                         edges,
+                        policy,
                     })
                 })
             })
@@ -1235,6 +1259,40 @@ struct IdentitySnapshot {
     heads: HashMap<i32, i64>,
     users: Vec<(Uuid, String, String)>,
     edges: Vec<(Uuid, String, Uuid)>,
+    /// (link_sharing, members_create_shared_spaces) from `tenants.policy` (rev 10 (5));
+    /// `None` when the tenant row is missing.
+    policy: Option<(String, bool)>,
+}
+
+/// The authorization-relevant keys of the identity tenant policy document
+/// (`cs_identity::tenant_policy`, deterministic CBOR; absent keys take the §15 defaults).
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct PolicyDoc {
+    link_sharing: Option<String>,
+    members_create_shared_spaces: Option<i64>,
+}
+
+/// Decode the projected policy values from a stored document (rev 10 (5)).
+fn policy_values(doc: &[u8]) -> Result<(String, bool), DbError> {
+    let d: PolicyDoc = cs_crypto::cbor::from_canonical(doc, 65_536)
+        .map_err(|e| DbError::Invalid(format!("tenant policy document: {e}")))?;
+    let link = d.link_sharing.unwrap_or_else(|| "tenant".to_owned());
+    if !matches!(link.as_str(), "disabled" | "tenant" | "anyone") {
+        return Err(DbError::Invalid(
+            "tenant policy document: link_sharing".into(),
+        ));
+    }
+    let members = match d.members_create_shared_spaces {
+        None | Some(1) => true,
+        Some(0) => false,
+        Some(_) => {
+            return Err(DbError::Invalid(
+                "tenant policy document: members_create_shared_spaces".into(),
+            ));
+        }
+    };
+    Ok((link, members))
 }
 
 enum TenantState {

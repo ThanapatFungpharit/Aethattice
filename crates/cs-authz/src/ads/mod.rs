@@ -564,6 +564,136 @@ impl Ads {
     }
 }
 
+impl Ads {
+    /// Rev 12 (1): `delete` on the purge root with the root's lifecycle visibility ignored, so
+    /// a root that is already `purging` keeps its authorization for the later batches of its
+    /// own purge. Authorization only: lifecycle and lock checks stay in the purge transaction.
+    /// Used only by the purge executor's per-batch re-authorization; never cached.
+    pub async fn check_purge_root(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        root: ResourceId,
+        consistency: Consistency<'_>,
+        aud: &str,
+    ) -> Result<Decision, Error> {
+        let req = self.requirement(tenant, consistency).await?;
+        let schemas = self.schemas.clone();
+        let max_rows = self.policy.ads_max_rows_per_check;
+        let ttl_ms = i64::try_from(self.policy.decision_cache_ttl_s.saturating_mul(1000))
+            .unwrap_or(i64::MAX);
+        let work: Work<Decision> = Arc::new(move |tx, st| {
+            let schemas = schemas.clone();
+            Box::pin(async move {
+                eval::check_in_tx_opts(
+                    tx, &st, &principal, root, "delete", &schemas, max_rows, ttl_ms, true,
+                )
+                .await
+            })
+        });
+        self.run_at(tenant, &req, &principal.subject(), aud, work)
+            .await
+    }
+
+    /// The principal's effective role on `resource` (§8.1 `role_above_own`): the highest
+    /// standard role R such that the principal holds every permission R's relations grant
+    /// there (symbolic role permissions, [`crate::schema::role_permissions`]). `None` when it
+    /// holds not even Viewer's, or the resource or its type is unknown. One snapshot, one
+    /// barrier; each permission is evaluated once.
+    pub async fn effective_role(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        resource: ResourceId,
+        consistency: Consistency<'_>,
+        aud: &str,
+    ) -> Result<Option<crate::schema::Role>, Error> {
+        use crate::schema::{Role, role_permissions};
+        let req = self.requirement(tenant, consistency).await?;
+        let schemas = self.schemas.clone();
+        let max_rows = self.policy.ads_max_rows_per_check;
+        let ttl_ms = i64::try_from(self.policy.decision_cache_ttl_s.saturating_mul(1000))
+            .unwrap_or(i64::MAX);
+        let work: Work<Option<Role>> = Arc::new(move |tx, st| {
+            let schemas = schemas.clone();
+            Box::pin(async move {
+                let ty: Option<String> = sqlx::query_scalar(
+                    "SELECT type_name FROM proj_resources WHERE tenant_id = $1 AND resource_id = $2",
+                )
+                .bind(st.tenant.as_uuid())
+                .bind(resource.as_uuid())
+                .fetch_optional(tx.conn())
+                .await?;
+                let Some(ty) = ty else { return Ok(None) };
+                let Some((_, schema)) = schemas.load(tx, &ty).await? else {
+                    return Ok(None);
+                };
+                let sets: Vec<(Role, std::collections::BTreeSet<String>)> = Role::ALL
+                    .iter()
+                    .rev()
+                    .map(|r| (*r, role_permissions(&schema, *r)))
+                    .collect();
+                let mut granted: HashMap<String, bool> = HashMap::new();
+                for (role, perms) in &sets {
+                    let mut all = !perms.is_empty();
+                    for p in perms {
+                        let ok = match granted.get(p) {
+                            Some(v) => *v,
+                            None => {
+                                let d = eval::check_in_tx(
+                                    tx, &st, &principal, resource, p, &schemas, max_rows, ttl_ms,
+                                )
+                                .await?;
+                                granted.insert(p.clone(), d.allow);
+                                d.allow
+                            }
+                        };
+                        if !ok {
+                            all = false;
+                            break;
+                        }
+                    }
+                    if all {
+                        return Ok(Some(*role));
+                    }
+                }
+                Ok(None)
+            })
+        });
+        self.run_at(tenant, &req, &principal.subject(), aud, work)
+            .await
+    }
+
+    /// The tenant's current authorization epoch pair (deployment, tenant), for the access-token
+    /// claim `av` (M1 rev 17). A plain read outside any other transaction.
+    pub async fn current_epoch(&self, tenant: TenantId) -> Result<Epoch, Error> {
+        current_epoch(&self.pool, tenant).await
+    }
+}
+
+/// The current epoch pair of `tenant` read from the authz pool (see [`Ads::current_epoch`]).
+pub async fn current_epoch(pool: &DomainPool, tenant: TenantId) -> Result<Epoch, Error> {
+    pool.read_snapshot(move |tx| {
+        Box::pin(async move {
+            let te: Option<i64> =
+                sqlx::query_scalar("SELECT epoch FROM tenant_epochs WHERE tenant_id = $1")
+                    .bind(tenant.as_uuid())
+                    .fetch_optional(tx.conn())
+                    .await?;
+            let de: Option<i64> =
+                sqlx::query_scalar("SELECT epoch FROM deployment_epoch WHERE singleton")
+                    .fetch_optional(tx.conn())
+                    .await?;
+            Ok(Epoch::new(
+                de.and_then(|e| u64::try_from(e).ok()).unwrap_or(0),
+                te.and_then(|e| u64::try_from(e).ok()).unwrap_or(0),
+            ))
+        })
+    })
+    .await
+    .map_err(Error::from)
+}
+
 fn metrics_behind() {
     metrics::counter!("cs_authz_projection_behind_total").increment(1);
     tracing::info!(

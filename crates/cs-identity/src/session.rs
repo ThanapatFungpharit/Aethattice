@@ -46,6 +46,10 @@ pub struct SessionPolicy {
     pub recovery_wait_secs: i64,
     /// Idempotency record retention (M0 policy), for idempotent recovery completion.
     pub idempotency_retention_hours: i64,
+    /// (M1 rev 17, M2 §17 (a)) Issuance context, not a policy value: the authorization epoch
+    /// pair `[deployment, tenant]` read from the authz domain **before** the issuing
+    /// transaction, written as the access-token claim `av`. `None` omits the claim.
+    pub av: Option<[u64; 2]>,
 }
 
 impl SessionPolicy {
@@ -59,6 +63,7 @@ impl SessionPolicy {
             dpop_required: p.get(PolicyKey::DpopFirstPartyRequired) == 1,
             recovery_wait_secs: p.get(PolicyKey::RecoveryWaitingPeriodSecs),
             idempotency_retention_hours: p.get(PolicyKey::IdempotencyRetentionHours),
+            av: None,
         }
     }
 }
@@ -145,6 +150,7 @@ fn claims(
             jkt: URL_SAFE_NO_PAD.encode(j),
         }),
         scp: scope,
+        av: policy.av,
     })
 }
 
