@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 cs-api.workspace = true
+cs-authz.workspace = true
+axum.workspace = true
 cs-common.workspace = true
 cs-db.workspace = true
 cs-identity.workspace = true

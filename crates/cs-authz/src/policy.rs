@@ -62,6 +62,20 @@ fn in_range(name: &str, v: u64, lo: u64, hi: u64) -> Result<(), Error> {
 }
 
 impl AuthzPolicy {
+    /// Values from the deployment `[policy]` table (validated there against the same C13
+    /// ranges).
+    pub fn from_policy(p: &cs_common::config::Policy) -> Self {
+        use cs_common::config::PolicyKey as K;
+        let u = |k: K, d: u64| u64::try_from(p.get(k)).unwrap_or(d);
+        Self {
+            ads_wait_ms: u(K::AdsWaitMs, 1_000),
+            ads_max_rows_per_check: u32::try_from(p.get(K::AdsMaxRowsPerCheck)).unwrap_or(2_048),
+            consistency_context_ttl_s: u(K::ConsistencyContextTtlSecs, 600),
+            decision_ticket_ttl_s: u(K::DecisionTicketTtlSecs, 60),
+            decision_cache_ttl_s: u(K::DecisionCacheTtlSecs, 60),
+        }
+    }
+
     /// Validate every value against its C13 range.
     pub fn validate(&self) -> Result<(), Error> {
         in_range("ads_wait_ms", self.ads_wait_ms, 0, 10_000)?;

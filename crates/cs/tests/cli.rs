@@ -45,7 +45,18 @@ fn run(args: &[&str]) -> (i32, String, String) {
 #[test]
 fn unimplemented_roles_are_refused_with_a_clear_message() {
     let d = tempfile::tempdir().unwrap();
-    for role in ["storage", "edge", "realtime", "worker", "search", "control"] {
+    // `worker` is implemented from M2 (contract §16); without its domains it is refused.
+    let p = write(
+        d.path(),
+        &config("\"api\", \"worker\"", "", free_port(), free_port(), ""),
+    );
+    let (code, _, err) = run(&["serve", "--config", p.to_str().unwrap()]);
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("worker role needs [domains.authz]"),
+        "worker: {err}"
+    );
+    for role in ["storage", "edge", "realtime", "search", "control"] {
         let p = write(
             d.path(),
             &config(

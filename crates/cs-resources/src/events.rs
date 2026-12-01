@@ -152,9 +152,264 @@ pub fn decode(event_version: i32, payload: &[u8]) -> Result<ResourceEvent, Strin
     cs_crypto::cbor::from_canonical(payload, MAX_EVENT_BYTES).map_err(|e| e.to_string())
 }
 
+// ---------------------------------------------------------------------------------------------
+// Payloads defined ahead of their emitters (TL ruling, contract rev 7 Q1/Q2). Slice B4 emits
+// them; the authz projector (slice B3) consumes them. Additive only: every event above keeps
+// its version-1 payload.
+// ---------------------------------------------------------------------------------------------
+
+/// `resource.created` payload version carrying the initial tuples (TL ruling rev 7 Q1).
+pub const RESOURCE_CREATED_V2: i32 = 2;
+/// Version of every sharing / ACL payload below.
+pub const SHARING_EVENT_VERSION: i32 = 1;
+
+pub const RESOURCE_ACL_CHANGED: &str = "resource.acl_changed";
+pub const RESOURCE_INHERIT_CHANGED: &str = "resource.inherit_changed";
+pub const SHARE_CREATED: &str = "share.created";
+pub const SHARE_UPDATED: &str = "share.updated";
+pub const SHARE_REVOKED: &str = "share.revoked";
+pub const SHARE_EXPIRED: &str = "share.expired";
+pub const SHARE_APPROVED: &str = "share.approved";
+pub const SHARE_REJECTED: &str = "share.rejected";
+pub const LINK_SHARE_CREATED: &str = "link_share.created";
+pub const LINK_SHARE_UPDATED: &str = "link_share.updated";
+pub const LINK_SHARE_REVOKED: &str = "link_share.revoked";
+pub const LINK_SHARE_EXPIRED: &str = "link_share.expired";
+
+/// Subject kinds of a relation tuple (§6.1; `relation_tuples.subject_kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubjectKind {
+    User,
+    Group,
+    Link,
+    Resource,
+    Service,
+}
+
+impl SubjectKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SubjectKind::User => "user",
+            SubjectKind::Group => "group",
+            SubjectKind::Link => "link",
+            SubjectKind::Resource => "resource",
+            SubjectKind::Service => "service",
+        }
+    }
+}
+
+/// A tuple subject: `user:<id>`, `group:<id>#member`, `link:<id>`, `resource:<id>#<relation>`.
+/// `relation` is empty when the subject is not a subject set.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TupleSubject {
+    pub kind: SubjectKind,
+    pub id: Uuid,
+    pub relation: String,
+}
+
+/// One relation tuple on the event's resource (a row of `relation_tuples`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelationTuple {
+    pub relation: String,
+    pub subject: TupleSubject,
+    pub share_id: Option<Uuid>,
+    /// Unix microseconds; `None` = no expiry.
+    pub expires_at_us: Option<i64>,
+}
+
+/// `resource.created` version 2: the version-1 fields plus the tuples written in the creation
+/// pivot transaction (the `owner` tuple for types with an `owner` relation, TL ruling rev 7 Q1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceCreatedV2 {
+    pub tenant_id: TenantId,
+    pub resource_id: ResourceId,
+    pub actor: Option<Uuid>,
+    pub journal: JournalPosition,
+    pub resource: ResourceSummary,
+    pub initial_tuples: Vec<RelationTuple>,
+}
+
+/// Decode a `resource.created` payload of version 2.
+pub fn decode_created_v2(event_version: i32, payload: &[u8]) -> Result<ResourceCreatedV2, String> {
+    if event_version != RESOURCE_CREATED_V2 {
+        return Err(format!(
+            "unsupported resource.created version {event_version}"
+        ));
+    }
+    cs_crypto::cbor::from_canonical(payload, MAX_EVENT_BYTES).map_err(|e| e.to_string())
+}
+
+/// `resource.acl_changed` (§9): the tuple delta of the transaction. `resource` is the state
+/// after the change (carries the new `acl_version`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AclChanged {
+    pub tenant_id: TenantId,
+    pub resource_id: ResourceId,
+    pub actor: Option<Uuid>,
+    pub journal: JournalPosition,
+    pub resource: ResourceSummary,
+    pub added: Vec<RelationTuple>,
+    pub removed: Vec<RelationTuple>,
+}
+
+/// `resource.inherit_changed` (§8.1): `generation` and `acl_version` are bumped; `resource`
+/// is the state after the change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InheritChanged {
+    pub tenant_id: TenantId,
+    pub resource_id: ResourceId,
+    pub actor: Option<Uuid>,
+    pub journal: JournalPosition,
+    pub resource: ResourceSummary,
+    pub inherit: bool,
+}
+
+/// Share states (`shares.state`, plus `rejected` for `share.rejected`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareState {
+    Active,
+    PendingApproval,
+    Revoked,
+    Expired,
+    /// The approval was refused (§8.2); no tuple was ever written.
+    Rejected,
+}
+
+/// Payload of every `share.*` event. `added` / `removed` are the tuples the transaction wrote
+/// or deleted (empty for `pending_approval` and `rejected`); `acl_version` is the resource's
+/// value after the transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareEvent {
+    pub tenant_id: TenantId,
+    pub resource_id: ResourceId,
+    pub share_id: Uuid,
+    pub actor: Option<Uuid>,
+    pub journal: Option<JournalPosition>,
+    /// Lower-case role name (`viewer` … `owner`).
+    pub role: String,
+    /// `user:<id>` or `group:<id>#member`.
+    pub subject: TupleSubject,
+    pub state: ShareState,
+    pub expires_at_us: Option<i64>,
+    pub acl_version: i64,
+    pub added: Vec<RelationTuple>,
+    pub removed: Vec<RelationTuple>,
+}
+
+/// Link share states (`link_shares.state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkShareState {
+    Active,
+    Revoked,
+    Expired,
+}
+
+/// Link audiences (§8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkAudience {
+    Tenant,
+    Anyone,
+}
+
+/// Payload of every `link_share.*` event. Never carries the token or the password hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkShareEvent {
+    pub tenant_id: TenantId,
+    pub resource_id: ResourceId,
+    pub link_share_id: Uuid,
+    pub actor: Option<Uuid>,
+    pub journal: Option<JournalPosition>,
+    /// `viewer`, `commenter` or `editor` ([R6]).
+    pub role: String,
+    pub audience: LinkAudience,
+    pub password_protected: bool,
+    pub expires_at_us: Option<i64>,
+    pub state: LinkShareState,
+    /// `link_shares.version` after the transaction.
+    pub version: i64,
+    pub acl_version: i64,
+    pub added: Vec<RelationTuple>,
+    pub removed: Vec<RelationTuple>,
+}
+
+/// Decode a payload of this section (version [`SHARING_EVENT_VERSION`]).
+pub fn decode_sharing<T: serde::de::DeserializeOwned>(
+    event_version: i32,
+    payload: &[u8],
+) -> Result<T, String> {
+    if event_version != SHARING_EVENT_VERSION {
+        return Err(format!("unsupported sharing event version {event_version}"));
+    }
+    cs_crypto::cbor::from_canonical(payload, MAX_EVENT_BYTES).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_payloads_roundtrip() {
+        let base = sample(ResourceChange::Created);
+        let t = RelationTuple {
+            relation: "owner".into(),
+            subject: TupleSubject {
+                kind: SubjectKind::User,
+                id: Uuid::from_bytes([9; 16]),
+                relation: String::new(),
+            },
+            share_id: None,
+            expires_at_us: Some(5),
+        };
+        let v2 = ResourceCreatedV2 {
+            tenant_id: base.tenant_id,
+            resource_id: base.resource_id,
+            actor: None,
+            journal: base.journal,
+            resource: base.resource.clone(),
+            initial_tuples: vec![t.clone()],
+        };
+        let b = cs_crypto::cbor::to_canonical(&v2).unwrap();
+        assert_eq!(decode_created_v2(2, &b).unwrap(), v2);
+        assert!(decode_created_v2(1, &b).is_err());
+        let s = ShareEvent {
+            tenant_id: base.tenant_id,
+            resource_id: base.resource_id,
+            share_id: Uuid::from_bytes([3; 16]),
+            actor: None,
+            journal: None,
+            role: "viewer".into(),
+            subject: t.subject.clone(),
+            state: ShareState::Active,
+            expires_at_us: None,
+            acl_version: 2,
+            added: vec![t.clone()],
+            removed: vec![],
+        };
+        let b = cs_crypto::cbor::to_canonical(&s).unwrap();
+        assert_eq!(decode_sharing::<ShareEvent>(1, &b).unwrap(), s);
+        let l = LinkShareEvent {
+            tenant_id: base.tenant_id,
+            resource_id: base.resource_id,
+            link_share_id: Uuid::from_bytes([4; 16]),
+            actor: None,
+            journal: None,
+            role: "editor".into(),
+            audience: LinkAudience::Tenant,
+            password_protected: true,
+            expires_at_us: None,
+            state: LinkShareState::Revoked,
+            version: 2,
+            acl_version: 3,
+            added: vec![],
+            removed: vec![t],
+        };
+        let b = cs_crypto::cbor::to_canonical(&l).unwrap();
+        assert_eq!(decode_sharing::<LinkShareEvent>(1, &b).unwrap(), l);
+    }
 
     fn sample(change: ResourceChange) -> ResourceEvent {
         let r = ResourceId::generate().unwrap();

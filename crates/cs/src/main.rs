@@ -29,7 +29,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 /// Roles implemented by this build. Every other role is refused, never run as a no-op.
-const IMPLEMENTED_ROLES: &[Role] = &[Role::Api];
+const IMPLEMENTED_ROLES: &[Role] = &[Role::Api, Role::Worker];
 
 #[derive(Parser, Debug)]
 #[command(name = "cs", about = "Cloud System workspace platform", version)]
@@ -213,6 +213,9 @@ fn migration_set(domain: &DomainId) -> Result<MigrationSet, String> {
         DomainId::Resources => common
             .merge(cs_resources::migrations().map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string()),
+        DomainId::Authz => common
+            .merge(cs_authz::migrations().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string()),
         _ => Ok(common),
     }
 }
@@ -311,20 +314,57 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
     check_roles(&cfg)?;
     check_profile(&cfg, dev)?;
     let telemetry = cs_common::telemetry::init(&cfg.telemetry).map_err(|e| format!("cs: {e}"))?;
-    let kms = open_kms(&cfg)?;
-    let api = cfg
-        .api
-        .clone()
-        .ok_or("cs: the api role needs an [api] section")?;
+    let kms = open_kms(&cfg)?.map(Arc::new);
+    let api = cfg.api.clone().ok_or(
+        "cs: the api and worker roles need an [api] section (admin listener, deployment domain)",
+    )?;
     let mut barriers: Vec<Arc<dyn ReadinessBarrier>> = Vec::new();
     let mut identity_pool = None;
+    let mut by_domain = std::collections::BTreeMap::new();
     for pool in pools(&cfg)? {
         if pool.domain() == &DomainId::Identity {
             identity_pool = Some(pool.clone());
         }
+        by_domain.insert(pool.domain().clone(), pool.clone());
         barriers.push(Arc::new(DomainReachable(pool.clone())));
         let set = migration_set(pool.domain())?;
         barriers.push(Arc::new(MigrationsCurrent { pool, set }));
+    }
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let authz_pools = match (
+        by_domain.get(&DomainId::Authz),
+        by_domain.get(&DomainId::Resources),
+        by_domain.get(&DomainId::Identity),
+    ) {
+        (Some(a), Some(r), Some(i)) => Some((a.clone(), r.clone(), i.clone())),
+        _ => None,
+    };
+    let iss = format!("https://{}", api.deployment_domain);
+    if cfg.roles.contains(&Role::Worker) {
+        let (Some((az, rs, id)), Some(kms)) = (authz_pools.clone(), kms.clone()) else {
+            return Err("cs: the worker role needs [domains.authz], [domains.resources], [domains.identity] and [kms]".into());
+        };
+        tasks.push(start_authz_worker(&cfg, az, rs, id, kms, &iss, dev, rx.clone()).await?);
+    }
+    let mut gate_ext = None;
+    if cfg.roles.contains(&Role::Api)
+        && let (Some((az, rs, id)), Some(kms)) = (authz_pools.clone(), kms.clone())
+    {
+        let (gate, task) =
+            start_authz_api(&cfg, az.clone(), rs, id, kms, &iss, dev, rx.clone()).await?;
+        let rg: Arc<dyn cs_api::RevocationGate> = Arc::new(ConsumerGate(gate.consumer().clone()));
+        barriers.push(Arc::new(cs_api::RevocationBarrier(rg.clone())));
+        barriers.push(Arc::new(cs_api::ProjectionBarrier {
+            authz: az,
+            gate: rg,
+        }));
+        tasks.push(task);
+        gate_ext = Some(gate);
+    } else if cfg.roles.contains(&Role::Api) {
+        tracing::warn!(
+            "authorization disabled: it needs [domains.authz], [domains.resources], [domains.identity] and [kms]"
+        );
     }
     let state = ApiState::new(
         &api.deployment_domain,
@@ -338,7 +378,7 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
         (Some(pool), Some(kms)) => {
             let auth = cs_identity::auth::AuthService::new(
                 pool,
-                Arc::new(kms),
+                kms,
                 &api.deployment_domain,
                 cs_identity::session::SessionPolicy::from_policy(&cfg.policy),
             );
@@ -378,9 +418,12 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
             "identity routes disabled: they need [domains.identity] and a [kms] section"
         ),
     }
-    let public = tokio::net::TcpListener::bind(api.listen)
-        .await
-        .map_err(|e| format!("cs: cannot bind api.listen {}: {e}", api.listen))?;
+    // The authz gate is available to every route as an axum extension; later slices wrap their
+    // protected routers with `cs_api::protected` and call `AuthzGate::check`.
+    if let Some(g) = gate_ext {
+        routes = routes.layer(axum::Extension(g));
+    }
+    let roles: Vec<&str> = cfg.roles.iter().map(|r| r.as_str()).collect();
     let admin = tokio::net::TcpListener::bind(api.admin_listen)
         .await
         .map_err(|e| format!("cs: cannot bind api.admin_listen {}: {e}", api.admin_listen))?;
@@ -389,36 +432,185 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
         listen = %api.listen,
         admin_listen = %api.admin_listen,
         revocation_staleness_ms = cfg.policy.get(PolicyKey::RevocationStalenessMs),
-        "cs serving roles: api"
+        "cs serving roles: {}",
+        roles.join(", ")
     );
-    let (tx, rx) = tokio::sync::watch::channel(false);
+    let mut servers = Vec::new();
+    if cfg.roles.contains(&Role::Api) {
+        let public = tokio::net::TcpListener::bind(api.listen)
+            .await
+            .map_err(|e| format!("cs: cannot bind api.listen {}: {e}", api.listen))?;
+        let mut rx1 = rx.clone();
+        servers.push(tokio::spawn(cs_api::serve(
+            public,
+            cs_api::with_middleware(routes, state.clone(), max_body),
+            async move {
+                let _ = rx1.wait_for(|v| *v).await;
+            },
+        )));
+    }
     let mut rx2 = rx.clone();
-    let mut rx1 = rx;
-    let public_task = tokio::spawn(cs_api::serve(
-        public,
-        cs_api::with_middleware(routes, state.clone(), max_body),
-        async move {
-            let _ = rx1.wait_for(|v| *v).await;
-        },
-    ));
-    let admin_task = tokio::spawn(cs_api::serve(
+    servers.push(tokio::spawn(cs_api::serve(
         admin,
         cs_api::admin_router(state, telemetry.metrics_handle()),
         async move {
             let _ = rx2.wait_for(|v| *v).await;
         },
-    ));
+    )));
     shutdown_signal().await;
     tracing::info!("shutting down");
     let _ = tx.send(true);
-    for t in [public_task, admin_task] {
+    for t in servers {
         match t.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(format!("cs: server error: {e}")),
             Err(e) => return Err(format!("cs: server task failed: {e}")),
         }
     }
+    for t in tasks {
+        let _ = t.await;
+    }
     Ok(())
+}
+
+/// The configured cluster ID of a domain (M2 contract rev 10); the labelled dev default only
+/// under `--dev`.
+fn cluster(cfg: &Config, d: &DomainId, dev: bool) -> Result<Uuid, String> {
+    let (id, dev_default) = cfg.cluster_id(d, dev).map_err(|e| format!("cs: {e}"))?;
+    if dev_default {
+        tracing::warn!(domain = %d, cluster_id = %id, "using the development cluster ID (--dev only)");
+    }
+    Ok(id)
+}
+
+/// Adapter: the authz consumer as the `cs-api` revocation gate.
+struct ConsumerGate(Arc<cs_authz::consumer::RevocationConsumer>);
+
+impl cs_api::RevocationGate for ConsumerGate {
+    fn ensure_fresh(&self) -> Result<(), cs_common::Error> {
+        self.0.ensure_fresh()
+    }
+    fn heartbeat_observed(&self) -> bool {
+        self.0.heartbeat_observed()
+    }
+}
+
+fn ms(cfg: &Config, k: PolicyKey) -> Duration {
+    Duration::from_millis(u64::try_from(cfg.policy.get(k)).unwrap_or(0))
+}
+
+/// Worker role, authz tasks (M2 contract §16): register the core types (and the dev fixtures
+/// with `--dev`, [OP-1]), load the in-memory feed key, run projector, heartbeat publisher and
+/// reconciler.
+#[allow(clippy::too_many_arguments)]
+async fn start_authz_worker(
+    cfg: &Config,
+    authz: DomainPool,
+    resources: DomainPool,
+    identity: DomainPool,
+    kms: Arc<LocalSoftwareKms>,
+    iss: &str,
+    dev: bool,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let e = |e: cs_common::Error| format!("cs: authz worker: {}", admin_error(&e));
+    let reg =
+        cs_authz::registry::Registry::new(authz.clone(), cluster(cfg, &DomainId::Authz, dev)?);
+    reg.register_core().await.map_err(e)?;
+    if dev {
+        reg.register_dev_fixtures(true).await.map_err(e)?;
+    }
+    let signer = cs_authz::signing::load_feed_signer(&authz, kms.as_ref())
+        .await
+        .map_err(e)?;
+    let limits = cs_authz::projector::ClosureLimits {
+        max_depth: usize::try_from(cfg.policy.get(PolicyKey::GroupMaxDepth)).unwrap_or(32),
+        max_closure: usize::try_from(cfg.policy.get(PolicyKey::GroupMaxClosure)).unwrap_or(10_000),
+    };
+    let projector = cs_authz::projector::Projector::new(
+        authz.clone(),
+        resources,
+        identity,
+        cs_authz::projector::SourceClusters {
+            resources: cluster(cfg, &DomainId::Resources, dev)?,
+            identity: cluster(cfg, &DomainId::Identity, dev)?,
+        },
+        signer.clone(),
+        cs_authz::projector::ProjectorConfig {
+            limits,
+            ..Default::default()
+        },
+    )
+    .map_err(e)?;
+    let publisher = cs_authz::heartbeat::Publisher::new(authz, signer, iss).map_err(e)?;
+    let intervals = cs_authz::worker::WorkerIntervals {
+        heartbeat: ms(cfg, PolicyKey::HeartbeatIntervalMs),
+        ..Default::default()
+    };
+    Ok(tokio::spawn(cs_authz::worker::run(
+        projector, publisher, intervals, shutdown,
+    )))
+}
+
+/// API role, authz side: revocation consumer, decision caches, source heads and the ADS.
+#[allow(clippy::too_many_arguments)]
+async fn start_authz_api(
+    cfg: &Config,
+    authz: DomainPool,
+    resources: DomainPool,
+    identity: DomainPool,
+    kms: Arc<LocalSoftwareKms>,
+    iss: &str,
+    dev: bool,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(cs_authz::gate::AuthzGate, tokio::task::JoinHandle<()>), String> {
+    use cs_kms::Kms as _;
+    let e = |e: cs_common::Error| format!("cs: authz: {}", admin_error(&e));
+    let consumer = Arc::new(cs_authz::consumer::RevocationConsumer::new(
+        authz.clone(),
+        cs_authz::consumer::ConsumerConfig {
+            staleness: ms(cfg, PolicyKey::RevocationStalenessMs),
+            poll: ms(cfg, PolicyKey::RevocationPollIntervalMs),
+        },
+    ));
+    let policy = cs_authz::policy::AuthzPolicy::from_policy(&cfg.policy);
+    let valkey = match &cfg.valkey {
+        Some(v) => Some(
+            cs_authz::cache::ValkeyTier::new(v.url.expose_secret())
+                .map_err(|_| "cs: invalid valkey.url".to_owned())?,
+        ),
+        None => None,
+    };
+    let cache = cs_authz::cache::DecisionCache::new(
+        consumer.clone(),
+        valkey,
+        10_000,
+        policy.decision_cache_ttl_s,
+    );
+    let heads = Arc::new(cs_authz::heads::OutboxSourceHeads::new(
+        resources,
+        identity,
+        cluster(cfg, &DomainId::Resources, dev)?,
+        cluster(cfg, &DomainId::Identity, dev)?,
+    ));
+    // Consistency-context signing key (KMS-held, signed outside transactions).
+    let key = match kms.current("consistency-context").await {
+        Ok(k) => k,
+        Err(_) => kms
+            .generate_key("consistency-context", cs_kms::KeyPurpose::Signing)
+            .await
+            .map_err(|err| format!("cs: KMS consistency-context key: {err}"))?,
+    };
+    let issuer = cs_authz::tokens::ContextIssuer {
+        iss: iss.to_owned(),
+        signer: cs_authz::tokens::ArtifactSigner {
+            key_id: key,
+            signer: kms,
+        },
+    };
+    let ads = cs_authz::ads::Ads::new(authz, policy, heads, issuer).map_err(e)?;
+    let gate = cs_authz::gate::AuthzGate::new(ads, consumer.clone(), cache);
+    Ok((gate, tokio::spawn(consumer.run(shutdown))))
 }
 
 async fn migrate(path: &Path) -> Result<(), String> {
@@ -636,6 +828,16 @@ fn main() -> ExitCode {
             .map(|c| {
                 let roles: Vec<_> = c.roles.iter().map(|r| r.as_str()).collect();
                 println!("configuration valid (roles: {})", roles.join(", "));
+                for d in c.domains.keys() {
+                    match c.cluster_ids.get(d) {
+                        Some(id) => println!("domain {d}: cluster_id {id}"),
+                        None if dev && cs_common::config::Config::needs_cluster_id(d) => println!(
+                            "domain {d}: cluster_id {} (development default, --dev only)",
+                            cs_common::config::DEV_CLUSTER_ID
+                        ),
+                        None => println!("domain {d}: cluster_id not set"),
+                    }
+                }
             }),
     };
     match res {

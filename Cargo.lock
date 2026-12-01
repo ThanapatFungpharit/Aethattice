@@ -851,8 +851,10 @@ dependencies = [
 name = "cs"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "clap",
  "cs-api",
+ "cs-authz",
  "cs-common",
  "cs-db",
  "cs-identity",
@@ -905,13 +907,20 @@ dependencies = [
  "cs-common",
  "cs-crypto",
  "cs-db",
+ "cs-identity",
+ "cs-kms",
+ "cs-resources",
  "futures",
+ "metrics",
+ "redis",
  "serde",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
