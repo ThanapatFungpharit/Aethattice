@@ -677,7 +677,21 @@ impl Ads {
                     .map(|r| (*r, role_permissions(&schema, *r)))
                     .collect();
                 let mut granted: HashMap<String, bool> = HashMap::new();
-                for (role, perms) in &sets {
+                for (i, (role, perms)) in sets.iter().enumerate() {
+                    // A role's relations held on the resource or an inherited ancestor.
+                    let rels = schema.roles.get(role).cloned().unwrap_or_default();
+                    if eval::holds_on_chain(
+                        tx, &st, &principal, resource, &rels, &schemas, max_rows,
+                    )
+                    .await?
+                    {
+                        return Ok(Some(*role));
+                    }
+                    // Otherwise every permission of the role, when they are strictly more than
+                    // the next lower role's (equal sets cannot tell the roles apart).
+                    if sets.get(i + 1).is_some_and(|(_, lower)| lower == perms) {
+                        continue;
+                    }
                     let mut all = !perms.is_empty();
                     for p in perms {
                         let ok = match granted.get(p) {

@@ -509,6 +509,11 @@ impl<'t> Eval<'t> {
         Ok(rows)
     }
 
+    /// Whether the principal's subjects hold `rel` directly on `id` (no subject sets).
+    pub async fn relation_direct(&mut self, id: Uuid, rel: &str) -> Result<bool, DbError> {
+        Ok(self.relation(id, rel, 0).await?.is_some())
+    }
+
     /// Whether any subject of the principal has a (live) tuple on `id`; used by lookup.
     pub async fn has_direct_tuple(&mut self, id: Uuid) -> Result<bool, DbError> {
         let s = self.subjects;
@@ -529,6 +534,56 @@ impl<'t> Eval<'t> {
         self.budget.charge(1)?;
         Ok(n.is_some())
     }
+}
+
+/// §8.1 `role_above_own`: whether the principal holds one of `relations` directly (its
+/// user, groups or link subject) on `resource` or on an ancestor reached through inheritance
+/// (up to the first `inherit = false` or the space root, depth ≤ 256).
+pub(crate) async fn holds_on_chain(
+    tx: &mut DomainTx,
+    st: &StateSnapshot,
+    principal: &Principal,
+    resource: ResourceId,
+    relations: &[String],
+    schemas: &SchemaCache,
+    max_rows: u32,
+) -> Result<bool, DbError> {
+    let tenant = *st.tenant.as_uuid();
+    let mut budget = Budget::new(max_rows);
+    let subjects = match resolve_principal(tx, tenant, principal, &mut budget).await? {
+        PrincipalState::Denied => return Ok(false),
+        PrincipalState::Active(s) => s,
+    };
+    let mut ev = Eval::new(
+        tx,
+        tenant,
+        &subjects,
+        st.members_create_shared_spaces,
+        budget,
+        schemas,
+    );
+    let mut id = *resource.as_uuid();
+    for _ in 0..=MAX_DEPTH {
+        let Some(row) = ev.resource(id).await? else {
+            return Ok(false);
+        };
+        if row.state != "active" && row.state != "trashed" {
+            return Ok(false);
+        }
+        let Some((_, schema)) = ev.schema(&row.type_name).await? else {
+            return Ok(false);
+        };
+        for r in relations {
+            if schema.relations.contains_key(r) && ev.relation_direct(id, r).await? {
+                return Ok(true);
+            }
+        }
+        match (row.inherit, row.parent_id) {
+            (true, Some(p)) => id = p,
+            _ => return Ok(false),
+        }
+    }
+    Err(complexity())
 }
 
 /// Run one full check on an open snapshot (state already read and satisfied).
