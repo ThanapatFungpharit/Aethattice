@@ -20,7 +20,7 @@ async fn max_depth(w: &World, t: &str) -> i64 {
                SELECT w.id, r.parent_id, w.d + 1 FROM walk w JOIN resources r \
                  ON r.tenant_id = '{t}' AND r.resource_id = w.parent \
                WHERE w.d < 300 AND r.parent_id IS NOT NULL) \
-             SELECT coalesce(max(d), 0) FROM walk"
+             SELECT coalesce(max(d), 0)::bigint FROM walk"
         ),
     )
     .await

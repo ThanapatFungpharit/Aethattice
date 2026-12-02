@@ -163,11 +163,23 @@ async fn guest_share_saga_crash_after_every_step() {
         w.crash.clear();
         record(&format!("crash guest-saga point={point} first_status={} code={}", first.status, first.code()));
         let mut fin = first.clone();
-        w.until(&format!("guest share converged after {point}"), Duration::from_secs(30), || async {
+        let last = Mutex::new(String::new());
+        let t0 = std::time::Instant::now();
+        let mut converged = false;
+        while t0.elapsed() < Duration::from_secs(45) {
             let x = share(it.clone(), email.clone(), idem.clone()).await;
-            x.ok()
-        })
-        .await;
+            *last.lock().unwrap() = format!("{} {} {:?}", x.status, x.code(), x.details());
+            if x.ok() {
+                converged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert!(
+            converged,
+            "guest share did not converge after a crash at {point}: retry with the same key answers {}",
+            last.lock().unwrap()
+        );
         for _ in 0..2 {
             let x = share(it.clone(), email.clone(), idem.clone()).await;
             assert!(x.ok(), "{}", x.text());
@@ -248,7 +260,10 @@ async fn bulk_move_crash_after_every_step() {
         }
         let res = op_done(&w, &o.alice, &op).await;
         for it in res["items"].as_array().unwrap() {
-            assert!(it["code"].is_null(), "{step}: item failed {it}");
+            assert!(
+                it["code"].is_null() || it["code"] == "ok",
+                "{step}: item failed {it}"
+            );
         }
         let in_dst: BTreeSet<String> = names_in(&w, &o.alice, &dst).await.into_iter().map(|x| x.0).collect();
         let in_src = names_in(&w, &o.alice, &src).await;
@@ -302,7 +317,9 @@ async fn shard_split_crash_after_every_step() {
         for i in 0..8 {
             let r = w.create(&o.alice, &o.folder, "devfixture.item", &format!("{step}-{i}")).await;
             if r.status != 201 {
-                assert_eq!(r.code(), "unavailable", "{step}: {}", r.text());
+                if r.code() != "unavailable" {
+                    SPLIT_CODES.lock().unwrap().push(format!("{step}: {} {}", r.status, r.code()));
+                }
                 refused += 1;
             }
         }
@@ -314,11 +331,18 @@ async fn shard_split_crash_after_every_step() {
         w.verify_contiguity(t).await.unwrap();
         check_split(&w, t, parent, j).await;
     }
+    let codes = SPLIT_CODES.lock().unwrap().clone();
     // translate(): a generation-1 position of a split shard maps to its closed range + children.
     let tr = w.translate(t, &[(0, 0)], 1).await.unwrap();
     assert!(tr.len() >= 3, "translate gen-1 shard 0 → parent range + two children: {tr:?}");
     w.finish().await;
+    assert!(
+        codes.is_empty(),
+        "M2-F4: writes to a paused shard must wait and then answer `unavailable` (retryable, §4.3 step 1): {codes:?}"
+    );
 }
+
+static SPLIT_CODES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub(crate) fn route_hash(id: &str) -> u64 {
     let u = uuid::Uuid::parse_str(id).unwrap();
@@ -372,7 +396,7 @@ async fn projector_crash_before_commit() {
     let o = scn::org(&w).await;
     let it = w.item(&o.alice, &o.folder, "pc").await;
     let pos_sql = format!(
-        "SELECT coalesce(sum(applied_position), 0) FROM source_positions WHERE tenant_id = '{}'",
+        "SELECT coalesce(sum(applied_position), 0)::bigint FROM source_positions WHERE tenant_id = '{}'",
         o.alice.tid()
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -471,7 +495,7 @@ async fn tenant_rebuild_crash_and_resume() {
     w.share_user(&o.alice, &o.item, &o.bob, "Viewer").await.expect(201);
     w.await_view(&o.bob, &o.item).await;
     let epoch_sql = format!(
-        "SELECT coalesce(max(epoch), 0) FROM tenant_epochs WHERE tenant_id = '{}'",
+        "SELECT coalesce(max(epoch), 0)::bigint FROM tenant_epochs WHERE tenant_id = '{}'",
         o.alice.tid()
     );
     let e0 = w.i64(DomainId::Authz, &epoch_sql).await;

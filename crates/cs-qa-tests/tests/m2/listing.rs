@@ -359,15 +359,7 @@ async fn cursor_tamper_expiry_and_authz_requirement() {
     // projection position cannot be satisfied → unavailable (projection_behind), never a page.
     let ahead = reforge(&w, &c, |v| {
         let authz = field(v, "authz");
-        let vec = field(authz, "vec");
-        let ciborium::Value::Array(comps) = vec else { panic!("authz.vec is an array") };
-        assert!(!comps.is_empty(), "the cursor carries the previous page's requirement");
-        for comp in comps.iter_mut() {
-            let ciborium::Value::Array(xs) = comp else { panic!("component") };
-            let lastp = xs.len() - 1;
-            let p: i128 = xs[lastp].as_integer().unwrap().into();
-            xs[lastp] = ciborium::Value::Integer(((p + 1_000_000) as u64).into());
-        }
+        assert!(bump_vec(authz), "the cursor carries the previous page's requirement (authz.vec)");
     });
     let r = w.children(&o.alice, &o.folder, &format!("page_size=2&cursor={ahead}")).await;
     r.expect_code(503, "unavailable");
@@ -422,4 +414,47 @@ async fn folder_changes_mid_listing() {
     let r = w.children(&o.alice, &f, &format!("page_size=3&cursor={c}")).await;
     r.expect_code(409, "resource_trashed");
     w.finish().await;
+}
+
+/// Find the `vec` of a cursor's authz requirement (a component list, possibly carried as
+/// embedded CBOR bytes) and move every position 1,000,000 ahead.
+fn bump_vec(v: &mut ciborium::Value) -> bool {
+    fn bump_list(l: &mut ciborium::Value) -> bool {
+        let ciborium::Value::Array(comps) = l else { return false };
+        if comps.is_empty() {
+            return false;
+        }
+        for comp in comps.iter_mut() {
+            let ciborium::Value::Array(xs) = comp else { return false };
+            let last = xs.len() - 1;
+            let p: i128 = xs[last].as_integer().map(i128::from).unwrap_or(0);
+            xs[last] = ciborium::Value::Integer(((p + 1_000_000) as u64).into());
+        }
+        true
+    }
+    match v {
+        ciborium::Value::Map(m) => {
+            for (k, x) in m.iter_mut() {
+                if k.as_text() == Some("vec") {
+                    if let ciborium::Value::Bytes(b) = x {
+                        let mut inner: ciborium::Value = ciborium::de::from_reader(&b[..]).unwrap();
+                        if !bump_list(&mut inner) {
+                            return false;
+                        }
+                        let mut out = Vec::new();
+                        ciborium::ser::into_writer(&inner, &mut out).unwrap();
+                        *b = out;
+                        return true;
+                    }
+                    return bump_list(x);
+                }
+                if bump_vec(x) {
+                    return true;
+                }
+            }
+            false
+        }
+        ciborium::Value::Array(a) => a.iter_mut().any(bump_vec),
+        _ => false,
+    }
 }

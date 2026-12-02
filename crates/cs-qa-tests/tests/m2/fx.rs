@@ -214,7 +214,11 @@ impl ApiNode {
             serde_json::from_slice(&raw)
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into()))
         };
-        m1fx::register_json(&body);
+        // Problem bodies carry no secrets (their `code` member is an App. D code, not an M1
+        // recovery code); only successful bodies are registered.
+        if (200..300).contains(&status) {
+            m1fx::register_json(&body);
+        }
         register_m2(&body);
         BODIES
             .lock()
@@ -451,11 +455,13 @@ pub struct World {
     stop: tokio::sync::watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     pub opts: Opts,
+    log_start: usize,
 }
 
 impl World {
     pub async fn new(o: Opts) -> Option<World> {
         m1fx::init_logs();
+        let log_start = world_started();
         let admin_url = crate::support::db::admin_url().await?;
         let mut dbs = Vec::new();
         let doms = [
@@ -757,6 +763,7 @@ impl World {
             stop,
             tasks: Vec::new(),
             opts: o,
+            log_start,
         };
         w.start_loops();
         for i in 0..w.nodes.len() {
@@ -880,7 +887,7 @@ impl World {
         for db in self.dbs.drain(..) {
             db.drop_now().await;
         }
-        let found = scan_logs();
+        let found = scan_logs_from(self.log_start);
         assert!(
             found.is_empty(),
             "contract §19 log scan: secrets in the captured log:\n{}",
@@ -1381,25 +1388,82 @@ pub fn m2_patterns() -> Vec<(&'static str, regex::Regex)> {
     )]
 }
 
+/// Scan `log` for every registered secret (one pass: one alternation of the distinct
+/// literals) and every secret shape (M1 shapes + `ls1`). Returns findings without the secrets.
 pub fn scan_text(log: &str) -> Vec<String> {
-    let mut found = m1fx::scan_text(log, &[]);
-    for (name, re) in m2_patterns() {
-        if re.is_match(log) {
-            found.push(format!("{name}-shaped value in the log"));
+    let mut found = Vec::new();
+    let mut secrets = m1fx::secrets_snapshot();
+    secrets.sort_by(|a, b| a.1.cmp(&b.1));
+    secrets.dedup_by(|a, b| a.1 == b.1);
+    if !secrets.is_empty() {
+        let alt = secrets
+            .iter()
+            .map(|(_, v)| regex::escape(v))
+            .collect::<Vec<_>>()
+            .join("|");
+        let re = regex::RegexBuilder::new(&alt)
+            .size_limit(1 << 30)
+            .dfa_size_limit(1 << 30)
+            .build()
+            .unwrap();
+        for m in re.find_iter(log).take(20) {
+            let kind = secrets
+                .iter()
+                .find(|(_, v)| v == m.as_str())
+                .map(|(k, _)| k.clone())
+                .unwrap_or_default();
+            let start = log[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let ctx = &log[start..m.start()];
+            found.push(format!(
+                "{kind} (len {}) appears in the log after: {:?}",
+                m.as_str().len(),
+                &ctx[ctx.len().saturating_sub(160)..]
+            ));
+        }
+    }
+    for (name, re) in m1fx::secret_patterns().into_iter().chain(m2_patterns()) {
+        if let Some(m) = re.find(log) {
+            let start = log[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let ctx = &log[start..m.start()];
+            found.push(format!(
+                "{name}-shaped value in the log after: {:?}",
+                &ctx[ctx.len().saturating_sub(160)..]
+            ));
         }
     }
     found
 }
 
-pub fn scan_logs() -> Vec<String> {
-    let log = m1fx::captured_log();
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/qa-m2-logs");
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(
-        dir.join(format!("inproc-{}.jsonl", std::process::id())),
-        &log,
-    );
-    scan_text(&log)
+/// Absolute log offsets at which live worlds started (the log before the minimum has been
+/// scanned by every world that could have produced it, and is discarded to bound memory).
+static LIVE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+pub fn world_started() -> usize {
+    let at = m1fx::log_abs_len();
+    LIVE.lock().unwrap_or_else(|p| p.into_inner()).push(at);
+    at
+}
+
+/// Scan the log written since `start` (this world's lifetime, including concurrent tests'
+/// output), then discard what no live world still needs.
+pub fn scan_logs_from(start: usize) -> Vec<String> {
+    let log = m1fx::log_from(start);
+    let found = scan_text(&log);
+    if !found.is_empty() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/qa-m2-logs");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            dir.join(format!("leak-{}-{start}.jsonl", std::process::id())),
+            &log,
+        );
+    }
+    let mut live = LIVE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(i) = live.iter().position(|x| *x == start) {
+        live.remove(i);
+    }
+    let keep = live.iter().copied().min().unwrap_or_else(m1fx::log_abs_len);
+    m1fx::log_discard_before(keep.min(start.max(keep)));
+    found
 }
 
 // ============================================================================ measurements
@@ -1426,6 +1490,16 @@ pub fn pct(v: &mut [Duration], p: f64) -> Duration {
     v.sort();
     let i = ((v.len() as f64 - 1.0) * p).round() as usize;
     v[i.min(v.len() - 1)]
+}
+
+impl Drop for World {
+    /// A world dropped without `finish` (panicking test) stops pinning the captured log.
+    fn drop(&mut self) {
+        let mut live = LIVE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(i) = live.iter().position(|x| *x == self.log_start) {
+            live.remove(i);
+        }
+    }
 }
 
 /// Every response (status, headers, body) of this process: scanned for invitation links (§19

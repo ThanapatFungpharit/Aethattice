@@ -126,6 +126,37 @@ pub fn secret(kind: &str, value: &str) {
     }
 }
 
+/// Bytes discarded from the front of `LOG` (M2 suite: segments already scanned).
+static LOG_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Absolute length of the captured log (including discarded bytes).
+pub fn log_abs_len() -> usize {
+    let l = LOG.lock().unwrap_or_else(|p| p.into_inner());
+    LOG_BASE.load(std::sync::atomic::Ordering::SeqCst) + l.len()
+}
+
+/// The captured log from absolute offset `abs` on.
+pub fn log_from(abs: usize) -> String {
+    let l = LOG.lock().unwrap_or_else(|p| p.into_inner());
+    let base = LOG_BASE.load(std::sync::atomic::Ordering::SeqCst);
+    let i = abs.saturating_sub(base).min(l.len());
+    String::from_utf8_lossy(&l[i..]).into_owned()
+}
+
+/// Drop the captured log before absolute offset `abs` (already scanned by every live test).
+pub fn log_discard_before(abs: usize) {
+    let mut l = LOG.lock().unwrap_or_else(|p| p.into_inner());
+    let base = LOG_BASE.load(std::sync::atomic::Ordering::SeqCst);
+    let n = abs.saturating_sub(base).min(l.len());
+    l.drain(..n);
+    LOG_BASE.store(base + n, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Every registered secret (kind, value).
+pub fn secrets_snapshot() -> Vec<(String, String)> {
+    SECRETS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 pub fn captured_log() -> String {
     String::from_utf8_lossy(&LOG.lock().unwrap_or_else(|p| p.into_inner())).into_owned()
 }

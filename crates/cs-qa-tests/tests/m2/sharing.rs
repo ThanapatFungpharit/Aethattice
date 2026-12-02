@@ -7,6 +7,35 @@ use cs_common::vector::DomainId;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+/// §8.3 "revoking, expiring or suspending the link revokes access within the bound": a link
+/// access token of a link that expired is refused promptly (the request completes).
+#[tokio::test]
+async fn expired_link_is_refused_promptly() {
+    let Some(w) = scn::world().await else { return };
+    let o = scn::org(&w).await;
+    let exp = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        + Duration::from_secs(3))
+    .as_micros() as i64;
+    let (_, tok) = scn::link(&w, &o.alice, &o.item, json!({"role": "Viewer", "expires_at_us": exp})).await;
+    let lt = scn::resolve(&w, &tok, None, Some(&o.bob)).await.s("link_token");
+    let get = || w.call(Req::get(&format!("/api/v2/resources/{}", o.item)).bearer(&lt));
+    get().await.expect(200);
+    tokio::time::sleep(Duration::from_millis(3_200)).await;
+    let t0 = Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(20), get()).await;
+    let elapsed = t0.elapsed();
+    record(&format!(
+        "sharing expired-link request completed={} elapsed_ms={:.1}",
+        r.is_ok(),
+        ms(elapsed)
+    ));
+    let r = r.expect("M2-F3: a request with an expired link's token did not complete in 20 s");
+    assert_ne!(r.status, 200, "expired link still grants: {}", r.text());
+    scn::resolve(&w, &tok, None, Some(&o.bob)).await.expect_code(404, "not_found");
+    w.finish().await;
+}
 
 async fn share_email(w: &World, owner: &U, res: &str, email: &str) -> R {
     w.call(

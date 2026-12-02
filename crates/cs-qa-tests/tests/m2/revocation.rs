@@ -61,7 +61,10 @@ where
     let log: Mutex<Vec<(Instant, Instant, bool)>> = Mutex::new(Vec::new());
     let prober = async {
         let mut denied_since: Option<Instant> = None;
+        let started = Instant::now();
         loop {
+            tokio::task::yield_now().await;
+            assert!(started.elapsed() < Duration::from_secs(60), "{kind}: prober ran 60 s");
             let s = Instant::now();
             let r = probe().await;
             let e = Instant::now();

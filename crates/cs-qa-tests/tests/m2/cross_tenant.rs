@@ -45,6 +45,8 @@ fn no_leak(what: &str, r: &R, a_secrets: &[&str]) {
     }
 }
 
+static NON_404: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 struct Pair {
     a: scn::Org,
     b: scn::Org,
@@ -251,45 +253,46 @@ async fn b_principal_refused_on_every_m2_endpoint_for_a_ids() {
             let r = w.call(Req::get(&path).bearer(&who.at)).await;
             refused(&path, &r, &[&a.alice.login]);
         }
-        let admin_writes: Vec<(&str, Req)> = vec![
+        let admin_reqs = |uid: &str, gid: &str, adm: &str, sp: &str, sh: &str| -> Vec<(&'static str, Req)> {
+            vec![
             (
                 "disable",
-                Req::post(&format!("/api/v2/admin/users/{}:disable", a.alice.uid()))
+                Req::post(&format!("/api/v2/admin/users/{}:disable", uid))
                     .idem(&key())
                     .json(json!({})),
             ),
             (
                 "profile",
-                Req::new("PATCH", &format!("/api/v2/admin/users/{}", a.alice.uid()))
+                Req::new("PATCH", &format!("/api/v2/admin/users/{}", uid))
                     .idem(&key())
                     .json(json!({"title": "pwn"})),
             ),
             (
                 "group rename",
-                Req::new("PATCH", &format!("/api/v2/admin/groups/{}", p.a_group))
+                Req::new("PATCH", &format!("/api/v2/admin/groups/{}", gid))
                     .idem(&key())
                     .json(json!({"name": "pwn"})),
             ),
             (
                 "group delete",
-                Req::delete(&format!("/api/v2/admin/groups/{}", p.a_group)).idem(&key()),
+                Req::delete(&format!("/api/v2/admin/groups/{}", gid)).idem(&key()),
             ),
             (
                 "group add member",
-                Req::post(&format!("/api/v2/admin/groups/{}/members", p.a_group))
+                Req::post(&format!("/api/v2/admin/groups/{}/members", gid))
                     .idem(&key())
                     .json(json!({"user": who.uid()})),
             ),
             (
                 "role revoke",
-                Req::delete(&format!("/api/v2/admin/roles/admin/user:{}", a.admin.uid()))
+                Req::delete(&format!("/api/v2/admin/roles/admin/user:{}", adm))
                     .idem(&key()),
             ),
             (
                 "transfer",
                 Req::post(&format!(
                     "/api/v2/admin/spaces/{}:transfer-ownership",
-                    a.space
+                    sp
                 ))
                 .idem(&key())
                 .json(json!({"new_owner": who.uid()})),
@@ -298,12 +301,28 @@ async fn b_principal_refused_on_every_m2_endpoint_for_a_ids() {
                 "approval",
                 Req::post("/api/v2/admin/share-approvals")
                     .idem(&key())
-                    .json(json!({"share_id": p.a_share, "decision": "approve"})),
+                    .json(json!({"share_id": sh, "decision": "approve"})),
             ),
-        ];
-        for (what, r) in admin_writes {
+        ]
+        };
+        // Admin writes on A principals: refused, and indistinguishable from the same write on
+        // IDs that exist nowhere (no cross-tenant existence oracle).
+        let ghost = || uuid::Uuid::now_v7().to_string();
+        let real = admin_reqs(&a.alice.uid(), &p.a_group, &a.admin.uid(), &a.space, &p.a_share);
+        let absent = admin_reqs(&ghost(), &ghost(), &ghost(), &ghost(), &ghost());
+        for ((what, r), (_, x)) in real.into_iter().zip(absent) {
             let resp = w.call(r.bearer(&who.at)).await;
-            refused(what, &resp, &[&a.alice.login]);
+            let abs = w.call(x.bearer(&who.at)).await;
+            assert!(!resp.ok(), "{what}: B's write on an A principal succeeded: {}", resp.text());
+            assert_eq!(
+                (resp.status, resp.normalized()),
+                (abs.status, abs.normalized()),
+                "{what}: A's principal is distinguishable from an absent one"
+            );
+            assert!(!resp.normalized().contains(&a.alice.login), "{what}");
+            if !matches!(resp.status, 404 | 403) {
+                NON_404.lock().unwrap().push(format!("{what}: {} {}", resp.status, resp.code()));
+            }
         }
         // Listings and lookups of B never return A data.
         for path in [
@@ -549,4 +568,30 @@ async fn b_writes_naming_a_principals_are_refused() {
         "M2-F1: tenant B accepted writes naming principals that do not exist in B:\n{}",
         failures.join("\n")
     );
+}
+
+/// App. D.3 / §12: an admin operation on a user that does not exist is `not_found` (the
+/// cross-tenant test above showed `conflict` for disable; it is indistinguishable from the
+/// absent case, so no cross-tenant oracle, but the code is not the App. D one).
+#[tokio::test]
+async fn admin_operations_on_unknown_users_are_not_found() {
+    let Some(w) = scn::world().await else { return };
+    let t = w.tenant().await;
+    let admin = w.first_admin(t).await;
+    let ghost = uuid::Uuid::now_v7().to_string();
+    let mut bad = Vec::new();
+    for (what, r) in [
+        ("get", Req::get(&format!("/api/v2/admin/users/{ghost}"))),
+        ("disable", Req::post(&format!("/api/v2/admin/users/{ghost}:disable")).idem(&key()).json(json!({}))),
+        ("enable", Req::post(&format!("/api/v2/admin/users/{ghost}:enable")).idem(&key()).json(json!({}))),
+        ("profile", Req::new("PATCH", &format!("/api/v2/admin/users/{ghost}")).idem(&key()).json(json!({"title": "t"}))),
+        ("directory", Req::get(&format!("/api/v2/directory/users/{ghost}"))),
+    ] {
+        let r = w.call(r.bearer(&admin.at)).await;
+        if (r.status, r.code()) != (404, "not_found") {
+            bad.push(format!("{what}: {} {}", r.status, r.code()));
+        }
+    }
+    w.finish().await;
+    assert!(bad.is_empty(), "M2-F2: admin operations on an unknown user are not not_found: {bad:?}");
 }
