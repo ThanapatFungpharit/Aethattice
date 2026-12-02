@@ -306,7 +306,7 @@ async fn share_to_email_is_uniform_and_never_leaks_the_invitation() {
     let _ = logs();
     let Some(env) = setup().await else { return };
     let (_, ta) = admin(&env, "admin@example.test").await;
-    let _bob = env.member(env.tenant, "bob@example.test").await;
+    let bob = env.member(env.tenant, "bob@example.test").await;
     let space = env.personal_space(&ta).await;
     let f = folder(&env, &ta, &space, "Shared").await;
     let path = format!("/api/v2/resources/{f}/shares");
@@ -374,7 +374,7 @@ async fn share_to_email_is_uniform_and_never_leaks_the_invitation() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|s| s["subject"]["id"] != Value::Null && s["state"] == "active")
+            .find(|s| s["subject"]["id"] != json!(bob.to_string()) && s["state"] == "active")
             .map(|s| s["share_id"].as_str().unwrap().to_owned())
             .unwrap()
     };
@@ -388,11 +388,10 @@ async fn share_to_email_is_uniform_and_never_leaks_the_invitation() {
     .await;
     raws.push(String::from_utf8_lossy(&r.raw).into_owned());
     let sent = env.notifier.sent.lock().unwrap().clone();
-    let mut secrets = vec![secret];
-    if r.status == StatusCode::ACCEPTED {
-        assert_eq!(sent.len(), 2);
-        secrets.push(sent[1].1.rsplit('.').next().unwrap().to_owned());
-    }
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(r.json["invite"], "sent");
+    assert_eq!(sent.len(), 2);
+    let secrets = vec![secret, sent[1].1.rsplit('.').next().unwrap().to_owned()];
     // Scan responses, idempotency records, saga records and receipts, and logs.
     let mut stored = Vec::new();
     for pool in [&env.rs, &env.id, &env.ops] {
