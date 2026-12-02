@@ -239,10 +239,12 @@ pub async fn setup() -> Option<Env> {
         svc.router().clone(),
     )))
     .unwrap();
+    let notifier = Arc::new(Capture::default());
     let guest_saga = Arc::new(cs_resources_http::GuestShareSaga::new(
         svc.router().clone(),
         64,
-        86_400,
+        cs_identity::invitations::Invitations::new(id.clone(), 86_400),
+        notifier.clone(),
     ));
     exec.register(guest_saga.clone()).unwrap();
     let exec = Arc::new(exec);
@@ -250,7 +252,6 @@ pub async fn setup() -> Option<Env> {
         AuthService::new(id.clone(), kms.clone(), DOMAIN, SessionPolicy::default())
             .with_epochs(Arc::new(cs_resources_http::AuthzEpochSource(az.clone()))),
     );
-    let notifier = Arc::new(Capture::default());
     let sharing = cs_resources_http::SharingParts {
         admin: IdentityAdmin::new(id.clone()).unwrap(),
         policies: cs_identity::tenant_policy::PolicyStore::new(id.clone()),

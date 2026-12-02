@@ -370,7 +370,16 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
         let Some(ops) = by_domain.get(&DomainId::Operations).cloned() else {
             return Err("cs: the worker role needs [domains.operations] (creation sagas)".into());
         };
-        tasks.extend(start_resources_worker(&cfg, rs, id, az, ops, rx.clone())?);
+        tasks.extend(start_resources_worker(
+            &cfg,
+            &api.deployment_domain,
+            dev,
+            rs,
+            id,
+            az,
+            ops,
+            rx.clone(),
+        )?);
     }
     let mut gate_ext = None;
     if cfg.roles.contains(&Role::Api)
@@ -705,8 +714,11 @@ fn resources_executor(
 /// Worker role, resources tasks (M2 contract §11, §16): the resources worker (type mirror,
 /// tenant resources, personal spaces, first-admin tuples, snapshot backfill), the saga
 /// reconciler and the trash-retention purge. Each is safe with N concurrent workers.
+#[allow(clippy::too_many_arguments)]
 fn start_resources_worker(
     cfg: &Config,
+    domain: &str,
+    dev: bool,
     resources: DomainPool,
     identity: DomainPool,
     authz: DomainPool,
@@ -718,10 +730,18 @@ fn start_resources_worker(
         cs_resources::ResourcesPolicy::from_policy(&cfg.policy),
     )
     .map_err(|e| format!("cs: resources policy: {e}"))?;
+    // The worker's saga reconciler sends the invitations of the steps it completes through
+    // its own notifier (same [notifier] configuration, TL ruling rev 14).
+    let notifier = cs_identity::notify::from_config(cfg.notifier.as_ref(), domain, dev)
+        .map_err(|e| format!("cs: invalid [notifier]: {}", admin_error(&e)))?;
     let guest_saga = Arc::new(cs_resources_http::GuestShareSaga::new(
         svc.router().clone(),
         svc.policy().journal_shards,
-        cfg.policy.get(PolicyKey::SetupLinkLifetimeSecs),
+        cs_identity::invitations::Invitations::new(
+            identity.clone(),
+            cfg.policy.get(PolicyKey::SetupLinkLifetimeSecs),
+        ),
+        notifier,
     ));
     let exec = Arc::new(resources_executor(
         ops,
@@ -812,7 +832,8 @@ async fn build_resources_api(
     let guest_saga = Arc::new(cs_resources_http::GuestShareSaga::new(
         svc.router().clone(),
         svc.policy().journal_shards,
-        lifetime,
+        cs_identity::invitations::Invitations::new(identity.clone(), lifetime),
+        notifier.clone(),
     ));
     let exec = Arc::new(resources_executor(
         ops,

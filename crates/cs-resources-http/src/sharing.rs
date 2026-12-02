@@ -30,7 +30,6 @@ use cs_authz::schema::Role;
 use cs_common::error::{Error, ErrorCode, FieldError};
 use cs_common::id::{ResourceId, TenantId, UserId};
 use cs_common::idempotency::IdempotencyKey;
-use cs_common::secret::Secret;
 use cs_common::vector::{ConsistencyVector, DomainId, VectorComponent};
 use cs_db::idempotency::{IdempotencyRecords, IdempotencyScope, RequestDigest, StoredResponse};
 use cs_identity::tenant_policy::{ExternalSharing, TenantPolicy};
@@ -597,11 +596,7 @@ async fn share_to_email(
             invite = r.invite;
         }
     }
-    // [R1]: the minted link goes to the notifier after commit, from memory only, and only if
-    // it is still the guest's active invitation.
-    if let Some((to, token)) = api.sharing.guest_saga.take_invitation(op) {
-        send_if_current(api, c.tenant, &to, &token).await;
-    }
+    // [R1]: the node that minted the link hands it to its notifier after commit (saga.rs).
     // An active guest needs no invitation; the answer stays the uniform "sent".
     if invite == "none" {
         invite = "sent".to_owned();
@@ -615,19 +610,6 @@ async fn share_to_email(
     )?;
     let stored = record_after(api, &sc, dg, stored).await?;
     render(api, c, &stored)
-}
-
-async fn send_if_current(api: &ResourcesApi, tenant: TenantId, to: &str, token: &Secret<String>) {
-    let hash = *cs_identity::token::TokenHash::of(token.expose_secret()).as_bytes();
-    match api.sharing.invitations.is_current(tenant, hash).await {
-        Ok(true) => {
-            cs_identity::invitations::send(api.sharing.notifier.as_ref(), to, token).await;
-        }
-        Ok(false) => {}
-        Err(e) => {
-            tracing::warn!(code = %e.into_inner().code(), "invitation state unreadable; not sent")
-        }
-    }
 }
 
 #[derive(Deserialize)]

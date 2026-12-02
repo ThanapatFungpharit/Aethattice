@@ -109,7 +109,8 @@ async fn full_router() -> (axum::Router, tempfile::TempDir) {
     let guest_saga = Arc::new(cs_resources_http::GuestShareSaga::new(
         svc.router().clone(),
         64,
-        3600,
+        cs_identity::invitations::Invitations::new(id.clone(), 3600),
+        Arc::new(cs_identity::notify::Discard),
     ));
     let sharing = cs_resources_http::SharingParts {
         admin: cs_identity::admin::IdentityAdmin::new(id.clone()).unwrap(),

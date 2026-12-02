@@ -362,6 +362,11 @@ async fn share_to_email_is_uniform_and_never_leaks_the_invitation() {
     assert_eq!(shapes[0], shapes[1], "member and non-member answers differ");
     assert_eq!(shapes[0]["invite"], "sent");
     // The invitation went to the notifier only.
+    // The saga's node hands the link to its notifier after commit (asynchronously).
+    env.until("invitation handed to the notifier", || async {
+        !env.notifier.sent.lock().unwrap().is_empty()
+    })
+    .await;
     let sent = env.notifier.sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].0, "guest@example.org");
@@ -1110,5 +1115,136 @@ async fn share_expiry_and_guest_gc() {
         .await
         .unwrap();
     assert_eq!(status, "disabled");
+    env.cleanup().await;
+}
+
+/// Gate §19 suite 6: crash injection after every step of the guest-share saga. Each run crashes
+/// at the k-th crash point of a fresh saga; the reconciler (a second executor, as on a worker
+/// node) finishes it. Whatever node completes the post-pivot step sends the invitation through
+/// its own notifier (TL ruling rev 14): exactly one invitation per completed saga, the share
+/// exists exactly when the pivot committed, and no guest is ever disabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_saga_crash_injection_and_reconciler_delivers_invitation() {
+    use cs_ops::saga::{CrashPoint, Reconciler, SagaExecutor, SagaState, StartSaga};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Some(env) = setup().await else { return };
+    let alice = env.member(env.tenant, "alice@example.test").await;
+    let ta = env.token(env.tenant, alice).await;
+    let space = env.personal_space(&ta).await;
+    let f = folder(&env, &ta, &space, "Crash").await;
+    let res = ResourceId::from_uuid(Uuid::parse_str(&f).unwrap()).unwrap();
+    let executor = |notifier: Arc<common::Capture>, hook: Option<cs_ops::saga::CrashHook>| {
+        let mut pools = BTreeMap::new();
+        pools.insert(cs_common::vector::DomainId::Resources, env.rs.clone());
+        pools.insert(cs_common::vector::DomainId::Identity, env.id.clone());
+        let mut e = SagaExecutor::new(env.ops.clone(), pools);
+        e.register(Arc::new(cs_resources_http::GuestShareSaga::new(
+            env.svc.router().clone(),
+            64,
+            cs_identity::invitations::Invitations::new(env.id.clone(), 86_400),
+            notifier,
+        )))
+        .unwrap();
+        if let Some(h) = hook {
+            e = e.with_crash_hook(h);
+        }
+        Arc::new(e)
+    };
+    let mut k = 0usize;
+    loop {
+        let (n1, n2) = (
+            Arc::new(common::Capture::default()),
+            Arc::new(common::Capture::default()),
+        );
+        let seen = Arc::new(AtomicUsize::new(0));
+        let points = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hook: cs_ops::saga::CrashHook = {
+            let (seen, points) = (seen.clone(), points.clone());
+            Arc::new(move |p: &CrashPoint| {
+                points.lock().unwrap().push(format!("{p:?}"));
+                seen.fetch_add(1, Ordering::SeqCst) == k
+            })
+        };
+        let crashing = executor(n1.clone(), Some(hook));
+        let email = format!("crash{k}@example.org");
+        let input = cs_resources_http::saga::GuestShareInput {
+            resource_id: res,
+            share_id: cs_common::id::new_v7().unwrap(),
+            email: email.clone(),
+            guest_user_id: UserId::generate().unwrap(),
+            role: "viewer".into(),
+            message: None,
+            expires_at_us: None,
+            pending_approval: false,
+            fence: Vec::new(),
+        };
+        let op = crashing
+            .start(StartSaga {
+                saga_type: cs_resources_http::saga::SAGA_TYPE.into(),
+                tenant_id: env.tenant,
+                actor: PrincipalId::from_uuid(alice.into_uuid()).unwrap(),
+                idempotency_key: cs_common::idempotency::IdempotencyKey::parse(&key()).unwrap(),
+                request_digest: [k as u8; 32],
+                deadline: Duration::from_secs(30),
+                input: cs_crypto::cbor::to_canonical(&input).unwrap(),
+            })
+            .await
+            .unwrap();
+        let crashed = crashing.drive(env.tenant, op).await.is_err();
+        // The reconciler on "another node" finishes whatever is left.
+        let rec = executor(n2.clone(), None);
+        for _ in 0..5 {
+            Reconciler::new(rec.clone()).run_once().await.unwrap();
+        }
+        let state = rec.load(env.tenant, op).await.unwrap().state;
+        assert_eq!(
+            state,
+            SagaState::Completed,
+            "k = {k}: {:?}",
+            points.lock().unwrap()
+        );
+        // Exactly one invitation, from whichever node completed the invite step.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let total = n1.sent.lock().unwrap().len() + n2.sent.lock().unwrap().len();
+            if total >= 1 || Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let total = n1.sent.lock().unwrap().len() + n2.sent.lock().unwrap().len();
+        assert_eq!(total, 1, "k = {k}: invitations sent");
+        let share = env
+            .svc
+            .share_by_id(env.tenant, input.share_id)
+            .await
+            .unwrap();
+        assert_eq!(share.map(|s| s.state), Some("active".to_owned()), "k = {k}");
+        if !crashed {
+            break;
+        }
+        k += 1;
+        assert!(k < 20, "too many crash points");
+    }
+    // No guest was ever disabled by a compensation.
+    let tenant = env.tenant;
+    let disabled: i64 = env
+        .id
+        .transaction(move |tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "SELECT count(*) FROM users WHERE tenant_id = $1 AND kind = 'guest' AND status = 'disabled'",
+                )
+                .bind(tenant.as_uuid())
+                .fetch_one(tx.conn())
+                .await?)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(disabled, 0);
+    eprintln!("crash points exercised: {k}");
     env.cleanup().await;
 }

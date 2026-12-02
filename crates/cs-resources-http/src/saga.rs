@@ -8,12 +8,13 @@
 //! forward-only: mint an invitation link (SHA-256 stored) when the share is active and the
 //! guest still `invited`.
 //!
-//! **The link never enters a durable record [R1]:** the minted token is kept only in this
-//! node's in-memory hand-off ([`GuestShareSaga::take_invitation`]); the HTTP handler sends it
-//! through the M1 `Notifier` after the saga completed, outside every transaction, and only if
-//! its hash is still the guest's active invitation. Step results and receipts hold IDs and
-//! states only. If the step was completed by another node (reconciler), no email goes out; the
-//! sharer recovers with `:resend-invite`.
+//! **The link never enters a durable record [R1]:** the minted token stays in the memory of
+//! the node that runs the step. That node (the HTTP node, or the worker's saga reconciler, TL
+//! ruling rev 14) hands it to its own M1 `Notifier` after commit, outside every transaction:
+//! a hand-off task waits until the token's hash is the guest's committed active invitation
+//! and then sends it once; a transaction that rolled back (its token never becomes active)
+//! or a later resend (which revokes it) sends nothing. Step results and receipts hold IDs and
+//! states only.
 //!
 //! **No compensation disables a user [R14]:** compensating the guest step writes only an audit
 //! event; an invited guest left without shares is disabled later by the invitation GC.
@@ -31,8 +32,8 @@ use cs_resources::service::WriteCtx;
 use cs_resources::sharing::{NewShare, create_share_tx};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 pub const SAGA_TYPE: &str = "guest_share";
@@ -81,12 +82,16 @@ struct Deferred<'a> {
     reason: &'a str,
 }
 
-/// The saga definition, with this node's in-memory invitation hand-off.
+/// How long a hand-off task waits for the minting transaction to commit.
+const HANDOFF_WAIT: Duration = Duration::from_secs(30);
+const HANDOFF_POLL: Duration = Duration::from_millis(50);
+
+/// The saga definition, with this node's invitation hand-off to its notifier.
 pub struct GuestShareSaga {
     router: Router,
     journal_shards: u32,
-    invite_lifetime_secs: i64,
-    mailbox: Mutex<HashMap<Uuid, (String, Secret<String>)>>,
+    invitations: cs_identity::invitations::Invitations,
+    notifier: Arc<dyn cs_identity::notify::Notifier>,
 }
 
 impl std::fmt::Debug for GuestShareSaga {
@@ -100,32 +105,49 @@ fn enc<T: Serialize>(t: &T) -> Result<Vec<u8>, DbError> {
 }
 
 impl GuestShareSaga {
-    pub fn new(router: Router, journal_shards: u32, invite_lifetime_secs: i64) -> Self {
+    /// `invitations` carries the invitation lifetime (policy `setup_link_lifetime_secs`).
+    pub fn new(
+        router: Router,
+        journal_shards: u32,
+        invitations: cs_identity::invitations::Invitations,
+        notifier: Arc<dyn cs_identity::notify::Notifier>,
+    ) -> Self {
         Self {
             router,
             journal_shards,
-            invite_lifetime_secs,
-            mailbox: Mutex::new(HashMap::new()),
+            invitations,
+            notifier,
         }
     }
 
-    /// Take the invitation minted by this node for `op` (address, token).
-    pub fn take_invitation(&self, op: OperationId) -> Option<(String, Secret<String>)> {
-        match self.mailbox.lock() {
-            Ok(mut m) => m.remove(op.as_uuid()),
-            Err(p) => p.into_inner().remove(op.as_uuid()),
-        }
-    }
-
-    fn put(&self, op: OperationId, v: (String, Secret<String>)) {
-        match self.mailbox.lock() {
-            Ok(mut m) => {
-                m.insert(op.into_uuid(), v);
+    /// Hand a minted token to the notifier once its transaction committed (see the module
+    /// docs). Never blocks the step; never logs the token or the address.
+    fn hand_off(
+        &self,
+        tenant: cs_common::id::TenantId,
+        op: OperationId,
+        to: String,
+        token: Secret<String>,
+    ) {
+        let (inv, notifier) = (self.invitations.clone(), self.notifier.clone());
+        let hash = *cs_identity::token::TokenHash::of(token.expose_secret()).as_bytes();
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            while start.elapsed() < HANDOFF_WAIT {
+                match inv.is_current(tenant, hash).await {
+                    Ok(true) => {
+                        cs_identity::invitations::send(notifier.as_ref(), &to, &token).await;
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(operation = %op, code = %e.into_inner().code(), "invitation state unreadable");
+                    }
+                }
+                tokio::time::sleep(HANDOFF_POLL).await;
             }
-            Err(p) => {
-                p.into_inner().insert(op.into_uuid(), v);
-            }
-        }
+            tracing::debug!(operation = %op, "minted invitation never became current; not sent");
+        });
     }
 
     async fn guest(&self, ctx: &StepContext, tx: &mut DomainTx) -> Result<StepDone, DbError> {
@@ -219,14 +241,14 @@ impl GuestShareSaga {
                 ctx.tenant_id,
                 input.guest_user_id,
                 cs_identity::invitations::PURPOSE_GUEST,
-                self.invite_lifetime_secs,
+                self.invitations.lifetime_secs(),
                 "guest_share",
             )
             .await?
             {
                 Some((t, login, pos)) => {
-                    // In memory only; sent after commit by the handler [R1].
-                    self.put(ctx.operation_id, (login, t.token));
+                    // In memory only; sent by this node after commit [R1].
+                    self.hand_off(ctx.tenant_id, ctx.operation_id, login, t.token);
                     ("sent", pos)
                 }
                 None => {
