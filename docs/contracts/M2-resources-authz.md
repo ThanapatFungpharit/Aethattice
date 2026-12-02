@@ -1,4 +1,4 @@
-# M2 Contracts: Resources and Authorization (FROZEN rev 13)
+# M2 Contracts: Resources and Authorization (FROZEN rev 14)
 
 - Status: **frozen for M2**, revision 4 (owner decisions 2026-11-27 after QA review of rev 1; rev 4 changes OP-5). Rev 2 resolved QA review M2-R1 … M2-R22, each tagged `[Rn]`; rev 3 records the owner decisions OP-1 … OP-8 (§0.2), tagged `[OP-n]`. Changes require Team Leader approval and a changelog entry at the bottom of this file.
 - Spec: v2.4.3 (errata C1–C14). §2.6, §3.4, §4 (4.1–4.4, 4.6), §5.1 (guests), §5.5 (`av`), §5.7, §6 (6.1–6.6, 6.8; 6.7 only the ancestry-handle format), §13.1.1 (cursor fields reused), §14.1–14.3, §15.2, §18, §19.1, §19.3, App. B (B-12), C, D, E, F.1, H.2, H.5, I.2, L.5, L.6.
@@ -598,3 +598,14 @@ Plus: log-scan for link tokens, link passwords, invitation links, cursors' HMAC 
   - **(3) `projection_behind`:** the problem's `consistency_token` (the unsatisfied requirement) is not adopted, and retries resend the original tokens. The requirement is the same.
   - **(4) Container types:** with no type-registry API in M2, the shell hard-codes which types are containers and creates folders as `devfixture.folder`, which exists only under `--dev`. It hides the action when the server answers `unknown_resource_type`. M5 replaces this with a registry API and Drive types.
   - **(5) Shell URLs:** shell pages live in the root hash (`/#/trash`, `/#/shared`); the path space `/{app-id}/…`, `/s/{token}` and `/r/{urn}` stays as §14.1 defines.
+- 2026-12-02 rev 14 (TL rulings on slice B4b questions):
+  - **(1) Share events:** a share mutation emits only its `share.*` event, which carries the tuple delta and the new `acl_version` (one event per mutation, §3). §8.1's "(+ `resource.acl_changed`)" is superseded. `share.*` events are revocation sources (§6.5).
+  - **(2) Idempotency of identity admin writes:** single-domain identity admin writes store their idempotency record in the identity domain's `idempotency_records`, in the same transaction as the effect (M0 §5.3). Multi-step operations keep the M0 `in_progress` → `outcome_unknown` rule.
+  - **(3) Invitations table:** guest invitation links live in their own identity table `invitations` (SHA-256 only), because the setup-link purpose CHECK cannot be widened in an expand migration.
+  - **(4) Link-create replays:** a replayed link-create returns `token: null`, so the plaintext bearer token is never stored. A client that lost the response revokes and recreates the link. Documented in m2.yaml.
+  - **(5) Share-to-email responses:** a share to a member's address also answers `invite: "sent"`, for uniformity. Member share notifications are M4.
+  - **(6) Login prefix search:** `users_login_prefix_idx` supports it, because `users_login_idx` is a hash index.
+  - **(7) Guest directory filter:** direct grants only, capped at 1,000 resources. This is a safe under-approximation of §10.
+  - **(8) Effective role:** a role counts as held when its relation is held on the inherited chain, or when the caller holds a strictly larger permission set; `role_above_own` uses this.
+  - **(9) Invitation delivery:** whichever node completes the guest-share saga's invitation step (reconciler included) sends the invitation through its Notifier.
+  - **Policy settings:** resources, journal, listing, bucket, split and link-resolve deployment settings live in the shared `[policy]` table with their §15 ranges, enforced by check-config.
