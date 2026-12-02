@@ -1,4 +1,4 @@
-# M2 Contracts: Resources and Authorization (FROZEN rev 14)
+# M2 Contracts: Resources and Authorization (FROZEN rev 15)
 
 - Status: **frozen for M2**, revision 4 (owner decisions 2026-11-27 after QA review of rev 1; rev 4 changes OP-5). Rev 2 resolved QA review M2-R1 … M2-R22, each tagged `[Rn]`; rev 3 records the owner decisions OP-1 … OP-8 (§0.2), tagged `[OP-n]`. Changes require Team Leader approval and a changelog entry at the bottom of this file.
 - Spec: v2.4.3 (errata C1–C14). §2.6, §3.4, §4 (4.1–4.4, 4.6), §5.1 (guests), §5.5 (`av`), §5.7, §6 (6.1–6.6, 6.8; 6.7 only the ancestry-handle format), §13.1.1 (cursor fields reused), §14.1–14.3, §15.2, §18, §19.1, §19.3, App. B (B-12), C, D, E, F.1, H.2, H.5, I.2, L.5, L.6.
@@ -609,3 +609,11 @@ Plus: log-scan for link tokens, link passwords, invitation links, cursors' HMAC 
   - **(8) Effective role:** a role counts as held when its relation is held on the inherited chain, or when the caller holds a strictly larger permission set; `role_above_own` uses this.
   - **(9) Invitation delivery:** whichever node completes the guest-share saga's invitation step (reconciler included) sends the invitation through its Notifier.
   - **Policy settings:** resources, journal, listing, bucket, split and link-resolve deployment settings live in the shared `[policy]` table with their §15 ranges, enforced by check-config.
+- 2026-12-02 rev 15 (TL rulings on frontend F3 questions; gaps go to the M2 fix slice):
+  - **(1) Shared with me (gap):** `GET /api/v2/shared-with-me` (§7.4) was never implemented. It is a lookup over the caller's direct grants and their groups' grants, paginated with an `lk1.` cursor. The fix slice implements it and adds it to m2.yaml.
+  - **(2) m2.yaml defects (gap):** the directory `query` is a query parameter, not a path parameter; every paginated list (directory, admin lists) declares `cursor`; group-member delete declares `kind`. The router↔yaml test is extended to check parameter locations.
+  - **(3) Members and the `external_sharing` policy:** they cannot read it. The shell offers email entry and relies on the uniform `rejected` answer (§8.2).
+  - **(4) Invite state (gap):** for callers with `share`, listed shares carry `invite_state` (`none` | `sent` | `pending_approval`) and `subject_kind` (`user` | `guest` | `group`), so resend can be offered. Callers with only `view` see neither field.
+  - **(5) Token type (gap):** a link token bound to a DPoP key is issued with `token_type: "DPoP"` (RFC 9449 §5); unbound tokens are `Bearer`.
+  - **(6) Signed-in resolve of an `anyone` link (gap):** add a test where a signed-in user's DPoP proof (with `ath`) accompanies the resolve; the request must succeed, or be refused consistently, as specified in §8.3.
+  - **(7) Link password prompt:** the password is asked for only after a uniform `not_found`. This is intended: it keeps link resolve enumeration-safe.
