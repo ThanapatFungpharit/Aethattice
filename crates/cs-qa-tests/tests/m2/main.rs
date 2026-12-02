@@ -22,3 +22,13 @@ mod fx;
 mod scn;
 
 mod cross_tenant;
+mod existence;
+mod revocation;
+mod stale;
+mod crash;
+mod listing;
+mod hierarchy;
+mod journal;
+mod logscan;
+mod perf;
+mod sharing;

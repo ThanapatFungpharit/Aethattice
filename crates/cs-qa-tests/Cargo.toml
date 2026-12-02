@@ -63,6 +63,7 @@ p256 = { workspace = true }
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }
 ciborium = { workspace = true }
+blake3 = { workspace = true }
 tower = { workspace = true }
 http-body-util = { workspace = true }
 tracing = { workspace = true }

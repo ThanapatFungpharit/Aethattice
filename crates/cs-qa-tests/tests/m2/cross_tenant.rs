@@ -281,24 +281,9 @@ async fn b_principal_refused_on_every_m2_endpoint_for_a_ids() {
                     .json(json!({"user": who.uid()})),
             ),
             (
-                "add A user to B group",
-                Req::post(&format!(
-                    "/api/v2/admin/groups/{}/members",
-                    scn::group(&w, &b.admin, "gb").await
-                ))
-                .idem(&key())
-                .json(json!({"user": a.alice.uid()})),
-            ),
-            (
                 "role revoke",
                 Req::delete(&format!("/api/v2/admin/roles/admin/user:{}", a.admin.uid()))
                     .idem(&key()),
-            ),
-            (
-                "role grant to A user",
-                Req::post("/api/v2/admin/roles")
-                    .idem(&key())
-                    .json(json!({"role": "admin", "subject": format!("user:{}", a.alice.uid())})),
             ),
             (
                 "transfer",
@@ -315,32 +300,10 @@ async fn b_principal_refused_on_every_m2_endpoint_for_a_ids() {
                     .idem(&key())
                     .json(json!({"share_id": p.a_share, "decision": "approve"})),
             ),
-            (
-                "share to A user",
-                Req::post(&format!("/api/v2/resources/{}/shares", b.item))
-                    .idem(&key())
-                    .json(scn::share_body(&a.alice, "Viewer")),
-            ),
         ];
         for (what, r) in admin_writes {
             let resp = w.call(r.bearer(&who.at)).await;
-            // Some of these are B-side operations naming an A principal: they must not
-            // succeed against A data (no 2xx that mentions or affects A).
-            assert!(
-                !resp.ok() || !resp.normalized().contains(&a.alice.uid()),
-                "{what}: {}",
-                resp.text()
-            );
-            if what != "add A user to B group" && what != "role grant to A user" && what != "share to A user" {
-                refused(what, &resp, &[&a.alice.login]);
-            } else {
-                assert!(
-                    matches!(resp.status, 404 | 403 | 400),
-                    "{what}: B referenced an A principal and got {} {}",
-                    resp.status,
-                    resp.text()
-                );
-            }
+            refused(what, &resp, &[&a.alice.login]);
         }
         // Listings and lookups of B never return A data.
         for path in [
@@ -523,4 +486,67 @@ async fn link_tokens_with_swapped_tenant_and_foreign_user_are_not_found() {
         assert!(matches!(r.status, 401 | 403 | 404), "{}", r.text());
     }
     w.finish().await;
+}
+
+/// B-side writes that name a tenant-A principal (share to an A user or group, add an A user to
+/// a B group, grant a B tenant role to an A user) must be refused: a principal ID of another
+/// tenant does not exist in B (15.2-1: every query is keyed by the token's tenant; App. E:
+/// cross-domain references are validated). Accepting them stores B tuples/edges whose subject
+/// is a foreign principal.
+#[tokio::test]
+async fn b_writes_naming_a_principals_are_refused() {
+    let Some(w) = scn::world().await else { return };
+    let a = scn::org(&w).await;
+    let b = scn::org(&w).await;
+    let gb = scn::group(&w, &b.admin, "gb").await;
+    let ga = scn::group(&w, &a.admin, "ga").await;
+    let ghost = uuid::Uuid::now_v7().to_string();
+    let mut failures = Vec::new();
+    for (label, uid, gid) in [
+        ("A principal", a.alice.uid(), ga.clone()),
+        ("nonexistent principal", ghost.clone(), ghost.clone()),
+    ] {
+        let calls: Vec<(&str, Req)> = vec![
+            (
+                "share to user",
+                Req::post(&format!("/api/v2/resources/{}/shares", b.item))
+                    .idem(&key())
+                    .json(json!({"subject": {"user": uid}, "role": "Viewer"})),
+            ),
+            (
+                "share to group",
+                Req::post(&format!("/api/v2/resources/{}/shares", b.item))
+                    .idem(&key())
+                    .json(json!({"subject": {"group": gid}, "role": "Viewer"})),
+            ),
+            (
+                "group member",
+                Req::post(&format!("/api/v2/admin/groups/{gb}/members"))
+                    .idem(&key())
+                    .json(json!({"user": uid})),
+            ),
+            (
+                "tenant role",
+                Req::post("/api/v2/admin/roles")
+                    .idem(&key())
+                    .json(json!({"role": "auditor", "subject": format!("user:{uid}")})),
+            ),
+        ];
+        for (what, r) in calls {
+            let who = if what.starts_with("share") { &b.alice } else { &b.admin };
+            let resp = w.call(r.bearer(&who.at)).await;
+            if resp.ok() {
+                failures.push(format!("{what} naming {label}: {} {}", resp.status, resp.code()));
+            }
+        }
+    }
+    // Whatever was stored, the A user never gains access to B data.
+    let r = w.get(&a.alice, &b.item).await;
+    r.expect_code(404, "not_found");
+    w.finish().await;
+    assert!(
+        failures.is_empty(),
+        "M2-F1: tenant B accepted writes naming principals that do not exist in B:\n{}",
+        failures.join("\n")
+    );
 }

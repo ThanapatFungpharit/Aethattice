@@ -216,6 +216,10 @@ impl ApiNode {
         };
         m1fx::register_json(&body);
         register_m2(&body);
+        BODIES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(format!("{status} {headers:?} {}", String::from_utf8_lossy(&raw)));
         if let Some(c) = headers.get("set-cookie").and_then(|v| v.to_str().ok())
             && let Some(rt) = c.strip_prefix("__Secure-cs_rt=")
         {
@@ -434,6 +438,7 @@ pub struct World {
     pub nodes: Vec<ApiNode>,
     pub projector: cs_authz::projector::Projector,
     pub publisher: cs_authz::heartbeat::Publisher,
+    pub feed: cs_authz::tokens::ArtifactSigner,
     /// The resources service the worker and the DB-level tests use (same router as the nodes).
     pub svc: cs_resources::ResourceService,
     pub worker: cs_resources::worker::ResourcesWorker,
@@ -520,7 +525,7 @@ impl World {
         )
         .unwrap();
         let publisher =
-            cs_authz::heartbeat::Publisher::new(az.clone(), feed, &format!("https://{DOMAIN}"))
+            cs_authz::heartbeat::Publisher::new(az.clone(), feed.clone(), &format!("https://{DOMAIN}"))
                 .unwrap();
 
         // ---- resources service (shared policy of every node and the worker).
@@ -740,6 +745,7 @@ impl World {
             nodes,
             projector,
             publisher,
+            feed,
             svc,
             worker,
             exec,
@@ -1232,6 +1238,34 @@ impl World {
         self.nodes[0].api.cursor_keys[0].key.to_vec()
     }
 
+    /// A second heartbeat publisher (another worker node) with the same in-memory feed key.
+    pub fn second_publisher(&self) -> cs_authz::heartbeat::Publisher {
+        cs_authz::heartbeat::Publisher::new(
+            self.az.clone(),
+            self.feed.clone(),
+            &format!("https://{DOMAIN}"),
+        )
+        .unwrap()
+    }
+
+    /// Every retained heartbeat, verified with the feed keys and decoded (hb_seq, JSON).
+    pub async fn heartbeats(&self) -> Vec<(u64, Value)> {
+        let resolver = cs_authz::signing::load_feed_resolver(&self.az).await.unwrap();
+        let mut c = self.db(DomainId::Authz).connect().await;
+        let rows: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT hb_seq, envelope FROM heartbeats ORDER BY hb_seq")
+                .fetch_all(&mut c)
+                .await
+                .unwrap();
+        rows.into_iter()
+            .map(|(s, e)| {
+                let hb = cs_authz::heartbeat::verify_heartbeat(&e, &resolver)
+                    .unwrap_or_else(|r| panic!("heartbeat {s} does not verify: {r:?}"));
+                (s as u64, serde_json::to_value(&hb).unwrap())
+            })
+            .collect()
+    }
+
     // ----------------------------------------------------------------- DB-level operations
 
     pub async fn journal_heads(&self, t: TenantId) -> Vec<(i32, i64)> {
@@ -1392,6 +1426,17 @@ pub fn pct(v: &mut [Duration], p: f64) -> Duration {
     v.sort();
     let i = ((v.len() as f64 - 1.0) * p).round() as usize;
     v[i.min(v.len() - 1)]
+}
+
+/// Every response (status, headers, body) of this process: scanned for invitation links (§19
+/// suite 10, [R1]).
+pub static BODIES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn all_responses() -> String {
+    BODIES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .join("\n")
 }
 
 pub fn ms(d: Duration) -> f64 {
