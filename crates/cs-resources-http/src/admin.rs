@@ -5,18 +5,16 @@
 //! `step_up_required`) and an `Idempotency-Key`. Admin routes are not existence-hidden
 //! resources: a caller without the permission gets `permission_denied`.
 //!
-//! Identity-domain writes (users, groups, policies) are one identity transaction each; their
-//! idempotency record is written after the effect in the resources domain (as the B4a purge
-//! does), so a crash between the two re-executes the request, which then answers with the
-//! operation's state conflict. Tenant roles and ownership transfers are resources writes with
-//! the record in the same transaction.
+//! Identity-domain writes (users, groups, policies) are one identity transaction each, with
+//! their idempotency record in the identity domain's own `idempotency_records`, claimed and
+//! completed in that same transaction (M0 §5.3, TL ruling rev 14): a replay returns the stored
+//! result and the effect never runs twice. Tenant roles, ownership transfers and approvals are
+//! resources writes with the record in their resources transaction.
 
 use crate::handlers::{
     ctx_of, digest, json_response, parse_body, render, require_key, scope, store,
 };
-use crate::sharing::{
-    attempt_of, idem_of, reauth_loop, record_after, share_json, stored_of, written_from,
-};
+use crate::sharing::{attempt_of, idem_of, reauth_loop, share_json, stored_of, written_from};
 use crate::{Attempt, Caller, ResourcesApi, invalid, not_found};
 use axum::Router;
 use axum::body::Bytes;
@@ -32,6 +30,7 @@ use cs_common::id::{GroupId, ResourceId, UserId};
 use cs_common::idempotency::IdempotencyKey;
 use cs_db::idempotency::{IdempotencyRecords, RequestDigest, StoredResponse};
 use cs_db::outbox::OutboxPosition;
+use cs_db::{DbError, DomainTx, TxFuture};
 use cs_identity::admin::Member;
 use cs_identity::manage::{DirectoryQuery, ProfilePatch, UserView};
 use cs_identity::tenant_policy::PolicyPatch;
@@ -40,7 +39,7 @@ use cs_resources::events::{SubjectKind, TupleSubject};
 use cs_resources::sharing::ShareReceipt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -107,40 +106,56 @@ async fn require_admin(api: &ResourcesApi, c: &Caller, write: bool) -> Result<De
     Ok(d)
 }
 
-/// The request digest, scope and an earlier stored response (replay).
-async fn prior(
-    api: &ResourcesApi,
-    c: &Caller,
-    key: &IdempotencyKey,
-    dg: RequestDigest,
-) -> Result<Option<StoredResponse>, Error> {
-    IdempotencyRecords::peek(api.svc.pool(), &scope(c, key)?, dg)
-        .await
-        .map_err(Error::from)
-}
-
-/// Store and render the response of an identity write.
+/// One identity-domain admin write (TL ruling rev 14, M0 §5.3): the idempotency record is
+/// claimed and completed in the identity domain's own `idempotency_records`, in the same
+/// identity transaction as the effect. A replay returns the stored result; the effect never
+/// runs twice. `view` renders the stored response (never a secret). Returns the stored
+/// response and, for a fresh execution, the effect's value.
 #[allow(clippy::too_many_arguments)]
-async fn finish_identity(
+pub(crate) async fn identity_write<T, F>(
     api: &ResourcesApi,
     c: &Caller,
     key: &IdempotencyKey,
     dg: RequestDigest,
     status: StatusCode,
-    view: &Value,
-    pos: Option<&OutboxPosition>,
     epoch: Epoch,
-) -> Result<Response, ApiError> {
-    let outbox: Vec<OutboxRef> = pos.map(OutboxRef::from).into_iter().collect();
-    let w = written_from(
-        api.resources_cluster,
-        api.sharing.identity_cluster,
-        &outbox,
-        epoch,
-    )?;
-    let stored = store(status, view, &w, None)?;
-    let stored = record_after(api, &scope(c, key)?, dg, stored).await?;
-    render(api, c, &stored)
+    effect: F,
+    view: fn(&T) -> (Value, Vec<OutboxRef>),
+) -> Result<(StoredResponse, Option<T>), Error>
+where
+    T: Send + 'static,
+    F: for<'c> Fn(&'c mut DomainTx) -> TxFuture<'c, T> + Send + Sync + 'static,
+{
+    let out: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+    let (rc, ic) = (api.resources_cluster, api.sharing.identity_cluster);
+    let (o2, effect) = (out.clone(), Arc::new(effect));
+    let stored = IdempotencyRecords::execute(
+        api.sharing.invitations.pool(),
+        &scope(c, key)?,
+        dg,
+        api.idempotency_retention_hours,
+        move |tx| {
+            let (effect, o2) = (effect.clone(), o2.clone());
+            Box::pin(async move {
+                let t = effect(tx).await?;
+                let (v, ob) = view(&t);
+                let w = written_from(rc, ic, &ob, epoch).map_err(DbError::app)?;
+                let s = store(status, &v, &w, None).map_err(DbError::app)?;
+                if let Ok(mut g) = o2.lock() {
+                    *g = Some(t);
+                }
+                Ok(s)
+            })
+        },
+    )
+    .await
+    .map_err(Error::from)?;
+    let t = out.lock().ok().and_then(|mut g| g.take());
+    Ok((stored, t))
+}
+
+pub(crate) fn pos_ref(p: &OutboxPosition) -> Vec<OutboxRef> {
+    vec![OutboxRef::from(p)]
 }
 
 fn id_err(e: cs_identity::admin::AdminError) -> Error {
@@ -285,8 +300,6 @@ struct InviteBody {
     display_name: Option<String>,
 }
 
-/// `POST /api/v2/admin/users`: create an invited member and send its invitation through the
-/// notifier (never in the response, [R1]).
 async fn invite_user(
     Extension(api): Extension<Arc<ResourcesApi>>,
     method: Method,
@@ -299,34 +312,50 @@ async fn invite_user(
     let key = require_key(key)?;
     let d = require_admin(&api, &c, true).await?;
     let dg = digest(&method, "/api/v2/admin/users", &[], &body)?;
-    if let Some(s) = prior(&api, &c, &key, dg).await? {
-        return render(&api, &c, &s);
-    }
     let b: InviteBody =
         parse_body(&headers, &body, false)?.ok_or_else(|| invalid("body required"))?;
-    let (user, pos) = api
-        .sharing
-        .invitations
-        .invite_member(
-            c.tenant,
-            &b.email,
-            b.display_name,
-            api.sharing.notifier.as_ref(),
+    let email = cs_identity::invitations::normalize_email(&b.email)?;
+    if let Some(n) = &b.display_name {
+        cs_identity::admin::valid_name("display_name", n).map_err(id_err)?;
+    }
+    let (tenant, lifetime, dn) = (
+        c.tenant,
+        api.sharing.invitations.lifetime_secs(),
+        b.display_name,
+    );
+    type Out = (
+        UserId,
+        cs_identity::token::IssuedToken,
+        String,
+        OutboxPosition,
+    );
+    fn view(o: &Out) -> (Value, Vec<OutboxRef>) {
+        (
+            json!({ "id": o.0.to_string(), "status": "invited", "invite": "sent" }),
+            pos_ref(&o.3),
         )
-        .await
-        .map_err(id_err)?;
-    let view = json!({ "id": user.to_string(), "status": "invited", "invite": "sent" });
-    finish_identity(
+    }
+    let (stored, fresh) = identity_write(
         &api,
         &c,
         &key,
         dg,
         StatusCode::CREATED,
-        &view,
-        Some(&pos),
         d.epoch,
+        move |tx| {
+            let (email, dn) = (email.clone(), dn.clone());
+            Box::pin(async move {
+                cs_identity::invitations::invite_member_in_tx(tx, tenant, email, dn, lifetime).await
+            })
+        },
+        view,
     )
-    .await
+    .await?;
+    // After commit, outside the transaction; never in the record or the response [R1].
+    if let Some((_, t, login, _)) = fresh {
+        cs_identity::invitations::send(api.sharing.notifier.as_ref(), &login, &t.token).await;
+    }
+    render(&api, &c, &stored)
 }
 
 #[derive(Deserialize, Default)]
@@ -359,9 +388,6 @@ async fn update_user(
     let key = require_key(key)?;
     let d = require_admin(&api, &c, true).await?;
     let dg = digest(&method, "/api/v2/admin/users/{id}", &[("id", &id)], &body)?;
-    if let Some(s) = prior(&api, &c, &key, dg).await? {
-        return render(&api, &c, &s);
-    }
     let user = parse_user(&id)?;
     let b: ProfileBody =
         parse_body(&headers, &body, false)?.ok_or_else(|| invalid("body required"))?;
@@ -375,34 +401,43 @@ async fn update_user(
                 .ok_or_else(|| invalid("manager_id must be a user ID."))?,
         )),
     };
+    for (f, v) in [
+        ("display_name", &b.display_name),
+        ("title", &b.title),
+        ("department", &b.department),
+    ] {
+        if let Some(Some(s)) = v {
+            cs_identity::admin::valid_name(f, s).map_err(id_err)?;
+        }
+    }
     let im = crate::handlers::if_match(&headers)?;
-    let (u, pos) = api
-        .sharing
-        .admin
-        .update_profile(
-            c.tenant,
-            user,
-            ProfilePatch {
-                display_name: b.display_name,
-                title: b.title,
-                department: b.department,
-                manager_id,
-            },
-            im,
-        )
-        .await
-        .map_err(id_err)?;
-    finish_identity(
+    let patch = ProfilePatch {
+        display_name: b.display_name,
+        title: b.title,
+        department: b.department,
+        manager_id,
+    };
+    let tenant = c.tenant;
+    fn view(o: &(UserView, OutboxPosition)) -> (Value, Vec<OutboxRef>) {
+        (user_json(&o.0), pos_ref(&o.1))
+    }
+    let (stored, _) = identity_write(
         &api,
         &c,
         &key,
         dg,
         StatusCode::OK,
-        &user_json(&u),
-        Some(&pos),
         d.epoch,
+        move |tx| {
+            let p = patch.clone();
+            Box::pin(async move {
+                cs_identity::manage::update_profile_in_tx(tx, tenant, user, p, im).await
+            })
+        },
+        view,
     )
-    .await
+    .await?;
+    render(&api, &c, &stored)
 }
 
 /// `POST /api/v2/admin/users/{id}:disable` / `:enable`.
@@ -430,32 +465,37 @@ async fn user_action(
         &[("id", id)],
         &body,
     )?;
-    if let Some(s) = prior(&api, &c, &key, dg).await? {
-        return render(&api, &c, &s);
-    }
     let user = parse_user(id)?;
-    let (u, pos) = if verb == "disable" {
-        if Some(user) == c.user {
-            return Err(Error::new(ErrorCode::Conflict)
-                .with_detail("You cannot disable yourself.")
-                .into());
-        }
-        api.sharing.admin.disable_user(c.tenant, user).await
-    } else {
-        api.sharing.admin.enable_user(c.tenant, user).await
+    let disable = verb == "disable";
+    if disable && Some(user) == c.user {
+        return Err(Error::new(ErrorCode::Conflict)
+            .with_detail("You cannot disable yourself.")
+            .into());
     }
-    .map_err(id_err)?;
-    finish_identity(
+    let tenant = c.tenant;
+    fn view(o: &(UserView, OutboxPosition)) -> (Value, Vec<OutboxRef>) {
+        (user_json(&o.0), pos_ref(&o.1))
+    }
+    let (stored, _) = identity_write(
         &api,
         &c,
         &key,
         dg,
         StatusCode::OK,
-        &user_json(&u),
-        Some(&pos),
         d.epoch,
+        move |tx| {
+            Box::pin(async move {
+                if disable {
+                    cs_identity::manage::disable_user_in_tx(tx, tenant, user).await
+                } else {
+                    cs_identity::manage::enable_user_in_tx(tx, tenant, user).await
+                }
+            })
+        },
+        view,
     )
-    .await
+    .await?;
+    render(&api, &c, &stored)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -507,30 +547,31 @@ async fn create_group(
     let key = require_key(key)?;
     let d = require_admin(&api, &c, true).await?;
     let dg = digest(&method, "/api/v2/admin/groups", &[], &body)?;
-    if let Some(s) = prior(&api, &c, &key, dg).await? {
-        return render(&api, &c, &s);
-    }
     let b: NameBody =
         parse_body(&headers, &body, false)?.ok_or_else(|| invalid("body required"))?;
-    let g = api
-        .sharing
-        .admin
-        .create_group(c.tenant, &b.name)
-        .await
-        .map_err(id_err)?;
-    let view = json!({ "id": g.group_id.to_string(), "name": g.name, "membership_version": g.membership_version });
-    // create_group returns no position; the barrier of later requests covers it.
-    finish_identity(
+    cs_identity::admin::valid_name("name", &b.name).map_err(id_err)?;
+    let (tenant, name) = (c.tenant, b.name);
+    fn view(g: &cs_identity::admin::GroupRecord) -> (Value, Vec<OutboxRef>) {
+        (
+            json!({ "id": g.group_id.to_string(), "name": g.name, "membership_version": g.membership_version }),
+            Vec::new(),
+        )
+    }
+    let (stored, _) = identity_write(
         &api,
         &c,
         &key,
         dg,
         StatusCode::CREATED,
-        &view,
-        None,
         d.epoch,
+        move |tx| {
+            let name = name.clone();
+            Box::pin(async move { cs_identity::admin::create_group_in_tx(tx, tenant, name).await })
+        },
+        view,
     )
-    .await
+    .await?;
+    render(&api, &c, &stored)
 }
 
 async fn rename_group(
@@ -546,29 +587,33 @@ async fn rename_group(
     let key = require_key(key)?;
     let d = require_admin(&api, &c, true).await?;
     let dg = digest(&method, "/api/v2/admin/groups/{id}", &[("id", &id)], &body)?;
-    if let Some(s) = prior(&api, &c, &key, dg).await? {
-        return render(&api, &c, &s);
-    }
     let b: NameBody =
         parse_body(&headers, &body, false)?.ok_or_else(|| invalid("body required"))?;
-    let (g, pos) = api
-        .sharing
-        .admin
-        .rename_group(c.tenant, parse_group(&id)?, &b.name)
-        .await
-        .map_err(id_err)?;
-    let view = json!({ "id": g.group_id.to_string(), "name": g.name, "membership_version": g.membership_version });
-    finish_identity(
+    cs_identity::admin::valid_name("name", &b.name).map_err(id_err)?;
+    let (tenant, group, name) = (c.tenant, parse_group(&id)?, b.name);
+    fn view(o: &(cs_identity::manage::GroupView, OutboxPosition)) -> (Value, Vec<OutboxRef>) {
+        (
+            json!({ "id": o.0.group_id.to_string(), "name": o.0.name, "membership_version": o.0.membership_version }),
+            pos_ref(&o.1),
+        )
+    }
+    let (stored, _) = identity_write(
         &api,
         &c,
         &key,
         dg,
         StatusCode::OK,
-        &view,
-        Some(&pos),
         d.epoch,
+        move |tx| {
+            let name = name.clone();
+            Box::pin(async move {
+                cs_identity::manage::rename_group_in_tx(tx, tenant, group, name).await
+            })
+        },
+        view,
     )
-    .await
+    .await?;
+    render(&api, &c, &stored)
 }
 
 async fn delete_group(
@@ -584,27 +629,30 @@ async fn delete_group(
     let key = require_key(key)?;
     let d = require_admin(&api, &c, true).await?;
     let dg = digest(&method, "/api/v2/admin/groups/{id}", &[("id", &id)], &body)?;
-    if let Some(s) = prior(&api, &c, &key, dg).await? {
-        return render(&api, &c, &s);
+    let (tenant, group) = (c.tenant, parse_group(&id)?);
+    fn view(o: &(Uuid, OutboxPosition)) -> (Value, Vec<OutboxRef>) {
+        (
+            json!({ "id": o.0.to_string(), "state": "deleted" }),
+            pos_ref(&o.1),
+        )
     }
-    let pos = api
-        .sharing
-        .admin
-        .delete_group(c.tenant, parse_group(&id)?)
-        .await
-        .map_err(id_err)?;
-    let view = json!({ "id": id, "state": "deleted" });
-    finish_identity(
+    let (stored, _) = identity_write(
         &api,
         &c,
         &key,
         dg,
         StatusCode::OK,
-        &view,
-        Some(&pos),
         d.epoch,
+        move |tx| {
+            Box::pin(async move {
+                let p = cs_identity::manage::delete_group_in_tx(tx, tenant, group).await?;
+                Ok((group.into_uuid(), p))
+            })
+        },
+        view,
     )
-    .await
+    .await?;
+    render(&api, &c, &stored)
 }
 
 #[derive(Deserialize)]
@@ -652,30 +700,42 @@ async fn add_member(
         &[("id", &id)],
         &body,
     )?;
-    if let Some(s) = prior(&api, &c, &key, dg).await? {
-        return render(&api, &c, &s);
-    }
     let b: MemberBody =
         parse_body(&headers, &body, false)?.ok_or_else(|| invalid("body required"))?;
     let m = member_of(b.user.as_deref(), b.group.as_deref())?;
-    let ch = api
-        .sharing
-        .admin
-        .add_member(c.tenant, parse_group(&id)?, m, None)
-        .await
-        .map_err(id_err)?;
-    let view = json!({ "group_id": id, "member_id": m.id().to_string(), "member_kind": m.kind(), "membership_version": ch.membership_version });
-    finish_identity(
+    let (tenant, group, limits) = (
+        c.tenant,
+        parse_group(&id)?,
+        api.sharing.admin.group_limits(),
+    );
+    let (stored, _) = identity_write(
         &api,
         &c,
         &key,
         dg,
         StatusCode::OK,
-        &view,
-        Some(&ch.event),
         d.epoch,
+        move |tx| {
+            Box::pin(async move {
+                cs_identity::admin::add_member_in_tx(tx, tenant, group, m, None, limits).await
+            })
+        },
+        membership_view,
     )
-    .await
+    .await?;
+    render(&api, &c, &stored)
+}
+
+fn membership_view(ch: &cs_identity::admin::MembershipChange) -> (Value, Vec<OutboxRef>) {
+    (
+        json!({
+            "group_id": ch.group_id.to_string(),
+            "member_id": ch.member.id().to_string(),
+            "member_kind": ch.member.kind(),
+            "membership_version": ch.membership_version,
+        }),
+        pos_ref(&ch.event),
+    )
 }
 
 #[derive(Deserialize)]
@@ -709,32 +769,28 @@ async fn remove_member(
         &[("id", &id), ("member", &member), ("kind", &kind)],
         &body,
     )?;
-    if let Some(s) = prior(&api, &c, &key, dg).await? {
-        return render(&api, &c, &s);
-    }
     let m = match kind.as_str() {
         "user" => member_of(Some(&member), None)?,
         "group" => member_of(None, Some(&member))?,
         _ => return Err(invalid("kind must be user or group.").into()),
     };
-    let ch = api
-        .sharing
-        .admin
-        .remove_member(c.tenant, parse_group(&id)?, m, None)
-        .await
-        .map_err(id_err)?;
-    let view = json!({ "group_id": id, "member_id": member, "member_kind": kind, "membership_version": ch.membership_version });
-    finish_identity(
+    let (tenant, group) = (c.tenant, parse_group(&id)?);
+    let (stored, _) = identity_write(
         &api,
         &c,
         &key,
         dg,
         StatusCode::OK,
-        &view,
-        Some(&ch.event),
         d.epoch,
+        move |tx| {
+            Box::pin(async move {
+                cs_identity::admin::remove_member_in_tx(tx, tenant, group, m, None).await
+            })
+        },
+        membership_view,
     )
-    .await
+    .await?;
+    render(&api, &c, &stored)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1224,27 +1280,38 @@ async fn update_policies(
     let key = require_key(key)?;
     let d = require_admin(&api, &c, true).await?;
     let dg = digest(&method, "/api/v2/admin/policies", &[], &body)?;
-    if let Some(s) = prior(&api, &c, &key, dg).await? {
-        return render(&api, &c, &s);
-    }
     let patch: PolicyPatch =
         parse_body(&headers, &body, false)?.ok_or_else(|| invalid("body required"))?;
     let im = crate::handlers::if_match(&headers)?;
-    let u = api
-        .sharing
-        .policies
-        .update(c.tenant, &patch, im, "admin_api")
-        .await
-        .map_err(id_err)?;
-    finish_identity(
+    let tenant = c.tenant;
+    fn view(u: &cs_identity::tenant_policy::PolicyUpdated) -> (Value, Vec<OutboxRef>) {
+        (
+            u.policy.to_json(u.version),
+            u.event.as_ref().map(pos_ref).unwrap_or_default(),
+        )
+    }
+    let (stored, _) = identity_write(
         &api,
         &c,
         &key,
         dg,
         StatusCode::OK,
-        &u.policy.to_json(u.version),
-        u.event.as_ref(),
         d.epoch,
+        move |tx| {
+            let patch = patch.clone();
+            Box::pin(async move {
+                cs_identity::tenant_policy::update_in_tx(
+                    tx,
+                    tenant,
+                    patch,
+                    im,
+                    "admin_api".to_owned(),
+                )
+                .await
+            })
+        },
+        view,
     )
-    .await
+    .await?;
+    render(&api, &c, &stored)
 }

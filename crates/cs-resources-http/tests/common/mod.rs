@@ -253,7 +253,13 @@ pub async fn setup() -> Option<Env> {
             .with_epochs(Arc::new(cs_resources_http::AuthzEpochSource(az.clone()))),
     );
     let sharing = cs_resources_http::SharingParts {
-        admin: IdentityAdmin::new(id.clone()).unwrap(),
+        // Small group limits so the HTTP tests reach the limit errors quickly.
+        admin: IdentityAdmin::new(id.clone()).unwrap().with_group_limits(
+            cs_identity::admin::GroupLimits {
+                max_depth: 3,
+                max_closure: 10_000,
+            },
+        ),
         policies: cs_identity::tenant_policy::PolicyStore::new(id.clone()),
         invitations: cs_identity::invitations::Invitations::new(id.clone(), 86_400),
         notifier: notifier.clone(),

@@ -466,63 +466,74 @@ impl PolicyStore {
             .pool
             .transaction(move |tx| {
                 let (patch, via) = (patch.clone(), via.clone());
-                Box::pin(async move {
-                    let Some((base, version)) = read_in_tx(tx, tenant, true).await? else {
-                        return Err(DbError::app(Error::new(ErrorCode::NotFound)));
-                    };
-                    if expected_version.is_some_and(|e| e != version) {
-                        return Err(DbError::app(
-                            Error::new(ErrorCode::PreconditionFailed)
-                                .with_detail("The tenant policy changed; reload and retry."),
-                        ));
-                    }
-                    let (p, changed) = patch.apply(&base).map_err(DbError::app)?;
-                    if changed.is_empty() {
-                        return Ok(PolicyUpdated {
-                            policy: p,
-                            version,
-                            changed_keys: changed,
-                            event: None,
-                        });
-                    }
-                    let doc = p.to_doc().map_err(DbError::app)?;
-                    let new_version: i64 = sqlx::query_scalar(
-                        "UPDATE tenants SET policy = $2, version = version + 1, updated_at = now() \
-                         WHERE tenant_id = $1 AND version = $3 RETURNING version",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(&doc)
-                    .bind(version)
-                    .fetch_one(tx.conn())
-                    .await?;
-                    let ev = Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: TENANT_POLICY_CHANGED,
-                            event_version: EVENT_VERSION,
-                            partition_key: tenant.into_uuid(),
-                            payload: &TenantPolicyChanged {
-                                tenant_id: tenant,
-                                version: new_version,
-                                values: p.authz_values(),
-                                changed_keys: changed.clone(),
-                                via,
-                            },
-                        },
-                    )
-                    .await?;
-                    Ok(PolicyUpdated {
-                        policy: p,
-                        version: new_version,
-                        changed_keys: changed,
-                        event: Some(ev),
-                    })
-                })
+                Box::pin(
+                    async move { update_in_tx(tx, tenant, patch, expected_version, via).await },
+                )
             })
             .await?;
         Ok(r)
     }
+}
+
+/// The transaction of [`PolicyStore::update`].
+pub async fn update_in_tx(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    patch: PolicyPatch,
+    expected_version: Option<i64>,
+    via: String,
+) -> Result<PolicyUpdated, DbError> {
+    let Some((base, version)) = read_in_tx(tx, tenant, true).await? else {
+        return Err(DbError::app(Error::new(ErrorCode::NotFound)));
+    };
+    if expected_version.is_some_and(|e| e != version) {
+        return Err(DbError::app(
+            Error::new(ErrorCode::PreconditionFailed)
+                .with_detail("The tenant policy changed; reload and retry."),
+        ));
+    }
+    let (p, changed) = patch.apply(&base).map_err(DbError::app)?;
+    if changed.is_empty() {
+        return Ok(PolicyUpdated {
+            policy: p,
+            version,
+            changed_keys: changed,
+            event: None,
+        });
+    }
+    let doc = p.to_doc().map_err(DbError::app)?;
+    let new_version: i64 = sqlx::query_scalar(
+        "UPDATE tenants SET policy = $2, version = version + 1, updated_at = now() \
+         WHERE tenant_id = $1 AND version = $3 RETURNING version",
+    )
+    .bind(tenant.as_uuid())
+    .bind(&doc)
+    .bind(version)
+    .fetch_one(tx.conn())
+    .await?;
+    let ev = Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: TENANT_POLICY_CHANGED,
+            event_version: EVENT_VERSION,
+            partition_key: tenant.into_uuid(),
+            payload: &TenantPolicyChanged {
+                tenant_id: tenant,
+                version: new_version,
+                values: p.authz_values(),
+                changed_keys: changed.clone(),
+                via,
+            },
+        },
+    )
+    .await?;
+    Ok(PolicyUpdated {
+        policy: p,
+        version: new_version,
+        changed_keys: changed,
+        event: Some(ev),
+    })
 }
 
 #[cfg(test)]

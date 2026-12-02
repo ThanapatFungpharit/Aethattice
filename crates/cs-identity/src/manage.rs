@@ -248,40 +248,7 @@ impl IdentityAdmin {
         let r = self
             .pool()
             .transaction(move |tx| {
-                Box::pin(async move {
-                    require_active_tenant(tx, tenant).await?;
-                    let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                        "UPDATE users SET status = 'disabled', version = version + 1, updated_at = now() \
-                         WHERE tenant_id = $1 AND user_id = $2 AND status <> 'disabled' RETURNING {USER_COLS}"
-                    )))
-                    .bind(tenant.as_uuid())
-                    .bind(user.as_uuid())
-                    .fetch_optional(tx.conn())
-                    .await?;
-                    let Some(row) = row else {
-                        return Err(app(ErrorCode::Conflict, "the user is unknown or already disabled"));
-                    };
-                    let v = user_of(row);
-                    revoke_user_sessions(tx, tenant, user).await?;
-                    let pos = Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: USER_DISABLED,
-                            event_version: crate::events::EVENT_VERSION,
-                            partition_key: user.into_uuid(),
-                            payload: &UserDisabled {
-                                tenant_id: tenant,
-                                user_id: user,
-                                status: "disabled".to_owned(),
-                                version: v.version,
-                                via: "admin_api".to_owned(),
-                            },
-                        },
-                    )
-                    .await?;
-                    Ok((v, pos))
-                })
+                Box::pin(async move { disable_user_in_tx(tx, tenant, user).await })
             })
             .await?;
         Ok(r)
@@ -297,41 +264,7 @@ impl IdentityAdmin {
         let r = self
             .pool()
             .transaction(move |tx| {
-                Box::pin(async move {
-                    require_active_tenant(tx, tenant).await?;
-                    let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                        "UPDATE users SET status = CASE WHEN EXISTS (SELECT 1 FROM opaque_registrations o \
-                             WHERE o.tenant_id = users.tenant_id AND o.user_id = users.user_id) \
-                           THEN 'active' ELSE 'invited' END, version = version + 1, updated_at = now() \
-                         WHERE tenant_id = $1 AND user_id = $2 AND status = 'disabled' RETURNING {USER_COLS}"
-                    )))
-                    .bind(tenant.as_uuid())
-                    .bind(user.as_uuid())
-                    .fetch_optional(tx.conn())
-                    .await?;
-                    let Some(row) = row else {
-                        return Err(app(ErrorCode::Conflict, "the user is unknown or not disabled"));
-                    };
-                    let v = user_of(row);
-                    let pos = Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: USER_ENABLED,
-                            event_version: crate::events::EVENT_VERSION,
-                            partition_key: user.into_uuid(),
-                            payload: &UserEnabled {
-                                tenant_id: tenant,
-                                user_id: user,
-                                status: v.status.clone(),
-                                version: v.version,
-                                via: "admin_api".to_owned(),
-                            },
-                        },
-                    )
-                    .await?;
-                    Ok((v, pos))
-                })
+                Box::pin(async move { enable_user_in_tx(tx, tenant, user).await })
             })
             .await?;
         Ok(r)
@@ -359,75 +292,7 @@ impl IdentityAdmin {
             .transaction(move |tx| {
                 let p = p.clone();
                 Box::pin(async move {
-                    require_active_tenant(tx, tenant).await?;
-                    if let Some(Some(m)) = p.manager_id {
-                        let ok: Option<i32> = sqlx::query_scalar(
-                            "SELECT 1 FROM users WHERE tenant_id = $1 AND user_id = $2",
-                        )
-                        .bind(tenant.as_uuid())
-                        .bind(m.as_uuid())
-                        .fetch_optional(tx.conn())
-                        .await?;
-                        if ok.is_none() || m == user {
-                            return Err(app(ErrorCode::InvalidRequest, "manager_id is not a valid user"));
-                        }
-                    }
-                    let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                        "UPDATE users SET \
-                           display_name = CASE WHEN $3 THEN $4 ELSE display_name END, \
-                           title = CASE WHEN $5 THEN $6 ELSE title END, \
-                           department = CASE WHEN $7 THEN $8 ELSE department END, \
-                           manager_id = CASE WHEN $9 THEN $10 ELSE manager_id END, \
-                           version = version + 1, updated_at = now() \
-                         WHERE tenant_id = $1 AND user_id = $2 AND ($11::bigint IS NULL OR version = $11) \
-                         RETURNING {USER_COLS}"
-                    )))
-                    .bind(tenant.as_uuid())
-                    .bind(user.as_uuid())
-                    .bind(p.display_name.is_some())
-                    .bind(p.display_name.clone().flatten())
-                    .bind(p.title.is_some())
-                    .bind(p.title.clone().flatten())
-                    .bind(p.department.is_some())
-                    .bind(p.department.clone().flatten())
-                    .bind(p.manager_id.is_some())
-                    .bind(p.manager_id.flatten().map(UserId::into_uuid))
-                    .bind(expected_version)
-                    .fetch_optional(tx.conn())
-                    .await?;
-                    let Some(row) = row else {
-                        let exists: Option<i32> = sqlx::query_scalar(
-                            "SELECT 1 FROM users WHERE tenant_id = $1 AND user_id = $2",
-                        )
-                        .bind(tenant.as_uuid())
-                        .bind(user.as_uuid())
-                        .fetch_optional(tx.conn())
-                        .await?;
-                        return Err(if exists.is_some() {
-                            app(ErrorCode::PreconditionFailed, "the user changed; reload and retry")
-                        } else {
-                            app(ErrorCode::NotFound, "user not found")
-                        });
-                    };
-                    let v = user_of(row);
-                    let pos = Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: "identity.user.updated",
-                            event_version: 1,
-                            partition_key: user.into_uuid(),
-                            payload: &UserUpdated {
-                                tenant_id: tenant,
-                                user_id: user,
-                                status: &v.status,
-                                version: v.version,
-                                via: "admin_api",
-                            },
-                        },
-                    )
-                    .await?;
-                    Ok((v, pos))
+                    update_profile_in_tx(tx, tenant, user, p, expected_version).await
                 })
             })
             .await?;
@@ -486,45 +351,7 @@ impl IdentityAdmin {
             .pool()
             .transaction(move |tx| {
                 let name = name.clone();
-                Box::pin(async move {
-                    require_active_tenant(tx, tenant).await?;
-                    let row: Option<i64> = sqlx::query_scalar(
-                        "UPDATE groups SET name = $3, updated_at = now() WHERE tenant_id = $1 AND group_id = $2 \
-                         RETURNING membership_version",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(group.as_uuid())
-                    .bind(&name)
-                    .fetch_optional(tx.conn())
-                    .await?;
-                    let Some(mv) = row else {
-                        return Err(app(ErrorCode::NotFound, "group not found"));
-                    };
-                    let pos = Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: "identity.group.renamed",
-                            event_version: 1,
-                            partition_key: group.into_uuid(),
-                            payload: &GroupChanged {
-                                tenant_id: tenant,
-                                group_id: group,
-                                name: Some(&name),
-                                via: "admin_api",
-                            },
-                        },
-                    )
-                    .await?;
-                    Ok((
-                        GroupView {
-                            group_id: group.into_uuid(),
-                            name,
-                            membership_version: mv,
-                        },
-                        pos,
-                    ))
-                })
+                Box::pin(async move { rename_group_in_tx(tx, tenant, group, name).await })
             })
             .await?;
         Ok(r)
@@ -540,48 +367,7 @@ impl IdentityAdmin {
         let r = self
             .pool()
             .transaction(move |tx| {
-                Box::pin(async move {
-                    lock_tenant_membership(tx, tenant).await?;
-                    if group_version(tx, tenant, group).await?.is_none() {
-                        return Err(app(ErrorCode::NotFound, "group not found"));
-                    }
-                    let used: Option<i32> = sqlx::query_scalar(
-                        "SELECT 1 FROM group_members WHERE tenant_id = $1 AND (group_id = $2 \
-                           OR (member_kind = 'group' AND member_id = $2)) LIMIT 1",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(group.as_uuid())
-                    .fetch_optional(tx.conn())
-                    .await?;
-                    if used.is_some() {
-                        return Err(app(
-                            ErrorCode::Conflict,
-                            "only an empty group that belongs to no group can be deleted",
-                        ));
-                    }
-                    sqlx::query("DELETE FROM groups WHERE tenant_id = $1 AND group_id = $2")
-                        .bind(tenant.as_uuid())
-                        .bind(group.as_uuid())
-                        .execute(tx.conn())
-                        .await?;
-                    let pos = Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: "identity.group.deleted",
-                            event_version: 1,
-                            partition_key: group.into_uuid(),
-                            payload: &GroupChanged {
-                                tenant_id: tenant,
-                                group_id: group,
-                                name: None,
-                                via: "admin_api",
-                            },
-                        },
-                    )
-                    .await?;
-                    Ok(pos)
-                })
+                Box::pin(async move { delete_group_in_tx(tx, tenant, group).await })
             })
             .await?;
         Ok(r)
@@ -603,4 +389,268 @@ impl IdentityAdmin {
 /// `not_found` for admin reads of absent rows.
 pub fn not_found() -> Error {
     Error::new(ErrorCode::NotFound)
+}
+
+/// The transaction of [`IdentityAdmin::disable_user`].
+pub async fn disable_user_in_tx(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    user: UserId,
+) -> Result<(UserView, OutboxPosition), DbError> {
+    require_active_tenant(tx, tenant).await?;
+    let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE users SET status = 'disabled', version = version + 1, updated_at = now() \
+         WHERE tenant_id = $1 AND user_id = $2 AND status <> 'disabled' RETURNING {USER_COLS}"
+    )))
+    .bind(tenant.as_uuid())
+    .bind(user.as_uuid())
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(row) = row else {
+        return Err(app(
+            ErrorCode::Conflict,
+            "the user is unknown or already disabled",
+        ));
+    };
+    let v = user_of(row);
+    revoke_user_sessions(tx, tenant, user).await?;
+    let pos = Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: USER_DISABLED,
+            event_version: crate::events::EVENT_VERSION,
+            partition_key: user.into_uuid(),
+            payload: &UserDisabled {
+                tenant_id: tenant,
+                user_id: user,
+                status: "disabled".to_owned(),
+                version: v.version,
+                via: "admin_api".to_owned(),
+            },
+        },
+    )
+    .await?;
+    Ok((v, pos))
+}
+
+/// The transaction of [`IdentityAdmin::enable_user`].
+pub async fn enable_user_in_tx(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    user: UserId,
+) -> Result<(UserView, OutboxPosition), DbError> {
+    require_active_tenant(tx, tenant).await?;
+    let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE users SET status = CASE WHEN EXISTS (SELECT 1 FROM opaque_registrations o \
+             WHERE o.tenant_id = users.tenant_id AND o.user_id = users.user_id) \
+           THEN 'active' ELSE 'invited' END, version = version + 1, updated_at = now() \
+         WHERE tenant_id = $1 AND user_id = $2 AND status = 'disabled' RETURNING {USER_COLS}"
+    )))
+    .bind(tenant.as_uuid())
+    .bind(user.as_uuid())
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(row) = row else {
+        return Err(app(
+            ErrorCode::Conflict,
+            "the user is unknown or not disabled",
+        ));
+    };
+    let v = user_of(row);
+    let pos = Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: USER_ENABLED,
+            event_version: crate::events::EVENT_VERSION,
+            partition_key: user.into_uuid(),
+            payload: &UserEnabled {
+                tenant_id: tenant,
+                user_id: user,
+                status: v.status.clone(),
+                version: v.version,
+                via: "admin_api".to_owned(),
+            },
+        },
+    )
+    .await?;
+    Ok((v, pos))
+}
+
+/// The transaction of [`IdentityAdmin::update_profile`] (fields validated by the caller).
+pub async fn update_profile_in_tx(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    user: UserId,
+    p: ProfilePatch,
+    expected_version: Option<i64>,
+) -> Result<(UserView, OutboxPosition), DbError> {
+    require_active_tenant(tx, tenant).await?;
+    if let Some(Some(m)) = p.manager_id {
+        let ok: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM users WHERE tenant_id = $1 AND user_id = $2")
+                .bind(tenant.as_uuid())
+                .bind(m.as_uuid())
+                .fetch_optional(tx.conn())
+                .await?;
+        if ok.is_none() || m == user {
+            return Err(app(
+                ErrorCode::InvalidRequest,
+                "manager_id is not a valid user",
+            ));
+        }
+    }
+    let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE users SET \
+           display_name = CASE WHEN $3 THEN $4 ELSE display_name END, \
+           title = CASE WHEN $5 THEN $6 ELSE title END, \
+           department = CASE WHEN $7 THEN $8 ELSE department END, \
+           manager_id = CASE WHEN $9 THEN $10 ELSE manager_id END, \
+           version = version + 1, updated_at = now() \
+         WHERE tenant_id = $1 AND user_id = $2 AND ($11::bigint IS NULL OR version = $11) \
+         RETURNING {USER_COLS}"
+    )))
+    .bind(tenant.as_uuid())
+    .bind(user.as_uuid())
+    .bind(p.display_name.is_some())
+    .bind(p.display_name.clone().flatten())
+    .bind(p.title.is_some())
+    .bind(p.title.clone().flatten())
+    .bind(p.department.is_some())
+    .bind(p.department.clone().flatten())
+    .bind(p.manager_id.is_some())
+    .bind(p.manager_id.flatten().map(UserId::into_uuid))
+    .bind(expected_version)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(row) = row else {
+        let exists: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM users WHERE tenant_id = $1 AND user_id = $2")
+                .bind(tenant.as_uuid())
+                .bind(user.as_uuid())
+                .fetch_optional(tx.conn())
+                .await?;
+        return Err(if exists.is_some() {
+            app(
+                ErrorCode::PreconditionFailed,
+                "the user changed; reload and retry",
+            )
+        } else {
+            app(ErrorCode::NotFound, "user not found")
+        });
+    };
+    let v = user_of(row);
+    let pos = Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: "identity.user.updated",
+            event_version: 1,
+            partition_key: user.into_uuid(),
+            payload: &UserUpdated {
+                tenant_id: tenant,
+                user_id: user,
+                status: &v.status,
+                version: v.version,
+                via: "admin_api",
+            },
+        },
+    )
+    .await?;
+    Ok((v, pos))
+}
+
+/// The transaction of [`IdentityAdmin::rename_group`] (name validated by the caller).
+pub async fn rename_group_in_tx(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    group: GroupId,
+    name: String,
+) -> Result<(GroupView, OutboxPosition), DbError> {
+    require_active_tenant(tx, tenant).await?;
+    let row: Option<i64> = sqlx::query_scalar(
+        "UPDATE groups SET name = $3, updated_at = now() WHERE tenant_id = $1 AND group_id = $2 \
+         RETURNING membership_version",
+    )
+    .bind(tenant.as_uuid())
+    .bind(group.as_uuid())
+    .bind(&name)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(mv) = row else {
+        return Err(app(ErrorCode::NotFound, "group not found"));
+    };
+    let pos = Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: "identity.group.renamed",
+            event_version: 1,
+            partition_key: group.into_uuid(),
+            payload: &GroupChanged {
+                tenant_id: tenant,
+                group_id: group,
+                name: Some(&name),
+                via: "admin_api",
+            },
+        },
+    )
+    .await?;
+    Ok((
+        GroupView {
+            group_id: group.into_uuid(),
+            name,
+            membership_version: mv,
+        },
+        pos,
+    ))
+}
+
+/// The transaction of [`IdentityAdmin::delete_group`].
+pub async fn delete_group_in_tx(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    group: GroupId,
+) -> Result<OutboxPosition, DbError> {
+    lock_tenant_membership(tx, tenant).await?;
+    if group_version(tx, tenant, group).await?.is_none() {
+        return Err(app(ErrorCode::NotFound, "group not found"));
+    }
+    let used: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM group_members WHERE tenant_id = $1 AND (group_id = $2 \
+           OR (member_kind = 'group' AND member_id = $2)) LIMIT 1",
+    )
+    .bind(tenant.as_uuid())
+    .bind(group.as_uuid())
+    .fetch_optional(tx.conn())
+    .await?;
+    if used.is_some() {
+        return Err(app(
+            ErrorCode::Conflict,
+            "only an empty group that belongs to no group can be deleted",
+        ));
+    }
+    sqlx::query("DELETE FROM groups WHERE tenant_id = $1 AND group_id = $2")
+        .bind(tenant.as_uuid())
+        .bind(group.as_uuid())
+        .execute(tx.conn())
+        .await?;
+    let pos = Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: "identity.group.deleted",
+            event_version: 1,
+            partition_key: group.into_uuid(),
+            payload: &GroupChanged {
+                tenant_id: tenant,
+                group_id: group,
+                name: None,
+                via: "admin_api",
+            },
+        },
+    )
+    .await?;
+    Ok(pos)
 }

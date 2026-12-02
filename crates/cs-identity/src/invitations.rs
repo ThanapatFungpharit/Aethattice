@@ -489,57 +489,69 @@ impl Invitations {
             .transaction(move |tx| {
                 let (email, display_name) = (email.clone(), display_name.clone());
                 Box::pin(async move {
-                    require_active_tenant(tx, tenant).await?;
-                    let user = UserId::generate()?;
-                    let r = sqlx::query(
-                        "INSERT INTO users (tenant_id, user_id, login, status, kind, display_name, version) \
-                         VALUES ($1, $2, $3, 'invited', 'member', $4, 1)",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(user.as_uuid())
-                    .bind(&email)
-                    .bind(display_name.as_deref())
-                    .execute(tx.conn())
-                    .await
-                    .map_err(DbError::from);
-                    match r {
-                        Err(e) if is_unique_violation(&e) => {
-                            return Err(app(
-                                ErrorCode::Conflict,
-                                "a user with this login already exists in the tenant",
-                            ));
-                        }
-                        Err(e) => return Err(e),
-                        Ok(_) => {}
-                    }
-                    Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: "identity.user.created",
-                            event_version: 1,
-                            partition_key: user.into_uuid(),
-                            payload: &UserCreated {
-                                tenant_id: tenant,
-                                user_id: user,
-                                kind: UserKind::Member.as_str(),
-                                status: UserStatus::Invited.as_str(),
-                                version: 1,
-                                via: "admin_api",
-                            },
-                        },
-                    )
-                    .await?;
-                    let Some((t, login, pos)) =
-                        mint_in_tx(tx, tenant, user, PURPOSE_MEMBER, lifetime, "admin_api").await?
-                    else {
-                        return Err(DbError::Invalid("new user is not invited".into()));
-                    };
-                    Ok((user, t, login, pos))
+                    invite_member_in_tx(tx, tenant, email, display_name, lifetime).await
                 })
             })
             .await?;
         send(notifier, &login, &token.token).await;
         Ok((user, pos))
     }
+}
+
+/// The transaction of [`Invitations::invite_member`] (input validated by the caller). The
+/// returned token is sent after commit and never stored elsewhere [R1].
+pub async fn invite_member_in_tx(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    email: String,
+    display_name: Option<String>,
+    lifetime: i64,
+) -> Result<(UserId, IssuedToken, String, OutboxPosition), DbError> {
+    require_active_tenant(tx, tenant).await?;
+    let user = UserId::generate()?;
+    let r = sqlx::query(
+        "INSERT INTO users (tenant_id, user_id, login, status, kind, display_name, version) \
+         VALUES ($1, $2, $3, 'invited', 'member', $4, 1)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(user.as_uuid())
+    .bind(&email)
+    .bind(display_name.as_deref())
+    .execute(tx.conn())
+    .await
+    .map_err(DbError::from);
+    match r {
+        Err(e) if is_unique_violation(&e) => {
+            return Err(app(
+                ErrorCode::Conflict,
+                "a user with this login already exists in the tenant",
+            ));
+        }
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: "identity.user.created",
+            event_version: 1,
+            partition_key: user.into_uuid(),
+            payload: &UserCreated {
+                tenant_id: tenant,
+                user_id: user,
+                kind: UserKind::Member.as_str(),
+                status: UserStatus::Invited.as_str(),
+                version: 1,
+                via: "admin_api",
+            },
+        },
+    )
+    .await?;
+    let Some((t, login, pos)) =
+        mint_in_tx(tx, tenant, user, PURPOSE_MEMBER, lifetime, "admin_api").await?
+    else {
+        return Err(DbError::Invalid("new user is not invited".into()));
+    };
+    Ok((user, t, login, pos))
 }

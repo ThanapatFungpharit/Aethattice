@@ -168,8 +168,54 @@ pub(crate) fn stored_of<T>(
     }
 }
 
-/// Record a response after a multi-transaction (or other-domain) effect in the resources
-/// domain's idempotency records (the purge pattern of slice B4a).
+/// Claim the idempotency record of a multi-step operation (committed `in_progress`), or return
+/// the stored response of a completed earlier request (`outcome_unknown` while in progress).
+pub(crate) async fn claim(
+    api: &ResourcesApi,
+    sc: &IdempotencyScope,
+    digest: RequestDigest,
+) -> Result<Option<StoredResponse>, Error> {
+    let (sc, retention) = (sc.clone(), api.idempotency_retention_hours);
+    api.svc
+        .pool()
+        .transaction(move |tx| {
+            let sc = sc.clone();
+            Box::pin(async move {
+                Ok(
+                    match cs_db::idempotency::IdempotencyRecords::begin(tx, &sc, &digest, retention)
+                        .await?
+                    {
+                        cs_db::idempotency::Begin::Replay(r) => Some(r),
+                        cs_db::idempotency::Begin::Started => None,
+                    },
+                )
+            })
+        })
+        .await
+        .map_err(Error::from)
+}
+
+/// Complete a claimed record with the operation's response.
+pub(crate) async fn complete(
+    api: &ResourcesApi,
+    sc: &IdempotencyScope,
+    stored: StoredResponse,
+) -> Result<StoredResponse, Error> {
+    let sc = sc.clone();
+    let s2 = stored.clone();
+    api.svc
+        .pool()
+        .transaction(move |tx| {
+            let (sc, s2) = (sc.clone(), s2.clone());
+            Box::pin(async move { IdempotencyRecords::complete(tx, &sc, &s2).await })
+        })
+        .await
+        .map_err(Error::from)?;
+    Ok(stored)
+}
+
+/// Record a response whose operation has no other effect (a rejected share-to-email) in one
+/// resources transaction.
 pub(crate) async fn record_after(
     api: &ResourcesApi,
     sc: &IdempotencyScope,
@@ -486,23 +532,39 @@ async fn share_to_email(
             pending_approval: false,
         };
         let fence = ResourcesApi::fence(&a.decisions, started)?;
+        // One resources transaction with its idempotency record (M0 §5.3). "sent": the same
+        // answer a non-member gets (no membership oracle, [R14]).
+        let (rc, ic) = (api.resources_cluster, api.sharing.identity_cluster);
+        let (em, rl) = (email.clone(), role.to_owned());
+        let view = move |x: &ShareReceipt| -> Result<StoredResponse, Error> {
+            let w = written_from(rc, ic, &x.outbox, epoch)?;
+            store(
+                StatusCode::CREATED,
+                &json!({
+                    "share_id": x.share.share_id.to_string(),
+                    "subject": { "email": em },
+                    "role": rl,
+                    "state": "active",
+                    "invite": "sent",
+                }),
+                &w,
+                None,
+            )
+        };
+        let view = Arc::new(view);
+        let v2 = view.clone();
+        let spec = IdemOf {
+            scope: sc.clone(),
+            digest: dg,
+            retention_hours: api.idempotency_retention_hours,
+            render: Arc::new(move |x: &ShareReceipt| v2(x).map_err(cs_db::DbError::app)),
+        };
         let r = api
             .svc
-            .create_share(&ctx_of(c)?, t.id, &new, &fence, None)
+            .create_share(&ctx_of(c)?, t.id, &new, &fence, Some(&spec))
             .await
             .map_err(Error::from)?;
-        let Idempotent::Fresh(rc) = r else {
-            return Err(Error::internal(std::io::Error::other("unexpected replay")).into());
-        };
-        let w = api.written(&rc.outbox, epoch)?;
-        // "sent": the same answer a non-member gets (no membership oracle, [R14]).
-        let stored = store(
-            StatusCode::CREATED,
-            &uniform(rc.share.share_id, "active", "sent"),
-            &w,
-            None,
-        )?;
-        let stored = record_after(api, &sc, dg, stored).await?;
+        let stored = stored_of(r, |x| view(x))?;
         return render(api, c, &stored);
     }
     // External path: guests may not share externally (§8.2, 5.1-1).
@@ -546,6 +608,11 @@ async fn share_to_email(
         pending_approval: pending,
         fence: fence.entries.clone(),
     };
+    // Multi-step operation: the record is claimed (`in_progress`) before the saga and completed
+    // after it; a retry meanwhile, or after a crash, is `outcome_unknown` (M0 rule).
+    if let Some(s) = claim(api, &sc, dg).await? {
+        return render(api, c, &s);
+    }
     // Saga key: scoped to the caller (the saga table is unique per tenant and key).
     let saga_key = IdempotencyKey::parse(
         &blake3::hash(format!("{}:{}", c.actor_id, key.as_str()).as_bytes()).to_hex(),
@@ -608,7 +675,7 @@ async fn share_to_email(
         &w,
         None,
     )?;
-    let stored = record_after(api, &sc, dg, stored).await?;
+    let stored = complete(api, &sc, stored).await?;
     render(api, c, &stored)
 }
 
@@ -751,13 +818,6 @@ async fn share_action(
         &[("id", &id), ("share_id", share)],
         &body,
     )?;
-    let sc = scope(&c, &key)?;
-    if let Some(s) = IdempotencyRecords::peek(api.svc.pool(), &sc, dg)
-        .await
-        .map_err(Error::from)?
-    {
-        return render(&api, &c, &s);
-    }
     let t = api.target(&c, &id)?;
     let a = api.authorize(&c, &t, "share", false).await?;
     let sid = uuid_or_not_found(share)?;
@@ -775,30 +835,54 @@ async fn share_action(
             .into());
     }
     let user = UserId::from_uuid(s.subject.id).map_err(Error::internal)?;
-    let sent = api
-        .sharing
-        .invitations
-        .mint_and_send(
-            c.tenant,
-            user,
-            cs_identity::invitations::PURPOSE_GUEST,
-            api.sharing.notifier.as_ref(),
-            "resend_invite",
+    // One identity transaction with its idempotency record (M0 §5.3, TL rev 14); the new link
+    // is sent after commit and is never in the record or the response [R1].
+    let (tenant, lifetime) = (c.tenant, api.sharing.invitations.lifetime_secs());
+    type Out = (
+        Uuid,
+        cs_identity::token::IssuedToken,
+        String,
+        cs_db::outbox::OutboxPosition,
+    );
+    fn view(o: &Out) -> (Value, Vec<OutboxRef>) {
+        (
+            json!({ "share_id": o.0.to_string(), "invite": "sent" }),
+            crate::admin::pos_ref(&o.3),
         )
-        .await
-        .map_err(|e| e.into_inner())?;
-    if !sent {
-        return Err(Error::new(ErrorCode::Conflict)
-            .with_detail("The invitation was already accepted.")
-            .into());
     }
-    let stored = store(
+    let (stored, fresh) = crate::admin::identity_write(
+        &api,
+        &c,
+        &key,
+        dg,
         StatusCode::ACCEPTED,
-        &json!({ "share_id": sid.to_string(), "invite": "sent" }),
-        &Requirement::new(ConsistencyVector::default(), epoch_of(&a.decisions)),
-        None,
-    )?;
-    let stored = record_after(&api, &sc, dg, stored).await?;
+        epoch_of(&a.decisions),
+        move |tx| {
+            Box::pin(async move {
+                match cs_identity::invitations::mint_in_tx(
+                    tx,
+                    tenant,
+                    user,
+                    cs_identity::invitations::PURPOSE_GUEST,
+                    lifetime,
+                    "resend_invite",
+                )
+                .await?
+                {
+                    Some((t, login, pos)) => Ok((sid, t, login, pos)),
+                    None => Err(cs_db::DbError::app(
+                        Error::new(ErrorCode::Conflict)
+                            .with_detail("The invitation was already accepted."),
+                    )),
+                }
+            })
+        },
+        view,
+    )
+    .await?;
+    if let Some((_, t, login, _)) = fresh {
+        cs_identity::invitations::send(api.sharing.notifier.as_ref(), &login, &t.token).await;
+    }
     render(&api, &c, &stored)
 }
 
