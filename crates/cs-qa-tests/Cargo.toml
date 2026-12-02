@@ -22,6 +22,10 @@ qa-selfcheck = []
 # M1 identity suite (tests/m1/): binds to cs-identity public APIs and the `cs` binary. Implies the
 # M0 adapter (support/contract.rs), which it reuses for the binary harness.
 m1-contract = ["m0-contract"]
+# M2 resources and authorization suite (tests/m2/): binds to cs-authz, cs-resources,
+# cs-resources-http and cs-ops public APIs. Implies the M1 adapter (tests/m1/fx.rs), which it
+# reuses for OPAQUE sign-in and log capture.
+m2-contract = ["m1-contract"]
 
 [dependencies]
 
@@ -35,6 +39,9 @@ cs-kms = { path = "../cs-kms" }
 cs-api = { path = "../cs-api" }
 cs-identity = { path = "../cs-identity" }
 cs-identity-wire = { path = "../cs-identity-wire" }
+cs-authz = { path = "../cs-authz" }
+cs-resources = { path = "../cs-resources" }
+cs-resources-http = { path = "../cs-resources-http" }
 # Test tooling only.
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "time", "process", "net", "sync", "io-util"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }

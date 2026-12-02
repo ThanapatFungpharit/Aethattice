@@ -212,7 +212,7 @@ const SECRET_KEYS: &[&str] = &[
     "codes",
 ];
 
-fn register_json(v: &Value) {
+pub fn register_json(v: &Value) {
     if let Some(o) = v.as_object() {
         for (k, x) in o {
             if SECRET_KEYS.contains(&k.as_str()) {
@@ -264,6 +264,16 @@ impl Req {
     }
     pub fn method(&self) -> &str {
         &self.method
+    }
+    /// Request headers (the M2 adapter drives its own router with them).
+    pub fn header_list(&self) -> &[(String, String)] {
+        &self.headers
+    }
+    pub fn body_bytes(&self) -> Option<&[u8]> {
+        self.body.as_deref()
+    }
+    pub fn source_ip(&self) -> Option<IpAddr> {
+        self.source
     }
     pub fn json(mut self, v: Value) -> Self {
         self.headers
@@ -420,7 +430,7 @@ impl Caller for Remote {
     }
 }
 
-fn register_req(r: &Req) {
+pub fn register_req(r: &Req) {
     for (k, v) in &r.headers {
         match k.as_str() {
             "authorization" => {
