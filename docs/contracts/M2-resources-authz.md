@@ -1,4 +1,4 @@
-# M2 Contracts: Resources and Authorization (FROZEN rev 15)
+# M2 Contracts: Resources and Authorization (FROZEN rev 16)
 
 - Status: **frozen for M2**, revision 4 (owner decisions 2026-11-27 after QA review of rev 1; rev 4 changes OP-5). Rev 2 resolved QA review M2-R1 … M2-R22, each tagged `[Rn]`; rev 3 records the owner decisions OP-1 … OP-8 (§0.2), tagged `[OP-n]`. Changes require Team Leader approval and a changelog entry at the bottom of this file.
 - Spec: v2.4.3 (errata C1–C14). §2.6, §3.4, §4 (4.1–4.4, 4.6), §5.1 (guests), §5.5 (`av`), §5.7, §6 (6.1–6.6, 6.8; 6.7 only the ancestry-handle format), §13.1.1 (cursor fields reused), §14.1–14.3, §15.2, §18, §19.1, §19.3, App. B (B-12), C, D, E, F.1, H.2, H.5, I.2, L.5, L.6.
@@ -496,6 +496,7 @@ Error selection for an operation on resource R by caller C (D.3-1):
 | `role_above_own` | `permission_denied` | granting a role above one's own |
 | `external_sharing_disabled` | `permission_denied` | tenant policy |
 | `link_sharing_disabled` | `permission_denied` | tenant policy |
+| `guest_restricted` | `permission_denied` | a guest called share-to-email (rev 16) |
 | `consistency_token_invalid` | `invalid_request` | §6.3 |
 | `cursor_invalid` | `invalid_request` | §7.2 |
 | `authz_complexity` | `unavailable` | ADS row budget exceeded (fail closed) |
@@ -617,3 +618,14 @@ Plus: log-scan for link tokens, link passwords, invitation links, cursors' HMAC 
   - **(5) Token type (gap):** a link token bound to a DPoP key is issued with `token_type: "DPoP"` (RFC 9449 §5); unbound tokens are `Bearer`.
   - **(6) Signed-in resolve of an `anyone` link (gap):** add a test where a signed-in user's DPoP proof (with `ath`) accompanies the resolve; the request must succeed, or be refused consistently, as specified in §8.3.
   - **(7) Link password prompt:** the password is asked for only after a uniform `not_found`. This is intended: it keeps link resolve enumeration-safe.
+- 2026-12-03 rev 16 (TL rulings on the QA gate report `docs/qa/M2-gate.md`; all fixes go to the M2 fix slice):
+  - **(1) M2-F1, foreign or unknown principals:** a share or tenant-role grant naming a user or group that is not a live principal of the same tenant answers `not_found`, byte-identical to an unknown ID. The check reads the identity domain in its own transaction before the resources/authz write (App. C rule C1). A principal deleted after the check is handled by the existing deletion reconcilers, which remove its tuples.
+  - **(2) M2-F2:** `:disable` and `:enable` on an unknown or foreign user answer `not_found`. `conflict` stays only for a known user already in the target state.
+  - **(3) M2-F3, worker triggers (not "mechanism only"):** §16 lists shard split and re-bucketing as worker tasks. The worker runs the split trigger (§4.3: lock-wait p99 and mutation-rate budget, from policy) and the folder-layout check (§7.1 grow and shrink thresholds), safe with N workers. `cs serve` builds its journal router with the `journal-routing/v1` key and resolver, so generation ≥ 2 routes verify and writes succeed. Tests: a `cs serve`-shaped deployment splits a shard and re-buckets a folder at reduced thresholds, and writes keep succeeding.
+  - **(4) M2-F4:** a create routed to a paused shard waits up to 2 s for the new routing generation and then answers `unavailable` (retryable), as §4.3 step 1 says. It never answers `conflict`.
+  - **(5) M2-F5:** once the guest-share saga reaches a terminal state, whichever node completes it (reconciler included) resolves the in-progress idempotency claim with the response the original request would have returned (same shape, no secrets, [R1]). A retry with the same key then returns that response. `outcome_unknown` is allowed only while the saga is not terminal.
+  - **(6) M2-F6 and Q-1, scope of [R14]:** the uniformity requirement means a caller learns nothing about tenant membership that it could not already read. Every non-guest caller holding `share` also holds `read_directory`, so the `rejected` / `pending_approval` states under `disabled` / `requires_approval`, and the timing difference under `allowed`, reveal nothing new to that caller. They are accepted. Guests have no `read_directory` (only the filtered directory, §10), so **share-to-email by a guest is refused** with `permission_denied` (`guest_restricted`) before any address lookup, whatever the address. Guests share only with principals they can see by ID.
+  - **(7) Q-2, lookup cursors:** rev 8 applies to `lk1.` cursors as well. No key version in the payload; verify against the current key and then the previous one, both always computed, in constant time.
+  - **(8) Q-3, deployment epoch:** deferred to M8, where restore defines raising the deployment epoch. The restore procedure must also advance the projection's epoch so that tokens carrying the new deployment epoch are satisfied. Recorded as an M8 obligation in traceability (6.6 / C14 row).
+  - **(9) Q-4, depth origin:** a space has depth 0. The deepest accepted resource has depth 256.
+
