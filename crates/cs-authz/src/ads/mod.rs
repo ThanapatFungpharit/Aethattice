@@ -43,6 +43,9 @@ pub const PROJECTION_REBUILDING: &str = "projection_rebuilding";
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// `retry_after_ms` suggested with `projection_behind` / `projection_rebuilding` (design).
 const RETRY_AFTER_MS: u64 = 500;
+/// Guest directory filter bounds (§10, design).
+pub const GUEST_FILTER_MAX_RESOURCES: i64 = 1_000;
+pub const GUEST_FILTER_MAX_SUBJECTS: i64 = 4_096;
 /// Outbox partitions per tenant (M0 §5.2, P = 16).
 const SOURCE_PARTITIONS: i32 = cs_db::outbox::OUTBOX_PARTITIONS as i32;
 
@@ -562,6 +565,258 @@ impl Ads {
         self.run_at(tenant, req, &principal.subject(), aud, work)
             .await
     }
+}
+
+impl Ads {
+    /// Rev 12 (1): `delete` on the purge root with the root's lifecycle visibility ignored, so
+    /// a root that is already `purging` keeps its authorization for the later batches of its
+    /// own purge. Authorization only: lifecycle and lock checks stay in the purge transaction.
+    /// Used only by the purge executor's per-batch re-authorization; never cached.
+    pub async fn check_purge_root(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        root: ResourceId,
+        consistency: Consistency<'_>,
+        aud: &str,
+    ) -> Result<Decision, Error> {
+        let req = self.requirement(tenant, consistency).await?;
+        let schemas = self.schemas.clone();
+        let max_rows = self.policy.ads_max_rows_per_check;
+        let ttl_ms = i64::try_from(self.policy.decision_cache_ttl_s.saturating_mul(1000))
+            .unwrap_or(i64::MAX);
+        let work: Work<Decision> = Arc::new(move |tx, st| {
+            let schemas = schemas.clone();
+            Box::pin(async move {
+                eval::check_in_tx_opts(
+                    tx, &st, &principal, root, "delete", &schemas, max_rows, ttl_ms, true,
+                )
+                .await
+            })
+        });
+        self.run_at(tenant, &req, &principal.subject(), aud, work)
+            .await
+    }
+
+    /// §8.1 `would_lock_out`: whether the principal would still hold `permission` on
+    /// `resource` if its inheritance were broken (`inherit = false`). Hypothetical
+    /// evaluation; never cached.
+    pub async fn check_without_inheritance(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        resource: ResourceId,
+        permission: &str,
+        consistency: Consistency<'_>,
+        aud: &str,
+    ) -> Result<Decision, Error> {
+        let req = self.requirement(tenant, consistency).await?;
+        let schemas = self.schemas.clone();
+        let max_rows = self.policy.ads_max_rows_per_check;
+        let ttl_ms = i64::try_from(self.policy.decision_cache_ttl_s.saturating_mul(1000))
+            .unwrap_or(i64::MAX);
+        let permission = permission.to_owned();
+        let work: Work<Decision> = Arc::new(move |tx, st| {
+            let (schemas, permission) = (schemas.clone(), permission.clone());
+            Box::pin(async move {
+                eval::check_in_tx_full(
+                    tx,
+                    &st,
+                    &principal,
+                    resource,
+                    &permission,
+                    &schemas,
+                    max_rows,
+                    ttl_ms,
+                    false,
+                    true,
+                )
+                .await
+            })
+        });
+        self.run_at(tenant, &req, &principal.subject(), aud, work)
+            .await
+    }
+
+    /// The principal's effective role on `resource` (§8.1 `role_above_own`): the highest
+    /// standard role R such that the principal holds every permission R's relations grant
+    /// there (symbolic role permissions, [`crate::schema::role_permissions`]). `None` when it
+    /// holds not even Viewer's, or the resource or its type is unknown. One snapshot, one
+    /// barrier; each permission is evaluated once.
+    pub async fn effective_role(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        resource: ResourceId,
+        consistency: Consistency<'_>,
+        aud: &str,
+    ) -> Result<Option<crate::schema::Role>, Error> {
+        use crate::schema::{Role, role_permissions};
+        let req = self.requirement(tenant, consistency).await?;
+        let schemas = self.schemas.clone();
+        let max_rows = self.policy.ads_max_rows_per_check;
+        let ttl_ms = i64::try_from(self.policy.decision_cache_ttl_s.saturating_mul(1000))
+            .unwrap_or(i64::MAX);
+        let work: Work<Option<Role>> = Arc::new(move |tx, st| {
+            let schemas = schemas.clone();
+            Box::pin(async move {
+                let ty: Option<String> = sqlx::query_scalar(
+                    "SELECT type_name FROM proj_resources WHERE tenant_id = $1 AND resource_id = $2",
+                )
+                .bind(st.tenant.as_uuid())
+                .bind(resource.as_uuid())
+                .fetch_optional(tx.conn())
+                .await?;
+                let Some(ty) = ty else { return Ok(None) };
+                let Some((_, schema)) = schemas.load(tx, &ty).await? else {
+                    return Ok(None);
+                };
+                let sets: Vec<(Role, std::collections::BTreeSet<String>)> = Role::ALL
+                    .iter()
+                    .rev()
+                    .map(|r| (*r, role_permissions(&schema, *r)))
+                    .collect();
+                let mut granted: HashMap<String, bool> = HashMap::new();
+                for (i, (role, perms)) in sets.iter().enumerate() {
+                    // A role's relations held on the resource or an inherited ancestor.
+                    let rels = schema.roles.get(role).cloned().unwrap_or_default();
+                    if eval::holds_on_chain(
+                        tx, &st, &principal, resource, &rels, &schemas, max_rows,
+                    )
+                    .await?
+                    {
+                        return Ok(Some(*role));
+                    }
+                    // Otherwise every permission of the role, when they are strictly more than
+                    // the next lower role's (equal sets cannot tell the roles apart).
+                    if sets.get(i + 1).is_some_and(|(_, lower)| lower == perms) {
+                        continue;
+                    }
+                    let mut all = !perms.is_empty();
+                    for p in perms {
+                        let ok = match granted.get(p) {
+                            Some(v) => *v,
+                            None => {
+                                let d = eval::check_in_tx(
+                                    tx, &st, &principal, resource, p, &schemas, max_rows, ttl_ms,
+                                )
+                                .await?;
+                                granted.insert(p.clone(), d.allow);
+                                d.allow
+                            }
+                        };
+                        if !ok {
+                            all = false;
+                            break;
+                        }
+                    }
+                    if all {
+                        return Ok(Some(*role));
+                    }
+                }
+                Ok(None)
+            })
+        });
+        self.run_at(tenant, &req, &principal.subject(), aud, work)
+            .await
+    }
+
+    /// The guest directory filter (§10): users and groups that appear as subjects on the
+    /// resources shared with `user` directly or through its groups (live, unexpired grants),
+    /// evaluated in the authz projection at the request's requirement. Bounded: at most
+    /// [`GUEST_FILTER_MAX_RESOURCES`] resources and [`GUEST_FILTER_MAX_SUBJECTS`] subjects;
+    /// subjects only on descendants of shared containers are not included (design).
+    pub async fn guest_visible_subjects(
+        &self,
+        tenant: TenantId,
+        user: cs_common::id::UserId,
+        consistency: Consistency<'_>,
+        aud: &str,
+    ) -> Result<(Vec<Uuid>, Vec<Uuid>), Error> {
+        let req = self.requirement(tenant, consistency).await?;
+        let principal = Principal::User(user);
+        let work: Work<(Vec<Uuid>, Vec<Uuid>)> = Arc::new(move |tx, st| {
+            Box::pin(async move {
+                let t = *st.tenant.as_uuid();
+                let groups: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT group_id FROM proj_group_closure WHERE tenant_id = $1 AND principal_id = $2 LIMIT 1000",
+                )
+                .bind(t)
+                .bind(user.as_uuid())
+                .fetch_all(tx.conn())
+                .await?;
+                let resources: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT DISTINCT i.resource_id FROM proj_subject_index i \
+                     JOIN proj_resources r ON r.tenant_id = i.tenant_id AND r.resource_id = i.resource_id \
+                     WHERE i.tenant_id = $1 AND ((i.subject_kind = 'user' AND i.subject_id = $2) \
+                       OR (i.subject_kind = 'group' AND i.subject_id = ANY($3))) \
+                       AND (i.expires_at IS NULL OR i.expires_at > now()) AND r.state = 'active' \
+                     LIMIT $4",
+                )
+                .bind(t)
+                .bind(user.as_uuid())
+                .bind(&groups)
+                .bind(GUEST_FILTER_MAX_RESOURCES)
+                .fetch_all(tx.conn())
+                .await?;
+                let subjects: Vec<(String, Uuid)> = sqlx::query_as(
+                    "SELECT DISTINCT subject_kind, subject_id FROM proj_tuples \
+                     WHERE tenant_id = $1 AND resource_id = ANY($2) AND subject_kind IN ('user', 'group') \
+                       AND (expires_at IS NULL OR expires_at > now()) LIMIT $3",
+                )
+                .bind(t)
+                .bind(&resources)
+                .bind(GUEST_FILTER_MAX_SUBJECTS)
+                .fetch_all(tx.conn())
+                .await?;
+                let mut users = vec![*user.as_uuid()];
+                let mut gs = groups;
+                for (k, id) in subjects {
+                    if k == "user" {
+                        users.push(id);
+                    } else {
+                        gs.push(id);
+                    }
+                }
+                users.sort();
+                users.dedup();
+                gs.sort();
+                gs.dedup();
+                Ok((users, gs))
+            })
+        });
+        self.run_at(tenant, &req, &principal.subject(), aud, work)
+            .await
+    }
+
+    /// The tenant's current authorization epoch pair (deployment, tenant), for the access-token
+    /// claim `av` (M1 rev 17). A plain read outside any other transaction.
+    pub async fn current_epoch(&self, tenant: TenantId) -> Result<Epoch, Error> {
+        current_epoch(&self.pool, tenant).await
+    }
+}
+
+/// The current epoch pair of `tenant` read from the authz pool (see [`Ads::current_epoch`]).
+pub async fn current_epoch(pool: &DomainPool, tenant: TenantId) -> Result<Epoch, Error> {
+    pool.read_snapshot(move |tx| {
+        Box::pin(async move {
+            let te: Option<i64> =
+                sqlx::query_scalar("SELECT epoch FROM tenant_epochs WHERE tenant_id = $1")
+                    .bind(tenant.as_uuid())
+                    .fetch_optional(tx.conn())
+                    .await?;
+            let de: Option<i64> =
+                sqlx::query_scalar("SELECT epoch FROM deployment_epoch WHERE singleton")
+                    .fetch_optional(tx.conn())
+                    .await?;
+            Ok(Epoch::new(
+                de.and_then(|e| u64::try_from(e).ok()).unwrap_or(0),
+                te.and_then(|e| u64::try_from(e).ok()).unwrap_or(0),
+            ))
+        })
+    })
+    .await
+    .map_err(Error::from)
 }
 
 fn metrics_behind() {

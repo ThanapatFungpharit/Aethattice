@@ -77,7 +77,7 @@ impl TenantState {
         }
     }
 
-    fn parse(s: &str) -> Result<Self, DbError> {
+    pub(crate) fn parse(s: &str) -> Result<Self, DbError> {
         match s {
             "active" => Ok(TenantState::Active),
             "suspended" => Ok(TenantState::Suspended),
@@ -104,7 +104,7 @@ impl UserStatus {
         }
     }
 
-    fn parse(s: &str) -> Result<Self, DbError> {
+    pub(crate) fn parse(s: &str) -> Result<Self, DbError> {
         match s {
             "invited" => Ok(UserStatus::Invited),
             "active" => Ok(UserStatus::Active),
@@ -129,7 +129,7 @@ impl UserKind {
         }
     }
 
-    fn parse(s: &str) -> Result<Self, DbError> {
+    pub(crate) fn parse(s: &str) -> Result<Self, DbError> {
         match s {
             "member" => Ok(UserKind::Member),
             "guest" => Ok(UserKind::Guest),
@@ -278,7 +278,7 @@ struct SetupLinkIssued<'a> {
 
 // ----- error helpers -----
 
-fn app(code: ErrorCode, detail: impl Into<String>) -> DbError {
+pub(crate) fn app(code: ErrorCode, detail: impl Into<String>) -> DbError {
     DbError::app(Error::new(code).with_detail(detail))
 }
 
@@ -308,13 +308,13 @@ fn complexity(detail: impl Into<String>) -> DbError {
     )
 }
 
-fn is_unique_violation(e: &DbError) -> bool {
+pub(crate) fn is_unique_violation(e: &DbError) -> bool {
     e.sqlstate().as_deref() == Some("23505")
 }
 
 /// Validate a display name (tenant, group or user display name): 1–200 characters, no control
 /// characters, no leading or trailing whitespace.
-fn valid_name(field: &str, s: &str) -> AdminResult<()> {
+pub fn valid_name(field: &str, s: &str) -> AdminResult<()> {
     let n = s.chars().count();
     if n == 0 || n > 200 || s.chars().any(char::is_control) || s.trim() != s {
         return Err(Error::new(ErrorCode::InvalidRequest)
@@ -336,7 +336,10 @@ fn ids<T>(r: Result<T, cs_common::id::IdError>) -> Result<T, DbError> {
 }
 
 /// Tenant must exist and be active. Takes a share lock so a concurrent state change waits.
-async fn require_active_tenant(tx: &mut DomainTx, tenant: TenantId) -> Result<(), DbError> {
+pub(crate) async fn require_active_tenant(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+) -> Result<(), DbError> {
     let state: Option<String> =
         sqlx::query_scalar("SELECT state FROM tenants WHERE tenant_id = $1 FOR SHARE")
             .bind(tenant.as_uuid())
@@ -350,7 +353,10 @@ async fn require_active_tenant(tx: &mut DomainTx, tenant: TenantId) -> Result<()
 }
 
 /// Serialize the tenant's membership writes (see module docs) and check the tenant is active.
-async fn lock_tenant_membership(tx: &mut DomainTx, tenant: TenantId) -> Result<(), DbError> {
+pub(crate) async fn lock_tenant_membership(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+) -> Result<(), DbError> {
     let state: Option<String> = sqlx::query_scalar(
         "UPDATE tenants SET group_epoch = group_epoch + 1 WHERE tenant_id = $1 RETURNING state",
     )
@@ -364,7 +370,7 @@ async fn lock_tenant_membership(tx: &mut DomainTx, tenant: TenantId) -> Result<(
     }
 }
 
-async fn group_version(
+pub(crate) async fn group_version(
     tx: &mut DomainTx,
     tenant: TenantId,
     group: GroupId,
@@ -622,6 +628,15 @@ impl IdentityAdmin {
         self
     }
 
+    pub(crate) fn pool(&self) -> &DomainPool {
+        &self.pool
+    }
+
+    /// Setup and invitation link lifetime (policy `setup_link_lifetime_secs`).
+    pub fn setup_link_lifetime_secs(&self) -> i64 {
+        self.setup_link_lifetime_secs
+    }
+
     pub fn group_limits(&self) -> GroupLimits {
         self.limits
     }
@@ -762,40 +777,7 @@ impl IdentityAdmin {
             .pool
             .transaction(move |tx| {
                 let name = name.clone();
-                Box::pin(async move {
-                    require_active_tenant(tx, tenant).await?;
-                    let group_id = GroupId::generate()?;
-                    sqlx::query(
-                        "INSERT INTO groups (tenant_id, group_id, name, membership_version) VALUES ($1, $2, $3, 1)",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(group_id.as_uuid())
-                    .bind(&name)
-                    .execute(tx.conn())
-                    .await?;
-                    Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: "identity.group.created",
-                            event_version: 1,
-                            partition_key: group_id.into_uuid(),
-                            payload: &GroupCreated {
-                                tenant_id: tenant,
-                                group_id,
-                                membership_version: 1,
-                                via: VIA_CLI,
-                            },
-                        },
-                    )
-                    .await?;
-                    Ok(GroupRecord {
-                        tenant_id: tenant,
-                        group_id,
-                        name,
-                        membership_version: 1,
-                    })
-                })
+                Box::pin(async move { create_group_in_tx(tx, tenant, name).await })
             })
             .await?;
         Ok(rec)
@@ -816,53 +798,7 @@ impl IdentityAdmin {
             .pool
             .transaction(move |tx| {
                 Box::pin(async move {
-                    lock_tenant_membership(tx, tenant).await?;
-                    let version = group_version(tx, tenant, group)
-                        .await?
-                        .ok_or_else(|| app(ErrorCode::NotFound, "group not found"))?;
-                    if expected_version.is_some_and(|e| e != version) {
-                        return Err(app(
-                            ErrorCode::PreconditionFailed,
-                            "group membership_version does not match",
-                        ));
-                    }
-                    let exists: Option<i32> = match member {
-                        Member::User(u) => {
-                            sqlx::query_scalar(
-                                "SELECT 1 FROM users WHERE tenant_id = $1 AND user_id = $2",
-                            )
-                            .bind(tenant.as_uuid())
-                            .bind(u.as_uuid())
-                            .fetch_optional(tx.conn())
-                            .await?
-                        }
-                        Member::Group(g) => group_version(tx, tenant, g).await?.map(|_| 1),
-                    };
-                    if exists.is_none() {
-                        return Err(app(ErrorCode::NotFound, "member not found"));
-                    }
-                    let already: Option<i32> = sqlx::query_scalar(
-                        "SELECT 1 FROM group_members WHERE tenant_id = $1 AND group_id = $2 AND member_id = $3",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(group.as_uuid())
-                    .bind(member.id())
-                    .fetch_optional(tx.conn())
-                    .await?;
-                    if already.is_some() {
-                        return Err(app(ErrorCode::Conflict, "already a direct member"));
-                    }
-                    check_closure(tx, tenant, group, member, limits).await?;
-                    sqlx::query(
-                        "INSERT INTO group_members (tenant_id, group_id, member_id, member_kind) VALUES ($1, $2, $3, $4)",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(group.as_uuid())
-                    .bind(member.id())
-                    .bind(member.kind())
-                    .execute(tx.conn())
-                    .await?;
-                    finish_membership_change(tx, tenant, group, member, version, "added").await
+                    add_member_in_tx(tx, tenant, group, member, expected_version, limits).await
                 })
             })
             .await?;
@@ -882,30 +818,7 @@ impl IdentityAdmin {
             .pool
             .transaction(move |tx| {
                 Box::pin(async move {
-                    lock_tenant_membership(tx, tenant).await?;
-                    let version = group_version(tx, tenant, group)
-                        .await?
-                        .ok_or_else(|| app(ErrorCode::NotFound, "group not found"))?;
-                    if expected_version.is_some_and(|e| e != version) {
-                        return Err(app(
-                            ErrorCode::PreconditionFailed,
-                            "group membership_version does not match",
-                        ));
-                    }
-                    let n = sqlx::query(
-                        "DELETE FROM group_members WHERE tenant_id = $1 AND group_id = $2 AND member_id = $3 AND member_kind = $4",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(group.as_uuid())
-                    .bind(member.id())
-                    .bind(member.kind())
-                    .execute(tx.conn())
-                    .await?
-                    .rows_affected();
-                    if n == 0 {
-                        return Err(app(ErrorCode::NotFound, "not a direct member"));
-                    }
-                    finish_membership_change(tx, tenant, group, member, version, "removed").await
+                    remove_member_in_tx(tx, tenant, group, member, expected_version).await
                 })
             })
             .await?;
@@ -1274,4 +1187,134 @@ impl From<AdminError> for Error {
     fn from(e: AdminError) -> Self {
         e.into_inner()
     }
+}
+
+/// The transaction of [`IdentityAdmin::create_group`] (name validated by the caller).
+pub async fn create_group_in_tx(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    name: String,
+) -> Result<GroupRecord, DbError> {
+    require_active_tenant(tx, tenant).await?;
+    let group_id = GroupId::generate()?;
+    sqlx::query(
+        "INSERT INTO groups (tenant_id, group_id, name, membership_version) VALUES ($1, $2, $3, 1)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(group_id.as_uuid())
+    .bind(&name)
+    .execute(tx.conn())
+    .await?;
+    Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: "identity.group.created",
+            event_version: 1,
+            partition_key: group_id.into_uuid(),
+            payload: &GroupCreated {
+                tenant_id: tenant,
+                group_id,
+                membership_version: 1,
+                via: VIA_CLI,
+            },
+        },
+    )
+    .await?;
+    Ok(GroupRecord {
+        tenant_id: tenant,
+        group_id,
+        name,
+        membership_version: 1,
+    })
+}
+
+/// The transaction of [`IdentityAdmin::add_member`].
+pub async fn add_member_in_tx(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    group: GroupId,
+    member: Member,
+    expected_version: Option<i64>,
+    limits: GroupLimits,
+) -> Result<MembershipChange, DbError> {
+    lock_tenant_membership(tx, tenant).await?;
+    let version = group_version(tx, tenant, group)
+        .await?
+        .ok_or_else(|| app(ErrorCode::NotFound, "group not found"))?;
+    if expected_version.is_some_and(|e| e != version) {
+        return Err(app(
+            ErrorCode::PreconditionFailed,
+            "group membership_version does not match",
+        ));
+    }
+    let exists: Option<i32> = match member {
+        Member::User(u) => {
+            sqlx::query_scalar("SELECT 1 FROM users WHERE tenant_id = $1 AND user_id = $2")
+                .bind(tenant.as_uuid())
+                .bind(u.as_uuid())
+                .fetch_optional(tx.conn())
+                .await?
+        }
+        Member::Group(g) => group_version(tx, tenant, g).await?.map(|_| 1),
+    };
+    if exists.is_none() {
+        return Err(app(ErrorCode::NotFound, "member not found"));
+    }
+    let already: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM group_members WHERE tenant_id = $1 AND group_id = $2 AND member_id = $3",
+    )
+    .bind(tenant.as_uuid())
+    .bind(group.as_uuid())
+    .bind(member.id())
+    .fetch_optional(tx.conn())
+    .await?;
+    if already.is_some() {
+        return Err(app(ErrorCode::Conflict, "already a direct member"));
+    }
+    check_closure(tx, tenant, group, member, limits).await?;
+    sqlx::query(
+        "INSERT INTO group_members (tenant_id, group_id, member_id, member_kind) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(group.as_uuid())
+    .bind(member.id())
+    .bind(member.kind())
+    .execute(tx.conn())
+    .await?;
+    finish_membership_change(tx, tenant, group, member, version, "added").await
+}
+
+/// The transaction of [`IdentityAdmin::remove_member`].
+pub async fn remove_member_in_tx(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    group: GroupId,
+    member: Member,
+    expected_version: Option<i64>,
+) -> Result<MembershipChange, DbError> {
+    lock_tenant_membership(tx, tenant).await?;
+    let version = group_version(tx, tenant, group)
+        .await?
+        .ok_or_else(|| app(ErrorCode::NotFound, "group not found"))?;
+    if expected_version.is_some_and(|e| e != version) {
+        return Err(app(
+            ErrorCode::PreconditionFailed,
+            "group membership_version does not match",
+        ));
+    }
+    let n = sqlx::query(
+        "DELETE FROM group_members WHERE tenant_id = $1 AND group_id = $2 AND member_id = $3 AND member_kind = $4",
+    )
+    .bind(tenant.as_uuid())
+    .bind(group.as_uuid())
+    .bind(member.id())
+    .bind(member.kind())
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(app(ErrorCode::NotFound, "not a direct member"));
+    }
+    finish_membership_change(tx, tenant, group, member, version, "removed").await
 }

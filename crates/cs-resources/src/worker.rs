@@ -4,7 +4,7 @@
 //!
 //! - **authz** registry events (deployment-level, nil tenant): `authz.type.registered` → the
 //!   `type_mirror` row ([`TypeMirror::apply`], ordered by `source_version`);
-//!   `authz.schema.registered` has no effect here.
+//!   `authz.schema.registered` → the `role_mirror` rows of the type (slice B4b, §8.1).
 //! - **identity** events per (tenant, partition): `identity.tenant.created` → the tenant's
 //!   `core.tenant` resource (idempotent per tenant); `identity.user.created` (members) → the
 //!   user's personal space (idempotent per (tenant, user, kind = personal)); and
@@ -100,6 +100,16 @@ struct UserCreated {
 #[derive(Deserialize)]
 struct SetupLinkCompleted {
     user_id: UserId,
+    #[serde(default)]
+    purpose: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SchemaRegistered {
+    schema_id: Uuid,
+    version: i32,
+    type_name: String,
+    roles: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +135,7 @@ enum Effect {
     PersonalSpace(TenantId, UserId),
     TenantAdmin(TenantId, UserId),
     Type(TypeInfo),
+    Roles(SchemaRegistered),
     None,
 }
 
@@ -167,6 +178,7 @@ fn classify(source: &str, tenant: Uuid, r: &OutboxRecord) -> Result<Effect, Stri
         (SOURCE_AUTHZ, "authz.type.registered") => {
             Ok(Effect::Type(type_info(dec::<TypeRegistered>(r)?)?))
         }
+        (SOURCE_AUTHZ, "authz.schema.registered") => Ok(Effect::Roles(dec(r)?)),
         (SOURCE_IDENTITY, "identity.tenant.created") => {
             let p: TenantCreated = dec(r)?;
             if p.tenant_id.into_uuid() != tenant {
@@ -184,7 +196,11 @@ fn classify(source: &str, tenant: Uuid, r: &OutboxRecord) -> Result<Effect, Stri
         }
         (SOURCE_IDENTITY, "identity.setup_link.completed") => {
             let p: SetupLinkCompleted = dec(r)?;
-            Ok(Effect::TenantAdmin(tid()?, p.user_id))
+            // Only the first-administrator setup grants `admin` (§11.1).
+            match p.purpose.as_deref() {
+                None | Some("first_admin") => Ok(Effect::TenantAdmin(tid()?, p.user_id)),
+                Some(_) => Ok(Effect::None),
+            }
         }
         _ => Ok(Effect::None),
     }
@@ -280,6 +296,16 @@ impl ResourcesWorker {
             Effect::PersonalSpace(t, u) => self.ensure_personal_space(t, u).await,
             Effect::TenantAdmin(t, u) => self.ensure_tenant_admin(t, u).await,
             Effect::Type(info) => TypeMirror::apply(self.svc.pool(), &info).await,
+            Effect::Roles(s) => {
+                crate::sharing::RoleMirror::apply(
+                    self.svc.pool(),
+                    &s.type_name,
+                    s.schema_id,
+                    s.version,
+                    &s.roles,
+                )
+                .await
+            }
             Effect::None => Ok(()),
         }
     }
@@ -440,7 +466,8 @@ impl ResourcesWorker {
     /// Bootstrap the type mirror from one authz snapshot (registry rows and outbox heads).
     pub async fn backfill_types(&self) -> Result<(), ResourceError> {
         type Row = (String, bool, Vec<String>, bool, String, i64, Vec<u8>);
-        let (heads, rows): (HashMap<i32, i64>, Vec<Row>) = self
+        type RoleRow = (String, Uuid, i32, String, Vec<String>);
+        let (heads, rows, roles): (HashMap<i32, i64>, Vec<Row>, Vec<RoleRow>) = self
             .authz
             .evaluation_snapshot(|tx| {
                 Box::pin(async move {
@@ -451,7 +478,13 @@ impl ResourcesWorker {
                     )
                     .fetch_all(tx.conn())
                     .await?;
-                    Ok((heads, rows))
+                    let roles: Vec<RoleRow> = sqlx::query_as(
+                        "SELECT t.type_name, m.schema_id, m.version, m.role, m.relations FROM role_mappings m \
+                         JOIN resource_types t ON t.schema_id = m.schema_id AND t.schema_version = m.version",
+                    )
+                    .fetch_all(tx.conn())
+                    .await?;
+                    Ok((heads, rows, roles))
                 })
             })
             .await
@@ -470,6 +503,17 @@ impl ResourcesWorker {
                 relations: schema.relations.into_keys().collect(),
             };
             TypeMirror::apply(self.svc.pool(), &info).await?;
+        }
+        let mut by_type: BTreeMap<(String, Uuid, i32), BTreeMap<String, Vec<String>>> =
+            BTreeMap::new();
+        for (ty, sid, ver, role, rels) in roles {
+            by_type
+                .entry((ty, sid, ver))
+                .or_default()
+                .insert(role, rels);
+        }
+        for ((ty, sid, ver), m) in by_type {
+            crate::sharing::RoleMirror::apply(self.svc.pool(), &ty, sid, ver, &m).await?;
         }
         self.init_positions(SOURCE_AUTHZ, Uuid::nil(), heads).await
     }

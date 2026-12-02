@@ -258,6 +258,13 @@ const IDENTITY_NO_EFFECT: &[&str] = &[
     "identity.recovery.granted",
     "identity.recovery.cancelled",
     "identity.recovery.completed",
+    // M2 slice B4b (admin API, invitations): no authorization effect.
+    "identity.group.renamed",
+    "identity.group.deleted",
+    "identity.invitation.issued",
+    "identity.guest.invited",
+    "identity.guest.share_abandoned",
+    "identity.invitation.deferred",
 ];
 
 fn classify_resources(r: &OutboxRecord) -> Result<Event, String> {
@@ -341,6 +348,12 @@ fn classify_resources(r: &OutboxRecord) -> Result<Event, String> {
             })
         }
         "journal.routing_changed" => {
+            version(r, &[1])?;
+            Ok(Event::NoEffect)
+        }
+        // M2 §12 [OP-7]: audit record of an admin ownership transfer (M4 consumes it); the
+        // tuple change travels in the same transaction's `resource.acl_changed`.
+        "admin.space.owner_transferred" => {
             version(r, &[1])?;
             Ok(Event::NoEffect)
         }

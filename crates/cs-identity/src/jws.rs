@@ -50,6 +50,10 @@ pub struct AccessClaims {
     /// (rev 11) `"mfa_enrolment"` on an enrolment-only session; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scp: Option<String>,
+    /// (M1 rev 17, M2 §17 (a)) The authorization epoch at issuance, the erratum C14 pair
+    /// `[deployment, tenant]`. The ADS uses it as a minimum epoch (§6.2 step 1 (c)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub av: Option<[u64; 2]>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

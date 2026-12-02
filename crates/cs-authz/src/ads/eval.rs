@@ -243,6 +243,11 @@ pub(crate) struct Eval<'t> {
     /// Target and every ancestor walked through `parent->`, in walk order.
     pub walked: BTreeMap<usize, (Uuid, ResRow)>,
     walked_ids: HashSet<Uuid>,
+    /// Rev 12 (1): the purge root, evaluated with lifecycle visibility ignored (only by the
+    /// purge executor's per-batch re-authorization, [`super::Ads::check_purge_root`]).
+    pub lifecycle_exempt: Option<Uuid>,
+    /// §8.1 `would_lock_out`: evaluate as if this resource had `inherit = false`.
+    pub assume_no_inherit: Option<Uuid>,
 }
 
 impl<'t> Eval<'t> {
@@ -267,6 +272,8 @@ impl<'t> Eval<'t> {
             in_progress: HashSet::new(),
             walked: BTreeMap::new(),
             walked_ids: HashSet::new(),
+            lifecycle_exempt: None,
+            assume_no_inherit: None,
         }
     }
 
@@ -356,7 +363,9 @@ impl<'t> Eval<'t> {
             return Ok(None);
         };
         // Only live resources take part (trashed ones still answer for resource_trashed, D.2).
-        if row.state != "active" && row.state != "trashed" {
+        // The purge root alone is exempt for the purge executor (rev 12 (1)): authorization
+        // only; lifecycle and lock checks stay in the purge transaction.
+        if row.state != "active" && row.state != "trashed" && self.lifecycle_exempt != Some(id) {
             return Ok(None);
         }
         if walk {
@@ -395,7 +404,9 @@ impl<'t> Eval<'t> {
                 Term::Parent(p) => {
                     // Inheritance stops at the first inherit = false and at the space root.
                     match (row.inherit, row.parent_id) {
-                        (true, Some(parent)) => self.eval(parent, p, depth + 1, walk).await?,
+                        (true, Some(parent)) if self.assume_no_inherit != Some(id) => {
+                            self.eval(parent, p, depth + 1, walk).await?
+                        }
                         _ => None,
                     }
                 }
@@ -498,6 +509,11 @@ impl<'t> Eval<'t> {
         Ok(rows)
     }
 
+    /// Whether the principal's subjects hold `rel` directly on `id` (no subject sets).
+    pub async fn relation_direct(&mut self, id: Uuid, rel: &str) -> Result<bool, DbError> {
+        Ok(self.relation(id, rel, 0).await?.is_some())
+    }
+
     /// Whether any subject of the principal has a (live) tuple on `id`; used by lookup.
     pub async fn has_direct_tuple(&mut self, id: Uuid) -> Result<bool, DbError> {
         let s = self.subjects;
@@ -520,6 +536,56 @@ impl<'t> Eval<'t> {
     }
 }
 
+/// §8.1 `role_above_own`: whether the principal holds one of `relations` directly (its
+/// user, groups or link subject) on `resource` or on an ancestor reached through inheritance
+/// (up to the first `inherit = false` or the space root, depth ≤ 256).
+pub(crate) async fn holds_on_chain(
+    tx: &mut DomainTx,
+    st: &StateSnapshot,
+    principal: &Principal,
+    resource: ResourceId,
+    relations: &[String],
+    schemas: &SchemaCache,
+    max_rows: u32,
+) -> Result<bool, DbError> {
+    let tenant = *st.tenant.as_uuid();
+    let mut budget = Budget::new(max_rows);
+    let subjects = match resolve_principal(tx, tenant, principal, &mut budget).await? {
+        PrincipalState::Denied => return Ok(false),
+        PrincipalState::Active(s) => s,
+    };
+    let mut ev = Eval::new(
+        tx,
+        tenant,
+        &subjects,
+        st.members_create_shared_spaces,
+        budget,
+        schemas,
+    );
+    let mut id = *resource.as_uuid();
+    for _ in 0..=MAX_DEPTH {
+        let Some(row) = ev.resource(id).await? else {
+            return Ok(false);
+        };
+        if row.state != "active" && row.state != "trashed" {
+            return Ok(false);
+        }
+        let Some((_, schema)) = ev.schema(&row.type_name).await? else {
+            return Ok(false);
+        };
+        for r in relations {
+            if schema.relations.contains_key(r) && ev.relation_direct(id, r).await? {
+                return Ok(true);
+            }
+        }
+        match (row.inherit, row.parent_id) {
+            (true, Some(p)) => id = p,
+            _ => return Ok(false),
+        }
+    }
+    Err(complexity())
+}
+
 /// Run one full check on an open snapshot (state already read and satisfied).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_in_tx(
@@ -531,6 +597,64 @@ pub(crate) async fn check_in_tx(
     schemas: &SchemaCache,
     max_rows: u32,
     cache_ttl_ms: i64,
+) -> Result<Decision, DbError> {
+    check_in_tx_opts(
+        tx,
+        st,
+        principal,
+        resource,
+        permission,
+        schemas,
+        max_rows,
+        cache_ttl_ms,
+        false,
+    )
+    .await
+}
+
+/// [`check_in_tx`]; `exempt_target`: evaluate the target with lifecycle visibility ignored
+/// (rev 12 (1), purge executor only).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_in_tx_opts(
+    tx: &mut DomainTx,
+    st: &StateSnapshot,
+    principal: &Principal,
+    resource: ResourceId,
+    permission: &str,
+    schemas: &SchemaCache,
+    max_rows: u32,
+    cache_ttl_ms: i64,
+    exempt_target: bool,
+) -> Result<Decision, DbError> {
+    check_in_tx_full(
+        tx,
+        st,
+        principal,
+        resource,
+        permission,
+        schemas,
+        max_rows,
+        cache_ttl_ms,
+        exempt_target,
+        false,
+    )
+    .await
+}
+
+/// [`check_in_tx_opts`]; `no_inherit_target`: evaluate as if the target had `inherit =
+/// false` (§8.1 `would_lock_out`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_in_tx_full(
+    tx: &mut DomainTx,
+    st: &StateSnapshot,
+    principal: &Principal,
+    resource: ResourceId,
+    permission: &str,
+    schemas: &SchemaCache,
+    max_rows: u32,
+    cache_ttl_ms: i64,
+    exempt_target: bool,
+    no_inherit_target: bool,
 ) -> Result<Decision, DbError> {
     let tenant = *st.tenant.as_uuid();
     let mut budget = Budget::new(max_rows);
@@ -553,6 +677,12 @@ pub(crate) async fn check_in_tx(
         budget,
         schemas,
     );
+    if exempt_target {
+        ev.lifecycle_exempt = Some(*resource.as_uuid());
+    }
+    if no_inherit_target {
+        ev.assume_no_inherit = Some(*resource.as_uuid());
+    }
     let grant = ev
         .eval(*resource.as_uuid(), permission.to_owned(), 0, true)
         .await?;

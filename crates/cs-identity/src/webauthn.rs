@@ -610,7 +610,11 @@ impl AuthService {
         }
         let kid = self.signing_kid().await?;
         let kid_enc = kid.clone();
-        let (hash, source, policy) = (parsed.hash, source.to_owned(), self.policy);
+        let (hash, source, policy) = (
+            parsed.hash,
+            source.to_owned(),
+            self.issue_policy(tenant).await,
+        );
         let ua = user_agent.map(str::to_owned);
         let ran = crate::idem::run(
             &self.pool,
@@ -840,7 +844,11 @@ impl AuthService {
         }
         let kid = self.signing_kid().await?;
         let kid_enc = kid.clone();
-        let (hash, source, policy) = (parsed.hash, source.to_owned(), self.policy);
+        let (hash, source, policy) = (
+            parsed.hash,
+            source.to_owned(),
+            self.issue_policy(tenant).await,
+        );
         let ua = user_agent.map(str::to_owned);
         let ran = crate::idem::run(
             &self.pool,

@@ -6,7 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+argon2 = { workspace = true, features = ["password-hash", "std"] }
+async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 blake3.workspace = true
 cs-api.workspace = true
 cs-authz.workspace = true
@@ -19,6 +22,7 @@ cs-resources.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -32,6 +36,7 @@ serde.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 tower.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

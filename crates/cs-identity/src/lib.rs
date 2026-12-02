@@ -37,8 +37,11 @@ pub mod dpop;
 pub mod events;
 pub mod http;
 pub mod idem;
+pub mod invitations;
 pub mod jws;
 pub mod keys;
+pub mod link_token;
+pub mod manage;
 pub mod me;
 pub mod mfa;
 pub mod notify;
@@ -46,6 +49,7 @@ pub mod ratelimit;
 pub mod recovery;
 pub use cs_identity_wire::login;
 pub mod session;
+pub mod tenant_policy;
 pub mod token;
 pub mod webauthn;
 pub mod wire;
@@ -75,6 +79,10 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
         (
             "0104_idempotency_secret_expiry.expand.sql",
             include_str!("../migrations/identity/0104_idempotency_secret_expiry.expand.sql"),
+        ),
+        (
+            "0105_directory_invitations.expand.sql",
+            include_str!("../migrations/identity/0105_directory_invitations.expand.sql"),
         ),
     ])
 }

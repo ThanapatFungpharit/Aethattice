@@ -483,7 +483,7 @@ pub(crate) async fn schedule(tx: &mut DomainTx, r: &Resource) -> Result<(), DbEr
 
 /// Lock the target `FOR UPDATE`, validate the fence, and apply D.3-1 steps 1–2.
 /// `allow_trashed`: restore and purge operate on trashed resources.
-async fn lock_target(
+pub(crate) async fn lock_target(
     tx: &mut DomainTx,
     tenant: TenantId,
     id: ResourceId,

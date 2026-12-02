@@ -21,6 +21,7 @@ pub mod policy;
 pub mod purge;
 pub mod routing;
 pub mod service;
+pub mod sharing;
 pub mod split;
 pub mod types;
 pub mod worker;
@@ -46,6 +47,10 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
         (
             "0101_resources_bootstrap.expand.sql",
             include_str!("../migrations/resources/0101_resources_bootstrap.expand.sql"),
+        ),
+        (
+            "0102_resources_sharing.expand.sql",
+            include_str!("../migrations/resources/0102_resources_sharing.expand.sql"),
         ),
     ])
 }

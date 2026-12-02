@@ -121,6 +121,29 @@ impl ResourcesPolicy {
         Ok(())
     }
 
+    /// Values from the deployment `[policy]` table (validated there against the same C13
+    /// ranges, M2 contract §15).
+    pub fn from_policy(p: &cs_common::config::Policy) -> Self {
+        use cs_common::config::PolicyKey as K;
+        let u32_ = |k: K, d: u32| u32::try_from(p.get(k)).unwrap_or(d);
+        let ms = |k: K, d: u64| Duration::from_millis(u64::try_from(p.get(k)).unwrap_or(d));
+        Self {
+            journal_shards: u32_(K::JournalShards, 64),
+            paused_shard_wait: ms(K::PausedShardWriteWaitMs, 2000),
+            trash_retention_days: u32_(K::TrashRetentionDays, 30),
+            allow_cross_space_moves: p.get(K::AllowCrossSpaceMoves) == 1,
+            allow_explicit_purge: p.get(K::AllowExplicitPurge) == 1,
+            write_auth_max_age: ms(K::WriteAuthMaxAgeMs, 2000),
+            listing_bucket_threshold: u64::try_from(p.get(K::ListingBucketThreshold))
+                .unwrap_or(100_000),
+            listing_buckets: u32_(K::ListingBuckets, 64),
+            listing_cursor_ttl: Duration::from_secs(
+                u64::try_from(p.get(K::ListingCursorTtlSecs)).unwrap_or(3600),
+            ),
+            shard_mutation_budget: u32_(K::ShardMutationBudgetPerSec, 2000),
+        }
+    }
+
     /// Validated constructor.
     pub fn new(p: ResourcesPolicy) -> Result<Self, PolicyRangeError> {
         p.validate()?;
@@ -131,6 +154,14 @@ impl ResourcesPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_table_defaults_match() {
+        assert_eq!(
+            ResourcesPolicy::from_policy(&cs_common::config::Policy::default()),
+            ResourcesPolicy::default()
+        );
+    }
 
     #[test]
     fn defaults_are_in_range_and_bounds_enforced() {

@@ -564,6 +564,647 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Operation'}
         default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources/{id}/shares:
+    get:
+      summary: "List shares (`share`: all; `view` only: the caller's own grant; \u00a78.1). Includes `inherit`."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN of the caller's tenant; another tenant's URN is `not_found`."}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "not_found", "permission_denied", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SharesPage'}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      summary: "Share with a user, group or email address (`share`; role \u2264 own role; \u00a78.1, \u00a78.2). Email subjects answer one uniform shape [R14]; non-members go through the guest-share saga; the invitation is never returned [R1]."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN of the caller's tenant; another tenant's URN is `not_found`."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateShare'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "external_sharing_disabled", "group_complexity_limit", "idempotency_key_required", "invalid", "projection_behind", "projection_rebuilding", "revocation_stale", "role_above_own"]
+      responses:
+        '201':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShareOrEmailShare'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources/{id}/shares/{share_id}:
+    patch:
+      summary: "Change a share's role or expiry (`share`; `share.updated`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN of the caller's tenant; another tenant's URN is `not_found`."}
+        - {"name": "share_id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateShare'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale", "role_above_own"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Share'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      summary: "Revoke a share (`share`; `share.revoked`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN of the caller's tenant; another tenant's URN is `not_found`."}
+        - {"name": "share_id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Share'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources/{id}/shares/{share_id}:resend-invite:
+    post:
+      summary: "Mint a new invitation for the share's invited guest and send it through the notifier; the previous one is invalidated; never returned [R1] (`share`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN of the caller's tenant; another tenant's URN is `not_found`."}
+        - {"name": "share_id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '202':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InviteSent'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources/{id}/inheritance:
+    put:
+      summary: "Break or restore inheritance (`share`, and the caller keeps `share`: else `conflict` `would_lock_out`; \u00a78.1)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN of the caller's tenant; another tenant's URN is `not_found`."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Inheritance'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale", "would_lock_out"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Resource'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources/{id}/links:
+    get:
+      summary: "List active link shares (`share`). Tokens are never listed."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN of the caller's tenant; another tenant's URN is `not_found`."}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "not_found", "permission_denied", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LinksPage'}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      summary: "Create a link share (`share`, policy `link_sharing`, roles Viewer/Commenter/Editor; \u00a78.3). The `ls1.` token is in this response only (a replay answers `token: null`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN of the caller's tenant; another tenant's URN is `not_found`."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateLink'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "invalid", "link_sharing_disabled", "projection_behind", "projection_rebuilding", "revocation_stale", "role_above_own"]
+      responses:
+        '201':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Link'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/resources/{id}/links/{link_id}:
+    patch:
+      summary: "Change a link's role, audience, password or expiry (`share`; `link_share.updated`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN of the caller's tenant; another tenant's URN is `not_found`."}
+        - {"name": "link_id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateLink'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "invalid", "link_sharing_disabled", "projection_behind", "projection_rebuilding", "revocation_stale", "role_above_own"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Link'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      summary: "Revoke a link (`share`; `link_share.revoked`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Resource ID (UUIDv7) or URN of the caller's tenant; another tenant's URN is `not_found`."}
+        - {"name": "link_id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Link'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/links/resolve:
+    post:
+      summary: "Resolve a link token (public). Unknown, revoked, expired, suspended and wrong-password links answer the same `not_found` with equal timing; tenant-audience links need the caller's access token of the same tenant (\u00a78.3). Returns a `link+jwt` token."
+      x-cs-milestone: M2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveLink'}
+      x-cs-codes: ["internal", "invalid_request", "not_found", "rate_limited", "unavailable", "unsupported_media_type"]
+      x-cs-error-details: []
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LinkToken'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/directory/users:
+    get:
+      summary: "Directory users (`read_directory` on `core.tenant`; guests: filtered, \u00a710). `query` = prefix of display name or login."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "query", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Prefix."}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "not_found", "permission_denied", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DirectoryUsersPage'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/directory/users/{id}:
+    get:
+      summary: "One directory user (\u00a710)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "not_found", "permission_denied", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DirectoryUser'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/directory/groups:
+    get:
+      summary: "Directory groups (\u00a710)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "query", "in": "path", "required": true, "schema": {"type": "string"}, "description": "Prefix."}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "not_found", "permission_denied", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DirectoryGroupsPage'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/users:
+    get:
+      summary: "List users (`audit`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "permission_denied", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminUsersPage'}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      summary: "Create an invited member; the invitation goes through the notifier, never in the response (`administer`, step-up)."
+      x-cs-milestone: M2
+      parameters:
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/InviteUser'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "invalid", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '201':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InviteSent'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/users/{id}:
+    get:
+      summary: "Get a user (`audit`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "not_found", "permission_denied", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminUser'}
+        default: {$ref: '#/components/responses/Problem'}
+    patch:
+      summary: "Update a user's profile (`administer`, step-up; optional If-Match = version)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IfMatch"}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Profile'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "invalid", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminUser'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/users/{id}:disable:
+    post:
+      summary: "Disable a user and revoke every session (`administer`, step-up; `identity.user.disabled`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminUser'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/users/{id}:enable:
+    post:
+      summary: "Enable a user (`administer`, step-up; `identity.user.enabled`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminUser'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/groups:
+    get:
+      summary: "List groups (`audit`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "permission_denied", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminGroupsPage'}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      summary: "Create a group (`administer`, step-up)."
+      x-cs-milestone: M2
+      parameters:
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GroupName'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "invalid", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '201':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminGroup'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/groups/{id}:
+    patch:
+      summary: "Rename a group (`administer`, step-up)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GroupName'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "invalid", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminGroup'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      summary: "Delete an empty group that belongs to no group (`administer`, step-up)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Deleted'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/groups/{id}/members:
+    post:
+      summary: "Add a direct member (`administer`, step-up; cycle and limits, M1 \u00a76.1)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GroupMember'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "group_cycle", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Membership'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/groups/{id}/members/{member}:
+    delete:
+      summary: "Remove a direct member (`?kind=user|group`, default user; `administer`, step-up)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"name": "member", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Membership'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/roles:
+    get:
+      summary: "Tenant roles: direct subjects of admin, auditor, support (`audit`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "permission_denied", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TenantRoles'}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      summary: "Grant a tenant role (`administer`, step-up; tuple on `core.tenant`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GrantRole'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RoleChange'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/roles/{role}/{subject}:
+    delete:
+      summary: "Revoke a tenant role; `subject` = `user:<id>` / `group:<id>`. The last direct admin that is an active user cannot be revoked (`conflict` `last_admin`, [R21])."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "role", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"name": "subject", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "last_admin", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RoleChange'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/spaces:
+    get:
+      summary: "All spaces, names only (`audit`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "permission_denied", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminSpacesPage'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/spaces/{id}:transfer-ownership:
+    post:
+      summary: "Transfer a space's ownership, only when the owner is disabled or removed [OP-7] (`administer`, step-up; `admin.space.owner_transferred`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "ID (UUIDv7)."}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TransferOwnership'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Resource'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/share-approvals:
+    get:
+      summary: "Pending-approval shares (`administer`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "permission_denied", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SharesPage'}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      summary: "Approve (tuples, `share.approved`, invitation sent) or reject (`share.rejected`) a pending share (`administer`, step-up)."
+      x-cs-milestone: M2
+      parameters:
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ApprovalDecision'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Share'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v2/admin/policies:
+    get:
+      summary: "Tenant policies (`administer`)."
+      x-cs-milestone: M2
+      parameters:
+        - {"$ref": "#/components/parameters/Consistency"}
+      x-cs-codes: ["internal", "invalid_request", "permission_denied", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "projection_behind", "projection_rebuilding", "revocation_stale"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TenantPolicy'}
+        default: {$ref: '#/components/responses/Problem'}
+    patch:
+      summary: "Update tenant policies within their C13 ranges (`administer`, step-up; `identity.tenant.policy_changed`; optional If-Match = version)."
+      x-cs-milestone: M2
+      parameters:
+        - {"$ref": "#/components/parameters/IfMatch"}
+        - {"$ref": "#/components/parameters/IdempotencyKey"}
+        - {"$ref": "#/components/parameters/Consistency"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PolicyPatch'}
+      x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "not_found", "permission_denied", "precondition_failed", "unauthenticated", "unavailable"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "group_complexity_limit", "idempotency_key_required", "policy_out_of_range", "projection_behind", "projection_rebuilding", "revocation_stale", "step_up_required"]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TenantPolicy'}
+        default: {$ref: '#/components/responses/Problem'}
 components:
   securitySchemes:
     bearer:
@@ -740,3 +1381,251 @@ components:
       properties:
         items: {type: array, items: {$ref: '#/components/schemas/Resource'}}
         next_cursor: {type: [string, "null"]}
+    Share:
+      type: object
+      properties:
+        share_id: {type: string, format: uuid}
+        resource_id: {type: string, format: uuid}
+        role: {type: string, enum: [viewer, commenter, editor, manager, owner]}
+        subject: {type: object, properties: {kind: {type: string, enum: [user, group]}, id: {type: string, format: uuid}}}
+        state: {type: string, enum: [active, pending_approval, revoked, expired]}
+        sharer_id: {type: string, format: uuid}
+        message: {type: [string, "null"]}
+        expires_at_us: {type: [integer, "null"]}
+        created_at_us: {type: integer}
+        consistency_token: {type: string}
+    EmailShare:
+      type: object
+      description: The one shape of every share-to-email answer [R14]; never names a user, never carries an invitation link [R1].
+      properties:
+        share_id: {type: string, format: uuid}
+        subject: {type: object, properties: {email: {type: string}}}
+        role: {type: string}
+        state: {type: string, enum: [active, pending_approval, rejected]}
+        invite: {type: string, enum: [sent, pending_approval, none]}
+        consistency_token: {type: string}
+    ShareOrEmailShare:
+      oneOf: [{$ref: '#/components/schemas/Share'}, {$ref: '#/components/schemas/EmailShare'}]
+    SharesPage:
+      type: object
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/Share'}}
+        inherit: {type: boolean}
+        next_cursor: {type: [string, "null"]}
+    CreateShare:
+      type: object
+      additionalProperties: false
+      required: [subject, role]
+      properties:
+        subject: {type: object, description: "Exactly one of user, group, email.", properties: {user: {type: string}, group: {type: string}, email: {type: string}}}
+        role: {type: string, enum: [Viewer, Commenter, Editor, Manager, Owner]}
+        message: {type: string, maxLength: 1024}
+        expires_at_us: {type: integer}
+    UpdateShare:
+      type: object
+      additionalProperties: false
+      properties:
+        role: {type: string}
+        expires_at_us: {type: [integer, "null"]}
+    InviteSent:
+      type: object
+      properties:
+        share_id: {type: string}
+        id: {type: string}
+        invite: {const: sent}
+    Inheritance:
+      type: object
+      additionalProperties: false
+      required: [inherit]
+      properties:
+        inherit: {type: boolean}
+    Link:
+      type: object
+      properties:
+        link_share_id: {type: string, format: uuid}
+        resource_id: {type: string, format: uuid}
+        role: {type: string, enum: [viewer, commenter, editor]}
+        audience: {type: string, enum: [tenant, anyone]}
+        password_protected: {type: boolean}
+        expires_at_us: {type: [integer, "null"]}
+        state: {type: string, enum: [active, revoked, expired]}
+        version: {type: integer}
+        created_at_us: {type: integer}
+        token: {type: [string, "null"], description: "`ls1.` token: only in the creating response. A replayed create (same Idempotency-Key) returns `token: null`; a client that lost the original response revokes the link and creates a new one (contract rev 14)."}
+        consistency_token: {type: string}
+    LinksPage:
+      type: object
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/Link'}}
+    CreateLink:
+      type: object
+      additionalProperties: false
+      required: [role]
+      properties:
+        role: {type: string, enum: [Viewer, Commenter, Editor]}
+        audience: {type: string, enum: [tenant, anyone], default: tenant}
+        password: {type: string, minLength: 8, maxLength: 256}
+        expires_at_us: {type: integer}
+    UpdateLink:
+      type: object
+      additionalProperties: false
+      properties:
+        role: {type: string}
+        audience: {type: string, enum: [tenant, anyone]}
+        password: {type: [string, "null"]}
+        expires_at_us: {type: [integer, "null"]}
+    ResolveLink:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token: {type: string}
+        password: {type: string}
+    LinkToken:
+      type: object
+      properties:
+        link_token: {type: string, description: "`typ: link+jwt`, key `link-token`, ≤ 600 s."}
+        token_type: {const: Bearer}
+        expires_in: {type: integer}
+        resource_id: {type: string, format: uuid}
+        role: {type: string}
+    DirectoryUser:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        display_name: {type: [string, "null"]}
+        photo: {type: "null"}
+        title: {type: [string, "null"]}
+        department: {type: [string, "null"]}
+        manager_id: {type: [string, "null"]}
+    DirectoryUsersPage:
+      type: object
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/DirectoryUser'}}
+        next_cursor: {type: [string, "null"]}
+    DirectoryGroupsPage:
+      type: object
+      properties:
+        items: {type: array, items: {type: object, properties: {id: {type: string}, name: {type: string}}}}
+        next_cursor: {type: [string, "null"]}
+    AdminUser:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        login: {type: string}
+        status: {type: string, enum: [invited, active, disabled]}
+        kind: {type: string, enum: [member, guest]}
+        display_name: {type: [string, "null"]}
+        title: {type: [string, "null"]}
+        department: {type: [string, "null"]}
+        manager_id: {type: [string, "null"]}
+        version: {type: integer}
+        consistency_token: {type: string}
+    AdminUsersPage:
+      type: object
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/AdminUser'}}
+        next_cursor: {type: [string, "null"]}
+    InviteUser:
+      type: object
+      additionalProperties: false
+      required: [email]
+      properties:
+        email: {type: string}
+        display_name: {type: string}
+    Profile:
+      type: object
+      additionalProperties: false
+      properties:
+        display_name: {type: [string, "null"]}
+        title: {type: [string, "null"]}
+        department: {type: [string, "null"]}
+        manager_id: {type: [string, "null"]}
+    AdminGroup:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        membership_version: {type: integer}
+    AdminGroupsPage:
+      type: object
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/AdminGroup'}}
+        next_cursor: {type: [string, "null"]}
+    GroupName:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {type: string}
+    GroupMember:
+      type: object
+      additionalProperties: false
+      description: Exactly one of user, group.
+      properties:
+        user: {type: string}
+        group: {type: string}
+    Membership:
+      type: object
+      properties:
+        group_id: {type: string}
+        member_id: {type: string}
+        member_kind: {type: string}
+        membership_version: {type: integer}
+    Deleted:
+      type: object
+      properties:
+        id: {type: string}
+        state: {const: deleted}
+    TenantRoles:
+      type: object
+      properties:
+        admin: {type: array, items: {type: string}}
+        auditor: {type: array, items: {type: string}}
+        support: {type: array, items: {type: string}}
+    GrantRole:
+      type: object
+      additionalProperties: false
+      required: [role, subject]
+      properties:
+        role: {type: string, enum: [admin, auditor, support]}
+        subject: {type: string, description: "`user:<id>` or `group:<id>`."}
+    RoleChange:
+      type: object
+      properties:
+        tenant_resource_acl_version: {type: integer}
+        consistency_token: {type: string}
+    AdminSpacesPage:
+      type: object
+      properties:
+        items: {type: array, items: {type: object, properties: {id: {type: string}, name: {type: string}, space_kind: {type: [string, "null"]}, owner_id: {type: [string, "null"]}, state: {type: string}}}}
+        next_cursor: {type: [string, "null"]}
+    TransferOwnership:
+      type: object
+      additionalProperties: false
+      required: [new_owner]
+      properties:
+        new_owner: {type: string, format: uuid}
+    ApprovalDecision:
+      type: object
+      additionalProperties: false
+      required: [share_id, decision]
+      properties:
+        share_id: {type: string, format: uuid}
+        decision: {type: string, enum: [approve, reject]}
+    TenantPolicy:
+      type: object
+      properties:
+        version: {type: integer}
+        link_sharing: {type: string, enum: [disabled, tenant, anyone]}
+        external_sharing: {type: string, enum: [disabled, requires_approval, allowed]}
+        members_create_shared_spaces: {type: boolean}
+        guest_personal_space: {type: boolean}
+        guest_domains_allowlist: {type: array, maxItems: 100, items: {type: string}}
+        guest_invite_gc_days: {type: integer, minimum: 1, maximum: 365}
+        mfa_required: {type: [boolean, "null"]}
+        consistency_token: {type: string}
+    PolicyPatch:
+      type: object
+      additionalProperties: false
+      description: Any subset of the TenantPolicy fields (except version); values outside their C13 range are refused.

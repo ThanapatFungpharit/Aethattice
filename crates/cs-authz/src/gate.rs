@@ -50,6 +50,44 @@ impl AuthzGate {
         self.consumer.ensure_fresh()
     }
 
+    /// Rev 12 (1): the purge executor's per-batch re-authorization (`delete` on the purge root
+    /// with lifecycle visibility ignored). Fails closed while stale; never cached.
+    pub async fn check_purge_root(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        root: ResourceId,
+        consistency: Consistency<'_>,
+        aud: &str,
+    ) -> Result<Decision, Error> {
+        self.ensure_fresh()?;
+        let d = self
+            .ads
+            .check_purge_root(tenant, principal, root, consistency, aud)
+            .await?;
+        self.ensure_fresh()?;
+        Ok(d)
+    }
+
+    /// The principal's effective role on `resource` (§8.1 `role_above_own`); fails closed
+    /// while stale.
+    pub async fn effective_role(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        resource: ResourceId,
+        consistency: Consistency<'_>,
+        aud: &str,
+    ) -> Result<Option<crate::schema::Role>, Error> {
+        self.ensure_fresh()?;
+        let r = self
+            .ads
+            .effective_role(tenant, principal, resource, consistency, aud)
+            .await?;
+        self.ensure_fresh()?;
+        Ok(r)
+    }
+
     /// A cached-or-evaluated decision. Returns `(decision, cached)`.
     pub async fn check(
         &self,
