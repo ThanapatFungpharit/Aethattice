@@ -1150,6 +1150,7 @@ name = "cs-resources-http"
 version = "0.0.0"
 dependencies = [
  "argon2",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "blake3",

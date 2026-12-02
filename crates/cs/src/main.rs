@@ -370,7 +370,7 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
         let Some(ops) = by_domain.get(&DomainId::Operations).cloned() else {
             return Err("cs: the worker role needs [domains.operations] (creation sagas)".into());
         };
-        tasks.extend(start_resources_worker(rs, id, az, ops, rx.clone())?);
+        tasks.extend(start_resources_worker(&cfg, rs, id, az, ops, rx.clone())?);
     }
     let mut gate_ext = None;
     if cfg.roles.contains(&Role::Api)
@@ -410,6 +410,7 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
     let mut routes = cs_api::public_routes();
     match (identity_pool, kms) {
         (Some(pool), Some(kms)) => {
+            let pool_identity = pool.clone();
             let auth = cs_identity::auth::AuthService::new(
                 pool,
                 kms,
@@ -445,7 +446,14 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
                 dev,
             )
             .map_err(|e| format!("cs: invalid [notifier]: {}", admin_error(&e)))?;
-            let auth = Arc::new(auth.with_notifier(notifier));
+            let auth = auth.with_notifier(notifier.clone());
+            // M1 rev 17: access tokens carry `av` when the authz domain is configured.
+            let auth = Arc::new(match &gate_ext {
+                Some((_, _, az, _, _)) => {
+                    auth.with_epochs(Arc::new(cs_resources_http::AuthzEpochSource(az.clone())))
+                }
+                None => auth,
+            });
             routes = routes.merge(cs_identity::http::routes(auth.clone()));
             // M2 resource routes (contract §5, §7.4): need the authz gate and the operations
             // domain (creation sagas).
@@ -455,6 +463,8 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
                         &cfg,
                         gate.clone(),
                         auth,
+                        pool_identity.clone(),
+                        notifier,
                         az.clone(),
                         rs.clone(),
                         ops.clone(),
@@ -673,16 +683,22 @@ async fn start_authz_api(
 fn resources_executor(
     ops: DomainPool,
     resources: DomainPool,
+    identity: DomainPool,
     svc: &cs_resources::ResourceService,
+    guest_saga: Arc<cs_resources_http::GuestShareSaga>,
 ) -> Result<cs_ops::saga::SagaExecutor, String> {
     let mut pools = std::collections::BTreeMap::new();
     pools.insert(DomainId::Resources, resources);
+    pools.insert(DomainId::Identity, identity);
     let mut e = cs_ops::saga::SagaExecutor::new(ops, pools);
     e.register(Arc::new(cs_resources::CreationSaga::with_router(
         *svc.policy(),
         svc.router().clone(),
     )))
     .map_err(|e| format!("cs: creation saga: {e}"))?;
+    // M2 §8.2: the guest-share saga (identity guest → resources share → invitation).
+    e.register(guest_saga)
+        .map_err(|e| format!("cs: guest-share saga: {e}"))?;
     Ok(e)
 }
 
@@ -690,6 +706,7 @@ fn resources_executor(
 /// tenant resources, personal spaces, first-admin tuples, snapshot backfill), the saga
 /// reconciler and the trash-retention purge. Each is safe with N concurrent workers.
 fn start_resources_worker(
+    cfg: &Config,
     resources: DomainPool,
     identity: DomainPool,
     authz: DomainPool,
@@ -701,9 +718,24 @@ fn start_resources_worker(
         cs_resources::ResourcesPolicy::default(),
     )
     .map_err(|e| format!("cs: resources policy: {e}"))?;
-    let exec = Arc::new(resources_executor(ops, resources, &svc)?);
-    let worker =
-        cs_resources::worker::ResourcesWorker::new(svc.clone(), exec.clone(), identity, authz);
+    let guest_saga = Arc::new(cs_resources_http::GuestShareSaga::new(
+        svc.router().clone(),
+        svc.policy().journal_shards,
+        cfg.policy.get(PolicyKey::SetupLinkLifetimeSecs),
+    ));
+    let exec = Arc::new(resources_executor(
+        ops,
+        resources,
+        identity.clone(),
+        &svc,
+        guest_saga,
+    )?);
+    let worker = cs_resources::worker::ResourcesWorker::new(
+        svc.clone(),
+        exec.clone(),
+        identity.clone(),
+        authz,
+    );
     let mut tasks = vec![tokio::spawn(
         worker.run(Duration::from_millis(250), shutdown.clone()),
     )];
@@ -714,6 +746,29 @@ fn start_resources_worker(
             let _ = s1.wait_for(|v| *v).await;
         })
         .await;
+    }));
+    // Share / link expiry (§8.1) and the invited-guest GC (§8.2 [R14]).
+    let invitations = cs_identity::invitations::Invitations::new(
+        identity.clone(),
+        cfg.policy.get(PolicyKey::SetupLinkLifetimeSecs),
+    );
+    let policies = cs_identity::tenant_policy::PolicyStore::new(identity);
+    let (svc3, mut s3) = (svc.clone(), shutdown.clone());
+    tasks.push(tokio::spawn(async move {
+        loop {
+            if let Err(e) = svc3.expire_due(100).await {
+                tracing::warn!(error = %e, "share expiry pass failed");
+            }
+            if let Err(e) =
+                cs_resources_http::gc_invited_guests(&invitations, &policies, &svc3, 100).await
+            {
+                tracing::warn!(code = %e.code(), "invited-guest GC pass failed");
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = s3.wait_for(|v| *v) => return,
+            }
+        }
     }));
     let mut s2 = shutdown;
     tasks.push(tokio::spawn(async move {
@@ -737,6 +792,8 @@ async fn build_resources_api(
     cfg: &Config,
     gate: cs_authz::gate::AuthzGate,
     auth: Arc<cs_identity::auth::AuthService>,
+    identity: DomainPool,
+    notifier: Arc<dyn cs_identity::notify::Notifier>,
     authz: DomainPool,
     resources: DomainPool,
     ops: DomainPool,
@@ -751,7 +808,38 @@ async fn build_resources_api(
         cs_resources::ResourcesPolicy::default(),
     )
     .map_err(|e| format!("cs: resources policy: {e}"))?;
-    let exec = Arc::new(resources_executor(ops, resources, &svc)?);
+    let lifetime = cfg.policy.get(PolicyKey::SetupLinkLifetimeSecs);
+    let guest_saga = Arc::new(cs_resources_http::GuestShareSaga::new(
+        svc.router().clone(),
+        svc.policy().journal_shards,
+        lifetime,
+    ));
+    let exec = Arc::new(resources_executor(
+        ops,
+        resources,
+        identity.clone(),
+        &svc,
+        guest_saga.clone(),
+    )?);
+    // Link-resolve rate limits (§8.3 [R22]): Valkey counters, local limit/N fallback.
+    let link_limiter = cs_identity::ratelimit::RateLimiter::new(
+        cs_identity::ratelimit::RateLimits::from_policy(&cfg.policy, cfg.cluster.node_count),
+        cfg.valkey.as_ref().map(|v| v.url.expose_secret().as_str()),
+    )
+    .map_err(|e| format!("cs: invalid valkey.url: {}", admin_error(&e.into_inner())))?;
+    let sharing = cs_resources_http::SharingParts {
+        admin: cs_identity::admin::IdentityAdmin::with_policy(identity.clone(), &cfg.policy)
+            .map_err(|e| admin_error(&e.into_inner()))?,
+        policies: cs_identity::tenant_policy::PolicyStore::new(identity.clone()),
+        invitations: cs_identity::invitations::Invitations::new(identity, lifetime),
+        notifier,
+        links: cs_identity::link_token::LinkTokens::new(kms.clone(), domain_of(iss)),
+        link_limiter: Arc::new(link_limiter),
+        identity_cluster: cluster(cfg, &DomainId::Identity, dev)?,
+        argon2_concurrency: 4,
+        argon2_params: cs_resources_http::LinkPasswordParams::default(),
+        guest_saga,
+    };
     let key = kms
         .current(cs_resources_http::CONTEXT_KEY_NAME)
         .await
@@ -783,8 +871,14 @@ async fn build_resources_api(
         aud: iss.to_owned(),
         resources_cluster: cluster(cfg, &DomainId::Resources, dev)?,
         idempotency_retention_hours: cfg.policy.get(PolicyKey::IdempotencyRetentionHours),
+        sharing,
     })
     .map_err(e)
+}
+
+/// `https://<domain>` → `<domain>`.
+fn domain_of(iss: &str) -> &str {
+    iss.strip_prefix("https://").unwrap_or(iss)
 }
 
 async fn migrate(path: &Path) -> Result<(), String> {

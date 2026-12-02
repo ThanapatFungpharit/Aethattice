@@ -688,3 +688,55 @@ impl KeyResolver for ContextKeyResolver {
         self.inner.resolve(key_id, context)
     }
 }
+
+/// The `av` claim source (M1 rev 17): the tenant's authorization epoch pair read from the
+/// authz domain, outside every identity transaction.
+#[derive(Debug, Clone)]
+pub struct AuthzEpochSource(pub cs_db::DomainPool);
+
+#[async_trait::async_trait]
+impl cs_identity::auth::AuthzEpochs for AuthzEpochSource {
+    async fn epoch(&self, tenant: TenantId) -> Result<[u64; 2], Error> {
+        cs_authz::ads::current_epoch(&self.0, tenant)
+            .await
+            .map(|e| e.to_wire())
+    }
+}
+
+/// One pass of the invited-guest GC (§8.2 [R14]): candidates older than the smallest allowed
+/// `guest_invite_gc_days` (1), filtered by their tenant's policy, the resources share index
+/// re-checked, then disabled under the identity row lock with a CAS on the version read before
+/// the share check. Returns the number of guests disabled.
+pub async fn gc_invited_guests(
+    invitations: &cs_identity::invitations::Invitations,
+    policies: &cs_identity::tenant_policy::PolicyStore,
+    svc: &ResourceService,
+    limit: i64,
+) -> Result<u64, Error> {
+    let candidates = invitations
+        .gc_candidates(1, limit)
+        .await
+        .map_err(|e| e.into_inner())?;
+    let mut n = 0;
+    for c in candidates {
+        let days = match policies.get(c.tenant_id).await {
+            Ok((p, _)) => i64::from(p.guest_invite_gc_days),
+            Err(_) => continue,
+        };
+        if svc
+            .has_live_share(c.tenant_id, c.user_id.into_uuid())
+            .await
+            .map_err(Error::from)?
+        {
+            continue;
+        }
+        if invitations
+            .disable_stale_guest(c, days)
+            .await
+            .map_err(|e| e.into_inner())?
+        {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
