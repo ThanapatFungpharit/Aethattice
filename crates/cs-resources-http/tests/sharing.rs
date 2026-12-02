@@ -878,12 +878,48 @@ async fn av_epoch_floor_and_large_subtree_purge() {
     let alice = env.member(env.tenant, "alice@example.test").await;
     let ta = env.token(env.tenant, alice).await;
     let space = env.personal_space(&ta).await;
-    // Tokens carry the current epoch pair as `av`.
-    let now = cs_identity::auth::unix_now();
-    let claims = env.auth.access_tokens().verify(&ta, now).await.unwrap();
-    assert!(claims.av.is_some(), "av claim missing");
-    // A future epoch: projection_behind, never an allow.
     let tenant = env.tenant;
+    // Tokens issued by the identity service (here: a refresh) carry the epoch pair as `av`.
+    let nt0 = env
+        .id
+        .transaction(move |tx| {
+            Box::pin(async move {
+                cs_identity::session::create_session(
+                    tx,
+                    tenant,
+                    alice,
+                    cs_identity::session::NewSession {
+                        amr: vec!["pwd"],
+                        ..Default::default()
+                    },
+                    cs_identity::session::SessionPolicy::default(),
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+    let ctx = cs_identity::auth::RequestCtx {
+        method: "POST",
+        path: "/api/v2/auth/token/refresh",
+        dpop: None,
+    };
+    let refreshed = env
+        .auth
+        .refresh(nt0.refresh.token.expose_secret(), &key(), &ctx)
+        .await
+        .unwrap();
+    let now = cs_identity::auth::unix_now();
+    let claims = env
+        .auth
+        .access_tokens()
+        .verify(refreshed.access_token.expose_secret(), now)
+        .await
+        .unwrap();
+    let av = claims.av.expect("av claim missing");
+    let current = cs_authz::ads::current_epoch(&env.az, tenant).await.unwrap();
+    assert_eq!(av, current.to_wire());
+    // A future epoch: projection_behind, never an allow.
     let nt = env
         .id
         .transaction(move |tx| {
