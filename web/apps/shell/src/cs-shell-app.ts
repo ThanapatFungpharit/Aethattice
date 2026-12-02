@@ -2,7 +2,19 @@
 // region and main region. M0 renders service readiness from GET /readyz through the error model.
 import "@cs/components";
 import { LocaleController } from "@cs/components";
-import { MFA_ENROLMENT_SCOPE, isStepUpRequired, t, type ApiClient, type CredentialsLike, type IdentityDeps, type ReregisterOutcome, type ResourcesClient } from "@cs/sdk";
+import {
+  MFA_ENROLMENT_SCOPE,
+  isStepUpRequired,
+  t,
+  type ApiClient,
+  type CredentialsLike,
+  type DirectoryClient,
+  type IdentityDeps,
+  type LinkSession,
+  type ReregisterOutcome,
+  type ResourcesClient,
+  type SharingClient,
+} from "@cs/sdk";
 import { LitElement, css, html, nothing, type TemplateResult } from "lit";
 import "./auth-pages";
 import type { SignedInUser } from "./auth-pages";
@@ -47,7 +59,7 @@ export function routeFromHash(hash: string): Route {
 }
 
 /** A route owned by the shell's top-level URL space (spec §14.1, contract M2 §14). */
-export type PathRoute = { route: "resource"; urn: string } | { route: "link" } | { route: "app"; appId: string };
+export type PathRoute = { route: "resource"; urn: string } | { route: "link"; token: string } | { route: "app"; appId: string };
 
 function decodeSegment(s: string): string {
   try {
@@ -68,7 +80,7 @@ export function routeFromPath(pathname: string): PathRoute | undefined {
   const [, first = "", ...rest] = pathname.split("/");
   const tail = rest.join("/");
   if (first === "r" && tail.length > 0) return { route: "resource", urn: decodeSegment(tail) };
-  if (first === "s" && tail.length > 0) return { route: "link" };
+  if (first === "s" && tail.length > 0) return { route: "link", token: decodeSegment(tail) };
   return { route: "app", appId: decodeSegment(first) };
 }
 
@@ -88,6 +100,10 @@ export class CsShellApp extends LitElement {
     credentials: { attribute: false },
     notice: { state: true },
     resources: { attribute: false },
+    sharing: { attribute: false },
+    directory: { attribute: false },
+    links: { attribute: false },
+    linkToken: { state: true },
     resourceUrn: { state: true },
     appId: { state: true },
     here: { state: true },
@@ -249,6 +265,14 @@ export class CsShellApp extends LitElement {
   declare notice: string | undefined;
   /** M2 resource API client (with the consistency-token store). Without it the workspace pages are not offered. */
   declare resources: ResourcesClient | undefined;
+  /** M2 sharing API (contract §8); without it the share dialog is not offered. */
+  declare sharing: SharingClient | undefined;
+  /** M2 directory API (contract §10), for the people picker. */
+  declare directory: DirectoryClient | undefined;
+  /** In-memory link tokens for `/s/{token}` (contract §8.3 [R6]); without it links cannot be opened. */
+  declare links: LinkSession | undefined;
+  /** Token of `/s/{token}` (the share itself; never sent anywhere but link resolve). */
+  declare linkToken: string;
   /** URN of `/r/{urn}`. */
   declare resourceUrn: string;
   /** App ID of `/{app-id}/…`. */
@@ -295,6 +319,10 @@ export class CsShellApp extends LitElement {
     this.credentials = undefined;
     this.notice = undefined;
     this.resources = undefined;
+    this.sharing = undefined;
+    this.directory = undefined;
+    this.links = undefined;
+    this.linkToken = "";
     this.resourceUrn = "";
     this.appId = "";
     this.here = "";
@@ -363,6 +391,7 @@ export class CsShellApp extends LitElement {
       this.route = path.route;
       if (path.route === "resource") this.resourceUrn = path.urn;
       if (path.route === "app") this.appId = path.appId;
+      if (path.route === "link") this.linkToken = path.token;
       return;
     }
     this.route = routeFromHash(hash);
@@ -563,7 +592,8 @@ export class CsShellApp extends LitElement {
         if (id) return this.renderSignIn();
         break;
       case "resource":
-        if (this.workspaceAvailable) return html`<cs-resource-browser .resources=${this.resources} urn=${this.resourceUrn}></cs-resource-browser>`;
+        if (this.workspaceAvailable)
+          return html`<cs-resource-browser .resources=${this.resources} .sharing=${this.sharing} .directory=${this.directory} urn=${this.resourceUrn}></cs-resource-browser>`;
         if (id && !this.signedIn) return this.renderSignIn();
         break;
       case "trash":
@@ -575,7 +605,7 @@ export class CsShellApp extends LitElement {
         if (id && !this.signedIn) return this.renderSignIn();
         break;
       case "link":
-        return html`<cs-link-page></cs-link-page>`;
+        return html`<cs-link-page .links=${this.links} token=${this.linkToken} ?signed-in=${this.signedIn}></cs-link-page>`;
       case "app":
         return html`<cs-app-not-found app-id=${this.appId}></cs-app-not-found>`;
       case "home":

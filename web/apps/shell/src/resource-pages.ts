@@ -1,9 +1,38 @@
 // M2 shell pages (contract M2 §14, spec §14.1): navigation rail, built-in resource browser for spaces and the M2
-// fixture types (`/r/{urn}`), trash, and placeholders for "Shared with me", link resolve (`/s/{token}`) and
-// application routes (`/{app-id}/…`, 404 until M5).
+// fixture types (`/r/{urn}`) with the share dialog, trash, link resolve (`/s/{token}`), a placeholder for "Shared
+// with me" (no API route in m2.yaml yet) and application routes (`/{app-id}/…`, 404 until M5).
 import "@cs/components";
-import { LocaleController, formatMicros, problemOf, typeLabel, type CsListing, type CsTrashView, type ListingActionDetail, type ListingEntryDetail, type ListingSource, type PickDetail, type PickerSource, type TrashEntryDetail, type TrashSource } from "@cs/components";
-import { parseUrn, siblingUrn, t, type ChildEntry, type Problem, type Resource, type ResourcesClient, type TrashEntry } from "@cs/sdk";
+import {
+  LocaleController,
+  formatMicros,
+  problemOf,
+  typeLabel,
+  type CsListing,
+  type CsTrashView,
+  type ListingActionDetail,
+  type ListingEntryDetail,
+  type ListingSource,
+  type PickDetail,
+  type PickerSource,
+  type ShareDialogSource,
+  type TrashEntryDetail,
+  type TrashSource,
+} from "@cs/components";
+import {
+  isApiError,
+  parseUrn,
+  siblingUrn,
+  t,
+  type ChildEntry,
+  type DirectoryClient,
+  type LinkAccess,
+  type LinkSession,
+  type Problem,
+  type Resource,
+  type ResourcesClient,
+  type SharingClient,
+  type TrashEntry,
+} from "@cs/sdk";
 import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from "lit";
 
 /**
@@ -79,6 +108,17 @@ const pageStyles = css`
   }
   dd {
     margin: 0;
+  }
+  .badge {
+    display: inline-block;
+    padding: 0 var(--cs-space-1);
+    border: 1px solid var(--cs-color-border-strong);
+    border-radius: var(--cs-radius-sm);
+    font-size: var(--cs-font-size-sm);
+  }
+  .inherit-off {
+    margin: 0 0 var(--cs-space-3);
+    color: var(--cs-color-text-muted);
   }
   .dialog-actions {
     display: flex;
@@ -265,6 +305,10 @@ type Dialog = { kind: "create" } | { kind: "rename"; target: { id: string; name:
 export class CsResourceBrowser extends LitElement {
   static override properties = {
     resources: { attribute: false },
+    sharing: { attribute: false },
+    directory: { attribute: false },
+    allowEmail: { type: Boolean, attribute: "allow-email" },
+    shareOpen: { state: true },
     urn: { type: String },
     load: { state: true },
     selected: { state: true },
@@ -282,6 +326,16 @@ export class CsResourceBrowser extends LitElement {
   static override styles = [pageStyles];
 
   declare resources: ResourcesClient | undefined;
+  /** Sharing API (contract M2 §8); without it the Share action is not offered. */
+  declare sharing: SharingClient | undefined;
+  /** Directory API for the people picker (§10). */
+  declare directory: DirectoryClient | undefined;
+  /**
+   * Offer email addresses in the people picker. The M2 API exposes the tenant's `external_sharing` policy only to
+   * administrators, so the shell offers them and the server answers the uniform result (§8.2 [R14]).
+   */
+  declare allowEmail: boolean;
+  declare shareOpen: boolean;
   declare urn: string;
   declare load: LoadState;
   declare selected: ChildEntry | undefined;
@@ -302,6 +356,10 @@ export class CsResourceBrowser extends LitElement {
   constructor() {
     super();
     this.resources = undefined;
+    this.sharing = undefined;
+    this.directory = undefined;
+    this.allowEmail = true;
+    this.shareOpen = false;
     this.urn = "";
     this.load = { kind: "loading" };
     this.selected = undefined;
@@ -355,8 +413,20 @@ export class CsResourceBrowser extends LitElement {
   }
 
   override render(): TemplateResult {
+    const r = this.load.kind === "ready" ? this.load.resource : undefined;
     return html`<p class="notice" role="status" aria-live="polite">${this.notice}</p>
       ${this.renderBody()} ${this.renderDialog()}
+      ${r && this.sharing
+        ? html`<cs-share-dialog
+            resource-name=${r.name}
+            ?open=${this.shareOpen}
+            ?allow-email=${this.allowEmail}
+            ?can-inherit=${r.parent_id !== null}
+            .source=${this.shareSource(r)}
+            .linkHref=${linkHref}
+            @cs-close=${this.onShareClose}
+          ></cs-share-dialog>`
+        : nothing}
       <cs-resource-picker
         heading=${t("browser.move_heading", { name: this.moving?.name ?? "" })}
         ?open=${this.pickerOpen}
@@ -380,6 +450,7 @@ export class CsResourceBrowser extends LitElement {
     }
     const container = CONTAINER_TYPES.includes(r.type);
     return html`<h1>${r.name}</h1>
+      ${r.inherit ? nothing : html`<p class="inherit-off" data-inherit="off"><span class="badge">${t("browser.inherit_off")}</span> ${t("browser.inherit_off_body")}</p>`}
       ${r.parent_id !== null
         ? html`<p><cs-button variant="ghost" class="up" @click=${() => void this.goUp(r)}>${t("browser.up")}</cs-button></p>`
         : nothing}
@@ -415,6 +486,7 @@ export class CsResourceBrowser extends LitElement {
         <cs-button variant="danger" class="trash" ?disabled=${!sel} @click=${() => {
           if (sel) void this.trash(sel);
         }}>${t("browser.trash")}</cs-button>
+        ${this.renderShareButton()}
       </div>
       <cs-listing
         label=${t("browser.contents", { name: r.name })}
@@ -442,6 +514,7 @@ export class CsResourceBrowser extends LitElement {
           this.openMove(self);
         }}>${t("browser.move")}</cs-button>
         <cs-button variant="danger" class="trash" @click=${() => void this.trash(self)}>${t("browser.trash")}</cs-button>
+        ${this.renderShareButton()}
       </div>
       <dl>
         <dt>${t("browser.type")}</dt>
@@ -451,6 +524,45 @@ export class CsResourceBrowser extends LitElement {
         <dt>${t("browser.version")}</dt>
         <dd>${r.version}</dd>
       </dl>`;
+  }
+
+  private renderShareButton(): TemplateResult | typeof nothing {
+    if (!this.sharing) return nothing;
+    return html`<cs-button class="share" aria-haspopup="dialog" @click=${() => {
+      this.shareOpen = true;
+    }}>${t("browser.share")}</cs-button>`;
+  }
+
+  private shareSourceCache: { id: string; source: ShareDialogSource } | undefined;
+
+  /** The share dialog's operations, bound to the open resource (one object per resource, so the dialog keeps it). */
+  private shareSource(r: Resource): ShareDialogSource | undefined {
+    const sharing = this.sharing;
+    if (!sharing) return undefined;
+    if (this.shareSourceCache?.id !== r.id) this.shareSourceCache = { id: r.id, source: shareSourceFor(sharing, this.directory, r.id) };
+    return this.shareSourceCache.source;
+  }
+
+  private readonly onShareClose = (): void => {
+    this.shareOpen = false;
+    // Inheritance may have changed (6.5-5: the indicator shows the server's state).
+    void this.refreshCurrent();
+  };
+
+  private openId(): string | undefined {
+    return this.load.kind === "ready" ? this.load.resource.id : undefined;
+  }
+
+  private async refreshCurrent(): Promise<void> {
+    const rc = this.resources;
+    if (!rc || this.load.kind !== "ready") return;
+    try {
+      const resource = await rc.getResource(this.load.resource.id);
+      // The page may have moved on while the request was in flight.
+      if (this.openId() === resource.id) this.load = { kind: "ready", resource };
+    } catch {
+      // The next navigation shows any error; the page keeps what it has.
+    }
   }
 
   private renderDialog(): TemplateResult {
@@ -586,6 +698,33 @@ export class CsResourceBrowser extends LitElement {
       this.actionProblem = problemOf(e);
     }
   }
+}
+
+/** The shareable address of a link token: the shell's `/s/{token}` route (§14.1). */
+export function linkHref(token: string): string {
+  return `${location.origin}/s/${encodeURIComponent(token)}`;
+}
+
+/** Share dialog operations for one resource, from the sharing and directory APIs. */
+export function shareSourceFor(sharing: SharingClient, directory: DirectoryClient | undefined, id: string): ShareDialogSource {
+  const sig = (signal: AbortSignal | undefined): { signal?: AbortSignal } => (signal !== undefined ? { signal } : {});
+  return {
+    listShares: (signal) => sharing.listShares(id, sig(signal)),
+    createShare: (input) => sharing.createShare(id, input),
+    updateShare: (shareId, input) => sharing.updateShare(id, shareId, input),
+    revokeShare: (shareId) => sharing.revokeShare(id, shareId),
+    resendInvite: (shareId) => sharing.resendInvite(id, shareId),
+    setInheritance: (inherit) => sharing.setInheritance(id, inherit),
+    listLinks: (signal) => sharing.listLinks(id, sig(signal)),
+    createLink: (input) => sharing.createLink(id, input),
+    updateLink: (linkId, input) => sharing.updateLink(id, linkId, input),
+    revokeLink: (linkId) => sharing.revokeLink(id, linkId),
+    people: {
+      searchUsers: (q, signal) => (directory ? directory.searchUsers(q, sig(signal)) : Promise.resolve({ items: [], next_cursor: null })),
+      searchGroups: (q, signal) => (directory ? directory.searchGroups(q, sig(signal)) : Promise.resolve({ items: [], next_cursor: null })),
+    },
+    ...(directory !== undefined && { describeUser: (userId: string, signal?: AbortSignal) => directory.getUser(userId, sig(signal)) }),
+  };
 }
 
 /** Picker entries from the resource API: spaces, then children (both view-filtered by the server). */
@@ -731,15 +870,186 @@ export class CsSharedPage extends LitElement {
   }
 }
 
-/** `/s/{token}`: placeholder; the link-resolve flow (contract M2 §8.3) arrives in a later slice. The token is not read. */
+type LinkState =
+  | { kind: "resolving" }
+  | { kind: "unavailable" }
+  | { kind: "error"; problem: Problem }
+  | { kind: "ready"; access: LinkAccess; resource: Resource; path: readonly Resource[] };
+
+/**
+ * `/s/{token}` (contract M2 §8.3, §14.1): resolves the link client-side and opens the shared resource with the link
+ * token, never with the user's own credentials.
+ * - Unknown, revoked, expired, suspended and wrong-password links answer the same `not_found`, so they all show ONE
+ *   generic "link not available" page. That page also offers the password field: the API never says that a link has
+ *   a password (enumeration resistance), so asking only after a refusal is the only honest prompt.
+ * - Other failures (`rate_limited`, `unavailable`) show the error banner with a retry.
+ * - The link token lives only in the LinkSession's memory; leaving the page forgets it, as does signing out.
+ * - The shared resource is shown read-only: details, and for containers the children (opened in place, within the
+ *   link's scope).
+ */
 export class CsLinkPage extends LitElement {
-  static override styles = [pageStyles];
+  static override properties = {
+    links: { attribute: false },
+    token: { type: String },
+    signedIn: { type: Boolean, attribute: "signed-in" },
+    state: { state: true },
+    password: { state: true },
+    busy: { state: true },
+  };
+
+  static override styles = [
+    pageStyles,
+    css`
+      form {
+        display: grid;
+        gap: var(--cs-space-2);
+        max-width: 24rem;
+      }
+    `,
+  ];
+
+  declare links: LinkSession | undefined;
+  declare token: string;
+  declare signedIn: boolean;
+  declare state: LinkState;
+  declare password: string;
+  declare busy: boolean;
+
+  private listingSource: ListingSource | undefined;
+  private attempt = 0;
+
   constructor() {
     super();
+    this.links = undefined;
+    this.token = "";
+    this.signedIn = false;
+    this.state = { kind: "resolving" };
+    this.password = "";
+    this.busy = false;
     new LocaleController(this);
   }
+
+  override disconnectedCallback(): void {
+    // Leaving the link page drops its token (it is never needed elsewhere).
+    this.attempt++;
+    this.links?.clear();
+    super.disconnectedCallback();
+  }
+
+  protected override willUpdate(changed: PropertyValues<this>): void {
+    if ((changed.has("token") || changed.has("links")) && this.isConnected) void this.resolve(undefined);
+  }
+
+  /** Resolves the link (with a password when given) and opens its resource. Resolves when rendered. */
+  async resolve(password: string | undefined): Promise<void> {
+    const links = this.links;
+    const token = this.token;
+    if (!links || token.length === 0) {
+      this.state = { kind: "unavailable" };
+      return;
+    }
+    const attempt = ++this.attempt;
+    this.busy = true;
+    if (password === undefined) this.state = { kind: "resolving" };
+    try {
+      const access = await links.resolve(token, password);
+      const resource = await access.resources.getResource(access.resourceId);
+      if (attempt !== this.attempt) return;
+      this.password = "";
+      this.open(access, resource, []);
+    } catch (e) {
+      if (attempt !== this.attempt) return;
+      const p = problemOf(e);
+      // not_found (and an expired link token on its first use) all read as "not available": one page for every case.
+      this.state = !isApiError(e) || p.code === "not_found" || p.code === "unauthenticated" ? { kind: "unavailable" } : { kind: "error", problem: p };
+    } finally {
+      if (attempt === this.attempt) this.busy = false;
+    }
+    await this.updateComplete;
+  }
+
+  private open(access: LinkAccess, resource: Resource, path: readonly Resource[]): void {
+    const rc = access.resources;
+    this.listingSource = CONTAINER_TYPES.includes(resource.type)
+      ? { fetchPage: (order, cursor, signal) => rc.listChildren(resource.id, { order, ...(cursor !== undefined && { cursor }), ...(signal !== undefined && { signal }) }) }
+      : undefined;
+    this.state = { kind: "ready", access, resource, path };
+  }
+
+  private async openChild(entry: ChildEntry): Promise<void> {
+    const st = this.state;
+    if (st.kind !== "ready") return;
+    try {
+      const child = await st.access.resources.getResource(entry.id);
+      this.open(st.access, child, [...st.path, st.resource]);
+    } catch (e) {
+      const p = problemOf(e);
+      this.state = p.code === "not_found" || p.code === "unauthenticated" ? { kind: "unavailable" } : { kind: "error", problem: p };
+    }
+  }
+
   override render(): TemplateResult {
-    return html`<section class="message"><h1>${t("link.heading")}</h1><p>${t("link.placeholder")}</p></section>`;
+    const st = this.state;
+    switch (st.kind) {
+      case "resolving":
+        return html`<cs-spinner label=${t("link.opening")}></cs-spinner>`;
+      case "unavailable":
+        return this.renderUnavailable();
+      case "error":
+        return html`<section class="message" data-state="link-error">
+          <h1>${t("link.heading")}</h1>
+          <cs-error-banner .problem=${st.problem}></cs-error-banner>
+          <cs-button class="retry" @click=${() => void this.resolve(undefined)}>${t("browser.retry")}</cs-button>
+        </section>`;
+      case "ready":
+        return this.renderReady(st.access, st.resource, st.path);
+    }
+  }
+
+  private renderUnavailable(): TemplateResult {
+    return html`<section class="message" data-state="link-unavailable">
+      <h1>${t("link.unavailable_title")}</h1>
+      <p>${t("link.unavailable_body")}</p>
+      <form @submit=${(e: Event) => {
+        e.preventDefault();
+        void this.submitPassword();
+      }}>
+        <cs-text-field class="link-password" type="password" autocomplete="current-password" label=${t("link.password")} description=${t("link.password_hint")}
+          .value=${this.password} @input=${(e: Event) => {
+            this.password = (e.target as HTMLInputElement).value;
+          }} @keydown=${(e: KeyboardEvent) => {
+            if (e.key === "Enter") void this.submitPassword();
+          }}></cs-text-field>
+        <cs-button variant="primary" class="open-link" ?busy=${this.busy} @click=${() => void this.submitPassword()}>${t("link.open")}</cs-button>
+      </form>
+      ${this.signedIn ? nothing : html`<p class="sign-in-hint">${t("link.sign_in_hint")} <a href="/#/sign-in">${t("auth.signin_link")}</a></p>`}
+    </section>`;
+  }
+
+  private async submitPassword(): Promise<void> {
+    if (this.busy || this.password.length === 0) return;
+    await this.resolve(this.password);
+  }
+
+  private renderReady(access: LinkAccess, r: Resource, path: readonly Resource[]): TemplateResult {
+    const container = CONTAINER_TYPES.includes(r.type);
+    const parent = path[path.length - 1];
+    return html`<p class="link-scope">${t("link.shared_with_you", { role: t(`share.role_${access.role}`) })}</p>
+      <h1>${r.name}</h1>
+      ${parent
+        ? html`<p><cs-button variant="ghost" class="up" @click=${() => {
+            this.open(access, parent, path.slice(0, -1));
+          }}>${t("browser.up")}</cs-button></p>`
+        : nothing}
+      ${container
+        ? html`<cs-listing label=${t("browser.contents", { name: r.name })} .source=${this.listingSource}
+            @cs-open=${(e: CustomEvent<ListingEntryDetail>) => void this.openChild(e.detail.entry)}></cs-listing>`
+        : html`<dl>
+            <dt>${t("browser.type")}</dt>
+            <dd>${typeLabel(r.type)}</dd>
+            <dt>${t("browser.modified")}</dt>
+            <dd>${formatMicros(r.modified_at_us) ?? t("listing.unknown_date")}</dd>
+          </dl>`}`;
   }
 }
 
