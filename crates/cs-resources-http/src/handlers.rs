@@ -90,7 +90,7 @@ pub(crate) fn etag_header(r: &mut Response, version: i64) -> Result<(), Error> {
 }
 
 /// `If-Match: "<version>"` (contract §5.2); absent → no precondition.
-fn if_match(headers: &HeaderMap) -> Result<Option<i64>, Error> {
+pub(crate) fn if_match(headers: &HeaderMap) -> Result<Option<i64>, Error> {
     let mut it = headers.get_all(header::IF_MATCH).iter();
     let Some(v) = it.next() else { return Ok(None) };
     let bad = || invalid("If-Match must be a single strong ETag \"<version>\".");
@@ -198,7 +198,11 @@ pub(crate) fn store(
 
 /// Render a mutation response from its stored form: body + `consistency_token`, the
 /// `CS-Consistency` header and the `ETag`.
-pub(crate) fn render(api: &ResourcesApi, c: &Caller, stored: &StoredResponse) -> Result<Response, ApiError> {
+pub(crate) fn render(
+    api: &ResourcesApi,
+    c: &Caller,
+    stored: &StoredResponse,
+) -> Result<Response, ApiError> {
     let s: StoredMutation = serde_json::from_slice(&stored.body).map_err(Error::internal)?;
     let written = Requirement::new(
         vector_from_wire(&s.vec).map_err(Error::internal)?,
@@ -674,7 +678,7 @@ struct PageQuery {
     cursor: Option<String>,
 }
 
-pub(crate) fn query_of(
+fn query_of(
     q: Result<Query<PageQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<PageQuery, Error> {
     q.map(|Query(q)| q)

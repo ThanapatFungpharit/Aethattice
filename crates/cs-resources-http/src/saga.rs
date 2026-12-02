@@ -321,7 +321,9 @@ impl SagaDefinition for GuestShareSaga {
                 STEP_GUEST => self.guest(ctx, tx).await,
                 STEP_SHARE => self.share(ctx, tx).await,
                 STEP_INVITE => self.invite(ctx, tx).await,
-                other => Err(DbError::Invalid(format!("unknown guest-share step {other}"))),
+                other => Err(DbError::Invalid(format!(
+                    "unknown guest-share step {other}"
+                ))),
             }
         })
     }

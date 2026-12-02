@@ -2067,3 +2067,81 @@ impl ResourceService {
             .map_err(ResourceError::from_db)
     }
 }
+
+/// One space as the admin API lists it (§12 "list all (audit, names only)").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceSummary {
+    pub space_id: Uuid,
+    pub name: String,
+    pub space_kind: Option<String>,
+    pub owner_id: Option<Uuid>,
+    pub state: String,
+}
+
+impl ResourceService {
+    /// Every live space of the tenant ordered by ID after `after` (admin API, names only).
+    pub async fn admin_spaces(
+        &self,
+        tenant: TenantId,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<SpaceSummary>, ResourceError> {
+        type Row = (Uuid, String, Option<String>, Option<Uuid>, String);
+        let rows: Vec<Row> = self
+            .pool()
+            .read_snapshot(move |tx| {
+                Box::pin(async move {
+                    Ok(sqlx::query_as(
+                        "SELECT resource_id, name, space_kind, owner_id, state FROM resources \
+                         WHERE tenant_id = $1 AND type_name = 'core.space' AND state IN ('active', 'trashed') \
+                           AND ($2::uuid IS NULL OR resource_id > $2) ORDER BY resource_id LIMIT $3",
+                    )
+                    .bind(tenant.as_uuid())
+                    .bind(after)
+                    .bind(limit)
+                    .fetch_all(tx.conn())
+                    .await?)
+                })
+            })
+            .await
+            .map_err(ResourceError::from_db)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(space_id, name, space_kind, owner_id, state)| SpaceSummary {
+                    space_id,
+                    name,
+                    space_kind,
+                    owner_id,
+                    state,
+                },
+            )
+            .collect())
+    }
+}
+
+impl ResourceService {
+    /// The users who shared with `user` (directly, active or pending shares; directory guest
+    /// filter, §10 design). At most 1,000.
+    pub async fn sharers_of(
+        &self,
+        tenant: TenantId,
+        user: Uuid,
+    ) -> Result<Vec<Uuid>, ResourceError> {
+        self.pool()
+            .read_snapshot(move |tx| {
+                Box::pin(async move {
+                    Ok(sqlx::query_scalar(
+                        "SELECT DISTINCT sharer_id FROM shares WHERE tenant_id = $1 AND subject_kind = 'user' \
+                           AND subject_id = $2 AND state IN ('active', 'pending_approval') LIMIT 1000",
+                    )
+                    .bind(tenant.as_uuid())
+                    .bind(user)
+                    .fetch_all(tx.conn())
+                    .await?)
+                })
+            })
+            .await
+            .map_err(ResourceError::from_db)
+    }
+}
