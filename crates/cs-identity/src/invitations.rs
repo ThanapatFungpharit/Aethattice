@@ -111,6 +111,7 @@ pub async fn ensure_guest_in_tx(
     tx: &mut DomainTx,
     tenant: TenantId,
     email: &str,
+    new_id: UserId,
     via: &str,
 ) -> Result<(GuestRef, OutboxPosition), DbError> {
     require_active_tenant(tx, tenant).await?;
@@ -164,7 +165,7 @@ pub async fn ensure_guest_in_tx(
                 pos,
             ));
         }
-        let user = UserId::generate()?;
+        let user = new_id;
         let n = sqlx::query(
             "INSERT INTO users (tenant_id, user_id, login, status, kind, version, invited_at, invite_bucket) \
              VALUES ($1, $2, $3, 'invited', 'guest', 1, now(), $4) ON CONFLICT DO NOTHING",

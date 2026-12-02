@@ -43,10 +43,15 @@
 // cs-authz does; its size is accepted.
 #![allow(clippy::result_large_err)]
 
+mod admin;
+mod directory;
 mod handlers;
+pub mod saga;
+mod sharing;
 mod view;
 
 pub use handlers::routes;
+pub use saga::GuestShareSaga;
 
 use axum::http::{HeaderMap, Method, Uri, header};
 use cs_api::ApiError;
@@ -93,8 +98,61 @@ pub struct ResourcesApi {
     pub resources_cluster: Uuid,
     /// Policy `idempotency_retention_hours`.
     pub idempotency_retention_hours: i64,
+    /// Sharing, links, admin API and directory (slice B4b).
+    pub sharing: SharingParts,
+    /// Concurrent link-password verifications on this node (§8.3 [R22]).
+    pub(crate) argon: Arc<tokio::sync::Semaphore>,
     /// Bulk operations this node is executing (resume on read happens only when absent).
     running: Mutex<HashSet<Uuid>>,
+}
+
+/// Argon2id parameters of link passwords (§15: m = 64 MiB, t = 3, p = 1, fixed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkPasswordParams {
+    pub m_kib: u32,
+    pub t: u32,
+    pub p: u32,
+}
+
+impl Default for LinkPasswordParams {
+    fn default() -> Self {
+        Self {
+            m_kib: 64 * 1024,
+            t: 3,
+            p: 1,
+        }
+    }
+}
+
+/// The slice B4b parts of [`ResourcesApi`].
+#[derive(Clone)]
+pub struct SharingParts {
+    /// Identity administration (users, groups, directory reads).
+    pub admin: cs_identity::admin::IdentityAdmin,
+    /// Tenant policy storage (identity domain).
+    pub policies: cs_identity::tenant_policy::PolicyStore,
+    /// Invitation links (identity domain).
+    pub invitations: cs_identity::invitations::Invitations,
+    /// The M1 notifier (invitations are never returned, stored or logged, [R1]).
+    pub notifier: Arc<dyn cs_identity::notify::Notifier>,
+    /// `link+jwt` issuer/verifier (KMS key `link-token`).
+    pub links: cs_identity::link_token::LinkTokens,
+    /// Link-resolve rate limits (Valkey, local limit/N fallback).
+    pub link_limiter: Arc<cs_identity::ratelimit::RateLimiter>,
+    /// Cluster ID of the identity domain (vector components of identity writes).
+    pub identity_cluster: Uuid,
+    /// Policy: concurrent link-password verifications per node (1–64, default 4).
+    pub argon2_concurrency: usize,
+    /// Fixed in production ([`LinkPasswordParams::default`]); tests may lower it.
+    pub argon2_params: LinkPasswordParams,
+    /// The registered guest-share saga (its in-memory invitation hand-off).
+    pub guest_saga: Arc<GuestShareSaga>,
+}
+
+impl std::fmt::Debug for SharingParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharingParts").finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for ResourcesApi {
@@ -119,6 +177,7 @@ pub struct ResourcesApiParts {
     pub aud: String,
     pub resources_cluster: Uuid,
     pub idempotency_retention_hours: i64,
+    pub sharing: SharingParts,
 }
 
 impl ResourcesApi {
@@ -140,6 +199,10 @@ impl ResourcesApi {
             aud: p.aud,
             resources_cluster: p.resources_cluster,
             idempotency_retention_hours: p.idempotency_retention_hours,
+            argon: Arc::new(tokio::sync::Semaphore::new(
+                p.sharing.argon2_concurrency.clamp(1, 64),
+            )),
+            sharing: p.sharing,
             running: Mutex::new(HashSet::new()),
         })
     }
@@ -149,25 +212,38 @@ impl ResourcesApi {
 #[derive(Debug, Clone)]
 pub(crate) struct Caller {
     pub tenant: TenantId,
-    pub user: UserId,
+    /// The authenticated user (`None` for link principals).
+    pub user: Option<UserId>,
     pub principal: Principal,
-    /// `user:<id>`: the `sub` of contexts and cursors.
+    /// `user:<id>` or `link:<id>`: the `sub` of contexts and cursors.
     pub sub: String,
+    /// The acting principal ID (user ID, or link share ID for link principals).
+    pub actor_id: Uuid,
     /// Requirements carried in `CS-Consistency` (verified).
     pub carried: Vec<Requirement>,
+    /// The access token's `av` epoch floor (M1 rev 17).
+    pub av: Option<Epoch>,
+    /// The verified access-token claims (user callers; step-up checks).
+    pub claims: Option<cs_identity::jws::AccessClaims>,
 }
 
 impl Caller {
     pub fn actor(&self) -> Result<PrincipalId, Error> {
-        PrincipalId::from_uuid(self.user.into_uuid()).map_err(Error::internal)
+        PrincipalId::from_uuid(self.actor_id).map_err(Error::internal)
     }
 
     pub fn consistency(&self) -> Consistency<'_> {
         Consistency {
             carried: &self.carried,
-            // The `av` claim arrives with slice B4b.
-            av: None,
+            av: self.av,
         }
+    }
+
+    /// The user, or `permission_denied` for link principals (they never reach user-only
+    /// operations, [R6]).
+    pub fn require_user(&self) -> Result<UserId, Error> {
+        self.user
+            .ok_or_else(|| Error::new(ErrorCode::PermissionDenied))
     }
 }
 
@@ -244,17 +320,45 @@ impl ResourcesApi {
             path: &path,
             dpop: dpops.first().map(String::as_str),
         };
-        let claims = self.auth.authorize(authorization.as_deref(), &ctx).await?;
         let unauth = || Error::new(ErrorCode::Unauthenticated);
-        let tenant = Uuid::parse_str(&claims.tid)
-            .ok()
-            .and_then(|u| TenantId::from_uuid(u).ok())
-            .ok_or_else(unauth)?;
-        let user = Uuid::parse_str(&claims.sub)
-            .ok()
-            .and_then(|u| UserId::from_uuid(u).ok())
-            .ok_or_else(unauth)?;
-        let principal = Principal::User(user);
+        let bearer = authorization
+            .as_deref()
+            .and_then(|v| v.split_once(' '))
+            .map(|(_, t)| t.trim());
+        let (tenant, user, principal, actor_id, av, claims) =
+            if bearer.is_some_and(cs_identity::link_token::is_link_token) {
+                // [R6] link principals: a `link+jwt` token, never an access token.
+                let lc = self
+                    .auth
+                    .authorize_link(&self.sharing.links, authorization.as_deref(), &ctx)
+                    .await?;
+                let tenant = lc.tenant().ok_or_else(unauth)?;
+                let link = lc.link_id().ok_or_else(unauth)?;
+                let principal = Principal::Link {
+                    link_share_id: link,
+                    acting_user: lc.acting_user(),
+                };
+                (tenant, None, principal, link, None, None)
+            } else {
+                let claims = self.auth.authorize(authorization.as_deref(), &ctx).await?;
+                let tenant = Uuid::parse_str(&claims.tid)
+                    .ok()
+                    .and_then(|u| TenantId::from_uuid(u).ok())
+                    .ok_or_else(unauth)?;
+                let user = Uuid::parse_str(&claims.sub)
+                    .ok()
+                    .and_then(|u| UserId::from_uuid(u).ok())
+                    .ok_or_else(unauth)?;
+                let av = claims.av.map(Epoch::from_wire);
+                (
+                    tenant,
+                    Some(user),
+                    Principal::User(user),
+                    user.into_uuid(),
+                    av,
+                    Some(claims),
+                )
+            };
         let sub = principal.subject();
         let mut values: Vec<String> = Vec::new();
         for v in headers.get_all(CONSISTENCY_HEADER).iter() {
@@ -289,7 +393,10 @@ impl ResourcesApi {
             user,
             principal,
             sub,
+            actor_id,
             carried,
+            av,
+            claims,
         })
     }
 
@@ -471,14 +578,19 @@ impl ResourcesApi {
         })
     }
 
-    /// The written requirement of committed outbox positions (resources domain).
+    /// The written requirement of committed outbox positions (resources and identity
+    /// domains; other domains do not enter authorization vectors).
     pub(crate) fn written(&self, outbox: &[OutboxRef], epoch: Epoch) -> Result<Requirement, Error> {
         let comps = outbox
             .iter()
-            .filter(|o| o.domain == DomainId::Resources)
+            .filter(|o| matches!(o.domain, DomainId::Resources | DomainId::Identity))
             .map(|o| VectorComponent {
-                cluster_id: self.resources_cluster,
-                domain_id: DomainId::Resources,
+                cluster_id: if o.domain == DomainId::Identity {
+                    self.sharing.identity_cluster
+                } else {
+                    self.resources_cluster
+                },
+                domain_id: o.domain.clone(),
                 partition: u32::try_from(o.partition).unwrap_or(0),
                 position: u64::try_from(o.sequence).unwrap_or(0),
             });

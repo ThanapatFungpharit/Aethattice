@@ -57,16 +57,21 @@ pub fn routes(api: Arc<ResourcesApi>, gate: Arc<dyn RevocationGate>) -> Router<A
         .route("/api/v2/resources/{id}/children", get(children))
         .route("/api/v2/spaces", get(list_spaces).post(create_space))
         .route("/api/v2/spaces/{id}/trash", get(space_trash))
-        .route("/api/v2/operations/{id}", get(get_operation))
-        .layer(Extension(api));
-    cs_api::protected(r, gate)
+        .route("/api/v2/operations/{id}", get(get_operation));
+    let r = crate::sharing::routes(r);
+    let r = crate::admin::routes(r);
+    let r = crate::directory::routes(r).layer(Extension(api.clone()));
+    // Link resolve is public: its not-found path is unaffected by node staleness (§6.7); the
+    // tokens it issues are only usable on protected routes.
+    let public = crate::sharing::public_routes().layer(Extension(api));
+    cs_api::protected(r, gate).merge(public)
 }
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-fn json_response(status: StatusCode, body: &Value) -> Result<Response, ApiError> {
+pub(crate) fn json_response(status: StatusCode, body: &Value) -> Result<Response, ApiError> {
     let bytes = serde_json::to_vec(body).map_err(Error::internal)?;
     let mut r = (status, bytes).into_response();
     r.headers_mut().insert(
@@ -78,7 +83,7 @@ fn json_response(status: StatusCode, body: &Value) -> Result<Response, ApiError>
     Ok(r)
 }
 
-fn etag_header(r: &mut Response, version: i64) -> Result<(), Error> {
+pub(crate) fn etag_header(r: &mut Response, version: i64) -> Result<(), Error> {
     let v = HeaderValue::from_str(&format!("\"{version}\"")).map_err(Error::internal)?;
     r.headers_mut().insert(header::ETAG, v);
     Ok(())
@@ -101,7 +106,7 @@ fn if_match(headers: &HeaderMap) -> Result<Option<i64>, Error> {
 }
 
 /// A JSON body (`application/json`); `None` when the body is empty and `optional`.
-fn parse_body<T: serde::de::DeserializeOwned>(
+pub(crate) fn parse_body<T: serde::de::DeserializeOwned>(
     headers: &HeaderMap,
     body: &Bytes,
     optional: bool,
@@ -123,7 +128,7 @@ fn parse_body<T: serde::de::DeserializeOwned>(
 }
 
 /// The idempotency key every mutation requires (App. C rule C4).
-fn require_key(k: IdempotencyKeyHeader) -> Result<IdempotencyKey, Error> {
+pub(crate) fn require_key(k: IdempotencyKeyHeader) -> Result<IdempotencyKey, Error> {
     k.0.ok_or_else(|| {
         invalid("An Idempotency-Key header is required for this operation.").with_field_error(
             cs_common::error::FieldError {
@@ -135,7 +140,7 @@ fn require_key(k: IdempotencyKeyHeader) -> Result<IdempotencyKey, Error> {
     })
 }
 
-fn digest(
+pub(crate) fn digest(
     method: &Method,
     route: &str,
     params: &[(&str, &str)],
@@ -153,7 +158,7 @@ fn digest(
     request_digest(method.as_str(), route, &p, b).map_err(Error::from)
 }
 
-fn scope(c: &Caller, key: &IdempotencyKey) -> Result<IdempotencyScope, Error> {
+pub(crate) fn scope(c: &Caller, key: &IdempotencyKey) -> Result<IdempotencyScope, Error> {
     Ok(IdempotencyScope {
         tenant_id: c.tenant,
         principal_id: c.actor()?,
@@ -172,7 +177,7 @@ struct StoredMutation {
     etag: Option<i64>,
 }
 
-fn store(
+pub(crate) fn store(
     status: StatusCode,
     view: &Value,
     written: &Requirement,
@@ -193,7 +198,7 @@ fn store(
 
 /// Render a mutation response from its stored form: body + `consistency_token`, the
 /// `CS-Consistency` header and the `ETag`.
-fn render(api: &ResourcesApi, c: &Caller, stored: &StoredResponse) -> Result<Response, ApiError> {
+pub(crate) fn render(api: &ResourcesApi, c: &Caller, stored: &StoredResponse) -> Result<Response, ApiError> {
     let s: StoredMutation = serde_json::from_slice(&stored.body).map_err(Error::internal)?;
     let written = Requirement::new(
         vector_from_wire(&s.vec).map_err(Error::internal)?,
@@ -276,7 +281,7 @@ macro_rules! mutate {
 }
 
 /// Map a write result: fence errors re-authorize, other errors are final.
-fn attempt<T>(r: Result<T, ResourceError>) -> Result<Attempt<T>, Error> {
+pub(crate) fn attempt<T>(r: Result<T, ResourceError>) -> Result<Attempt<T>, Error> {
     match r {
         Ok(t) => Ok(Attempt::Done(t)),
         Err(e) if fence_error(&e) => Ok(Attempt::Fence),
@@ -331,7 +336,7 @@ fn written_of(
     Ok(Requirement::new(v, epoch))
 }
 
-fn ctx_of(c: &Caller) -> Result<WriteCtx, Error> {
+pub(crate) fn ctx_of(c: &Caller) -> Result<WriteCtx, Error> {
     Ok(WriteCtx {
         tenant: c.tenant,
         actor: c.actor()?,
@@ -612,12 +617,21 @@ async fn purge(
             if let Some(f) = taken {
                 return Ok(f);
             }
+            // Rev 12 (1): once the root is `purging` the ordinary check no longer grants on
+            // it; the dedicated entry point evaluates `delete` on the root with lifecycle
+            // visibility ignored. Lifecycle and lock checks stay in the purge transaction.
             let started = Instant::now();
-            let a = api
-                .authorize(c, t, "delete", true)
+            let d = api
+                .gate
+                .check_purge_root(c.tenant, c.principal, t.id, c.consistency(), &api.aud)
                 .await
                 .map_err(ResourceError::from_platform)?;
-            ResourcesApi::fence(&a.decisions, started).map_err(ResourceError::platform)
+            if !d.allow {
+                return Err(ResourceError::platform(Error::new(
+                    ErrorCode::PermissionDenied,
+                )));
+            }
+            ResourcesApi::fence(std::slice::from_ref(&d), started).map_err(ResourceError::platform)
         })
     };
     let ctx = ctx_of(c)?;
@@ -660,7 +674,7 @@ struct PageQuery {
     cursor: Option<String>,
 }
 
-fn query_of(
+pub(crate) fn query_of(
     q: Result<Query<PageQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<PageQuery, Error> {
     q.map(|Query(q)| q)
@@ -942,7 +956,7 @@ async fn batch_move(
         "batch_move",
         &[
             c.tenant.as_bytes().as_slice(),
-            c.user.as_bytes().as_slice(),
+            c.actor_id.as_bytes().as_slice(),
             key.as_str().as_bytes(),
         ],
     );
@@ -1039,7 +1053,7 @@ async fn get_operation(
             .operation_actor(c.tenant, op)
             .await
             .map_err(Error::from)?
-            == Some(c.user.into_uuid())
+            == Some(c.actor_id)
     {
         tokio::spawn(run_batch(api.clone(), c.clone(), op));
     }

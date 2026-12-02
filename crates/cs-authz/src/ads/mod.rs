@@ -598,6 +598,46 @@ impl Ads {
             .await
     }
 
+    /// §8.1 `would_lock_out`: whether the principal would still hold `permission` on
+    /// `resource` if its inheritance were broken (`inherit = false`). Hypothetical
+    /// evaluation; never cached.
+    pub async fn check_without_inheritance(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        resource: ResourceId,
+        permission: &str,
+        consistency: Consistency<'_>,
+        aud: &str,
+    ) -> Result<Decision, Error> {
+        let req = self.requirement(tenant, consistency).await?;
+        let schemas = self.schemas.clone();
+        let max_rows = self.policy.ads_max_rows_per_check;
+        let ttl_ms = i64::try_from(self.policy.decision_cache_ttl_s.saturating_mul(1000))
+            .unwrap_or(i64::MAX);
+        let permission = permission.to_owned();
+        let work: Work<Decision> = Arc::new(move |tx, st| {
+            let (schemas, permission) = (schemas.clone(), permission.clone());
+            Box::pin(async move {
+                eval::check_in_tx_full(
+                    tx,
+                    &st,
+                    &principal,
+                    resource,
+                    &permission,
+                    &schemas,
+                    max_rows,
+                    ttl_ms,
+                    false,
+                    true,
+                )
+                .await
+            })
+        });
+        self.run_at(tenant, &req, &principal.subject(), aud, work)
+            .await
+    }
+
     /// The principal's effective role on `resource` (§8.1 `role_above_own`): the highest
     /// standard role R such that the principal holds every permission R's relations grant
     /// there (symbolic role permissions, [`crate::schema::role_permissions`]). `None` when it

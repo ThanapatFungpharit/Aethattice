@@ -246,6 +246,8 @@ pub(crate) struct Eval<'t> {
     /// Rev 12 (1): the purge root, evaluated with lifecycle visibility ignored (only by the
     /// purge executor's per-batch re-authorization, [`super::Ads::check_purge_root`]).
     pub lifecycle_exempt: Option<Uuid>,
+    /// §8.1 `would_lock_out`: evaluate as if this resource had `inherit = false`.
+    pub assume_no_inherit: Option<Uuid>,
 }
 
 impl<'t> Eval<'t> {
@@ -271,6 +273,7 @@ impl<'t> Eval<'t> {
             walked: BTreeMap::new(),
             walked_ids: HashSet::new(),
             lifecycle_exempt: None,
+            assume_no_inherit: None,
         }
     }
 
@@ -401,7 +404,9 @@ impl<'t> Eval<'t> {
                 Term::Parent(p) => {
                     // Inheritance stops at the first inherit = false and at the space root.
                     match (row.inherit, row.parent_id) {
-                        (true, Some(parent)) => self.eval(parent, p, depth + 1, walk).await?,
+                        (true, Some(parent)) if self.assume_no_inherit != Some(id) => {
+                            self.eval(parent, p, depth + 1, walk).await?
+                        }
                         _ => None,
                     }
                 }
@@ -566,6 +571,36 @@ pub(crate) async fn check_in_tx_opts(
     cache_ttl_ms: i64,
     exempt_target: bool,
 ) -> Result<Decision, DbError> {
+    check_in_tx_full(
+        tx,
+        st,
+        principal,
+        resource,
+        permission,
+        schemas,
+        max_rows,
+        cache_ttl_ms,
+        exempt_target,
+        false,
+    )
+    .await
+}
+
+/// [`check_in_tx_opts`]; `no_inherit_target`: evaluate as if the target had `inherit =
+/// false` (§8.1 `would_lock_out`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_in_tx_full(
+    tx: &mut DomainTx,
+    st: &StateSnapshot,
+    principal: &Principal,
+    resource: ResourceId,
+    permission: &str,
+    schemas: &SchemaCache,
+    max_rows: u32,
+    cache_ttl_ms: i64,
+    exempt_target: bool,
+    no_inherit_target: bool,
+) -> Result<Decision, DbError> {
     let tenant = *st.tenant.as_uuid();
     let mut budget = Budget::new(max_rows);
     let deny = |inputs: Vec<DecisionInput>, schema_version: Option<SchemaVersion>| {
@@ -589,6 +624,9 @@ pub(crate) async fn check_in_tx_opts(
     );
     if exempt_target {
         ev.lifecycle_exempt = Some(*resource.as_uuid());
+    }
+    if no_inherit_target {
+        ev.assume_no_inherit = Some(*resource.as_uuid());
     }
     let grant = ev
         .eval(*resource.as_uuid(), permission.to_owned(), 0, true)

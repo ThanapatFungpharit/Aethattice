@@ -549,6 +549,119 @@ fn validate_subject(s: &TupleSubject) -> Result<(), ResourceError> {
     }
 }
 
+/// The transaction of [`ResourceService::create_share`] (also the pivot of the guest-share
+/// saga, which validates the resource fence of its stored authorization).
+#[allow(clippy::too_many_arguments)]
+pub async fn create_share_tx(
+    tx: &mut DomainTx,
+    ctx: WriteCtx,
+    resource: ResourceId,
+    new: &NewShare,
+    fence: &ResourceFence,
+    router: &crate::routing::Router,
+    j: u32,
+) -> Result<ShareReceipt, DbError> {
+    let (r, _) = lock_target(tx, ctx.tenant, resource, &fence, false).await?;
+    if r.state != ResourceState::Active || r.type_name == TYPE_TENANT {
+        return fail(ResourceError::Conflict("this resource cannot be shared"));
+    }
+    let Some(relations) = RoleMirror::relations(tx, &r.type_name, &new.role).await? else {
+        return fail(invalid("The resource type has no mapping for this role."));
+    };
+    if let Some(exp) = new.expires_at_us
+        && exp <= db_now_us(tx).await?
+    {
+        return fail(invalid("expires_at must be in the future."));
+    }
+    let dup: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM shares WHERE tenant_id = $1 AND resource_id = $2 AND subject_kind = $3 \
+               AND subject_id = $4 AND state IN ('active', 'pending_approval') LIMIT 1",
+    )
+    .bind(ctx.tenant.as_uuid())
+    .bind(resource.as_uuid())
+    .bind(new.subject.kind.as_str())
+    .bind(new.subject.id)
+    .fetch_optional(tx.conn())
+    .await?;
+    if dup.is_some() {
+        return fail(ResourceError::Conflict(
+            "the subject already has a share on this resource; change its role instead",
+        ));
+    }
+    let state = if new.pending_approval {
+        "pending_approval"
+    } else {
+        "active"
+    };
+    let row: ShareRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO shares (tenant_id, resource_id, share_id, role, subject_kind, subject_id, sharer_id, \
+               message, expires_at, state, version) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
+               CASE WHEN $9::bigint IS NULL THEN NULL ELSE to_timestamp($9::bigint / 1000000.0) END, $10, 1) \
+             RETURNING {SHARE_COLS}"
+        )))
+        .bind(ctx.tenant.as_uuid())
+        .bind(resource.as_uuid())
+        .bind(new.share_id)
+        .bind(&new.role)
+        .bind(new.subject.kind.as_str())
+        .bind(new.subject.id)
+        .bind(ctx.actor.as_uuid())
+        .bind(new.message.as_deref())
+        .bind(new.expires_at_us)
+        .bind(state)
+        .fetch_one(tx.conn())
+        .await?;
+    let share = share_of(row)?;
+    let added = if new.pending_approval {
+        Vec::new()
+    } else {
+        schedule_expiry(
+            tx,
+            ctx.tenant,
+            "share",
+            share.share_id,
+            resource,
+            share.expires_at_us,
+        )
+        .await?;
+        insert_role_tuples(
+            tx,
+            ctx.tenant,
+            resource,
+            &relations,
+            &share.subject,
+            Some(share.share_id),
+            share.expires_at_us,
+        )
+        .await?
+    };
+    let pos = router.allocate(tx, ctx.tenant, resource, j).await?;
+    let after = acl_row(tx, &r, pos, AclRow::default()).await?;
+    let st = if new.pending_approval {
+        ShareState::PendingApproval
+    } else {
+        ShareState::Active
+    };
+    let out = share_event(
+        tx,
+        Some(ctx.actor),
+        &r,
+        &after,
+        &share,
+        SHARE_CREATED,
+        st,
+        added,
+        Vec::new(),
+    )
+    .await?;
+    Ok(ShareReceipt {
+        share,
+        resource: after,
+        outbox: vec![out],
+    })
+}
+
 impl ResourceService {
     /// Create a share (§8.1): share row, the role's tuples (none when pending approval),
     /// `acl_version + 1`, journal `acl_change`, outbox `share.created`. The resource must be
@@ -579,108 +692,9 @@ impl ResourceService {
         let router = self.router().clone();
         let f: TxFn<ShareReceipt> = Arc::new(move |tx| {
             let (fence, router, new) = (fence_c.clone(), router.clone(), new.clone());
-            Box::pin(async move {
-                let (r, _) = lock_target(tx, ctx.tenant, resource, &fence, false).await?;
-                if r.state != ResourceState::Active || r.type_name == TYPE_TENANT {
-                    return fail(ResourceError::Conflict("this resource cannot be shared"));
-                }
-                let Some(relations) = RoleMirror::relations(tx, &r.type_name, &new.role).await?
-                else {
-                    return fail(invalid("The resource type has no mapping for this role."));
-                };
-                if let Some(exp) = new.expires_at_us
-                    && exp <= db_now_us(tx).await?
-                {
-                    return fail(invalid("expires_at must be in the future."));
-                }
-                let dup: Option<i32> = sqlx::query_scalar(
-                    "SELECT 1 FROM shares WHERE tenant_id = $1 AND resource_id = $2 AND subject_kind = $3 \
-                       AND subject_id = $4 AND state IN ('active', 'pending_approval') LIMIT 1",
-                )
-                .bind(ctx.tenant.as_uuid())
-                .bind(resource.as_uuid())
-                .bind(new.subject.kind.as_str())
-                .bind(new.subject.id)
-                .fetch_optional(tx.conn())
-                .await?;
-                if dup.is_some() {
-                    return fail(ResourceError::Conflict(
-                        "the subject already has a share on this resource; change its role instead",
-                    ));
-                }
-                let state = if new.pending_approval {
-                    "pending_approval"
-                } else {
-                    "active"
-                };
-                let row: ShareRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                    "INSERT INTO shares (tenant_id, resource_id, share_id, role, subject_kind, subject_id, sharer_id, \
-                       message, expires_at, state, version) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
-                       CASE WHEN $9::bigint IS NULL THEN NULL ELSE to_timestamp($9::bigint / 1000000.0) END, $10, 1) \
-                     RETURNING {SHARE_COLS}"
-                )))
-                .bind(ctx.tenant.as_uuid())
-                .bind(resource.as_uuid())
-                .bind(new.share_id)
-                .bind(&new.role)
-                .bind(new.subject.kind.as_str())
-                .bind(new.subject.id)
-                .bind(ctx.actor.as_uuid())
-                .bind(new.message.as_deref())
-                .bind(new.expires_at_us)
-                .bind(state)
-                .fetch_one(tx.conn())
-                .await?;
-                let share = share_of(row)?;
-                let added = if new.pending_approval {
-                    Vec::new()
-                } else {
-                    schedule_expiry(
-                        tx,
-                        ctx.tenant,
-                        "share",
-                        share.share_id,
-                        resource,
-                        share.expires_at_us,
-                    )
-                    .await?;
-                    insert_role_tuples(
-                        tx,
-                        ctx.tenant,
-                        resource,
-                        &relations,
-                        &share.subject,
-                        Some(share.share_id),
-                        share.expires_at_us,
-                    )
-                    .await?
-                };
-                let pos = router.allocate(tx, ctx.tenant, resource, j).await?;
-                let after = acl_row(tx, &r, pos, AclRow::default()).await?;
-                let st = if new.pending_approval {
-                    ShareState::PendingApproval
-                } else {
-                    ShareState::Active
-                };
-                let out = share_event(
-                    tx,
-                    Some(ctx.actor),
-                    &r,
-                    &after,
-                    &share,
-                    SHARE_CREATED,
-                    st,
-                    added,
-                    Vec::new(),
-                )
-                .await?;
-                Ok(ShareReceipt {
-                    share,
-                    resource: after,
-                    outbox: vec![out],
-                })
-            })
+            Box::pin(
+                async move { create_share_tx(tx, ctx, resource, &new, &fence, &router, j).await },
+            )
         });
         self.write_idem_of(fence, idem, f).await
     }
