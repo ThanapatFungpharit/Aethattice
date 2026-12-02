@@ -6,8 +6,12 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { isWriteMethod, type HttpMethod } from "./client";
+import type { HttpMethod } from "./client";
+import { ADMIN_BODY_FIELDS, ADMIN_ROUTES } from "./admin";
+import { pathParams, sendsConsistency, sendsIdempotencyKey, type ApiRoute } from "./consistent";
+import { DIRECTORY_ROUTES } from "./directory";
 import { REQUEST_BODY_FIELDS, RESOURCE_ROUTES, decodeResource } from "./resources";
+import { SHARING_BODY_FIELDS, SHARING_ROUTES, decodeLink, decodeShare } from "./sharing";
 
 interface Op {
   method: HttpMethod;
@@ -111,21 +115,56 @@ function parseSchemas(): Map<string, Schema> {
   return out;
 }
 
-const M2_PREFIXES = ["/api/v2/resources", "/api/v2/spaces", "/api/v2/operations"];
-const ops = parseOps().filter((o) => M2_PREFIXES.some((p) => o.path.startsWith(p)));
+/** Routes the M1 clients cover (auth.ts, identity.ts, account.ts, webauthn.ts; checked by their own tests). */
+function isM1Route(path: string): boolean {
+  return path.startsWith("/api/v2/auth/") || path === "/api/v2/me" || path.startsWith("/api/v2/me/");
+}
+const ops = parseOps().filter((o) => o.path.startsWith("/api/v2/") && !isM1Route(o.path));
 const schemas = parseSchemas();
-const routes = Object.entries(RESOURCE_ROUTES);
+/** Every M2 client route table, by category. */
+const TABLES: Readonly<Record<string, Readonly<Record<string, ApiRoute>>>> = {
+  resources: RESOURCE_ROUTES,
+  sharing: SHARING_ROUTES,
+  directory: DIRECTORY_ROUTES,
+  admin: ADMIN_ROUTES,
+};
+const routes: [string, ApiRoute][] = Object.entries(TABLES).flatMap(([cat, table]) => Object.entries(table).map(([id, r]): [string, ApiRoute] => [`${cat}.${id}`, r]));
+const BODY_FIELDS = { ...REQUEST_BODY_FIELDS, ...SHARING_BODY_FIELDS, ...ADMIN_BODY_FIELDS };
+
+/**
+ * Known m2.yaml defects, where the client follows the contract text (and the server) instead of the YAML parameter
+ * list. Each is reported to the TL for a YAML fix; the test fails if the YAML changes so that an entry is stale.
+ * - directory: contract §10 says `?query=&cursor=`; the YAML declares `query` with `in: path` and omits `cursor`.
+ * - removeGroupMember: the YAML summary names `?kind=user|group`, but the parameter list omits it.
+ */
+const YAML_DEVIATIONS: Readonly<Record<string, { readonly extraQuery: readonly string[]; readonly notPath: readonly string[] }>> = {
+  "GET /api/v2/directory/users": { extraQuery: ["query", "cursor"], notPath: ["query"] },
+  "GET /api/v2/directory/groups": { extraQuery: ["query", "cursor"], notPath: ["query"] },
+  "DELETE /api/v2/admin/groups/{id}/members/{member}": { extraQuery: ["kind"], notPath: [] },
+};
 
 describe("M2 clients vs m2.yaml", () => {
   it("reads the document", () => {
-    expect(ops.length).toBeGreaterThanOrEqual(13);
+    expect(ops.length).toBeGreaterThanOrEqual(13 + 11 + 3 + 21);
     expect(schemas.get("Resource")?.required).toContain("urn");
   });
 
-  it("covers every M2 resource, space, listing, trash and operation route, and nothing else", () => {
+  it("covers every /api/v2 route except M1's auth and account routes, and nothing else", () => {
     const inYaml = ops.map((o) => `${o.method} ${o.path}`).sort();
     const inSdk = routes.map(([, r]) => `${r.method} ${r.path}`).sort();
     expect(inSdk).toEqual(inYaml);
+    expect(new Set(inSdk).size).toBe(inSdk.length);
+  });
+
+  it("every known YAML deviation is still present (remove the entry once m2.yaml is fixed)", () => {
+    for (const [key, dev] of Object.entries(YAML_DEVIATIONS)) {
+      const o = ops.find((x) => `${x.method} ${x.path}` === key);
+      expect(o, key).toBeDefined();
+      const q = o?.params.filter((p) => p.in === "query").map((p) => p.name) ?? [];
+      const pp = o?.params.filter((p) => p.in === "path").map((p) => p.name) ?? [];
+      for (const name of dev.extraQuery) expect(q, `${key} ${name}`).not.toContain(name);
+      for (const name of dev.notPath) expect(pp, `${key} ${name}`).toContain(name);
+    }
   });
 
   for (const [id, route] of routes) {
@@ -136,20 +175,21 @@ describe("M2 clients vs m2.yaml", () => {
         return found;
       };
       const refs = (): string[] => op().params.flatMap((p) => (p.ref !== undefined ? [p.ref.split("/").pop() ?? ""] : []));
+      const dev = YAML_DEVIATIONS[`${route.method} ${route.path}`];
 
       it("has the same query parameters", () => {
-        const q = op().params.filter((p) => p.in === "query").map((p) => p.name).sort();
-        expect([...route.query].sort()).toEqual(q);
+        const q = op().params.filter((p) => p.in === "query").map((p) => p.name ?? "");
+        expect([...route.query].sort()).toEqual([...new Set([...q, ...(dev?.extraQuery ?? [])])].sort());
       });
 
       it("has the same path parameters", () => {
-        const pp = op().params.filter((p) => p.in === "path").map((p) => p.name);
-        expect(pp).toEqual(route.path.includes("{id}") ? ["id"] : []);
+        const pp = op().params.filter((p) => p.in === "path").map((p) => p.name ?? "").filter((n) => !(dev?.notPath ?? []).includes(n));
+        expect(pp).toEqual(pathParams(route.path));
       });
 
-      it("sends CS-Consistency, and Idempotency-Key exactly on writes", () => {
-        expect(refs()).toContain("Consistency");
-        expect(refs().includes("IdempotencyKey")).toBe(isWriteMethod(route.method));
+      it("sends CS-Consistency and Idempotency-Key exactly where the route declares them", () => {
+        expect(refs().includes("Consistency")).toBe(sendsConsistency(route));
+        expect(refs().includes("IdempotencyKey")).toBe(sendsIdempotencyKey(route));
       });
 
       it("sends If-Match exactly where the route accepts it", () => {
@@ -169,14 +209,17 @@ describe("M2 clients vs m2.yaml", () => {
   }
 
   it("request bodies use exactly the schema fields", () => {
-    for (const [name, body] of Object.entries(REQUEST_BODY_FIELDS)) {
+    for (const [name, body] of Object.entries(BODY_FIELDS)) {
       const s = schemas.get(name);
       expect(s, name).toBeDefined();
-      expect([...body.fields].sort(), name).toEqual([...(s?.properties ?? [])].sort());
+      // PolicyPatch is "any subset of the TenantPolicy fields (except version)" and lists no properties itself.
+      const props =
+        name === "PolicyPatch" ? (schemas.get("TenantPolicy")?.properties ?? []).filter((p) => p !== "version" && p !== "consistency_token") : (s?.properties ?? []);
+      expect([...body.fields].sort(), name).toEqual([...props].sort());
       expect([...body.required].sort(), name).toEqual([...(s?.required ?? [])].sort());
     }
     const bodies = new Set(routes.map(([, r]) => r.body).filter((b): b is string => b !== null));
-    expect([...bodies].sort()).toEqual(Object.keys(REQUEST_BODY_FIELDS).sort());
+    expect([...bodies].sort()).toEqual(Object.keys(BODY_FIELDS).sort());
   });
 
   it("the Resource decoder knows every schema property and rejects a body missing any required one", () => {
@@ -207,5 +250,37 @@ describe("M2 clients vs m2.yaml", () => {
       delete partial[k];
       expect(() => decodeResource(partial), k).toThrow(TypeError);
     }
+  });
+
+  it("the Share and Link decoders know every schema property", () => {
+    const share: Record<string, unknown> = {
+      share_id: "s1",
+      resource_id: "r1",
+      role: "editor",
+      subject: { kind: "user", id: "u1" },
+      state: "active",
+      sharer_id: "u0",
+      message: null,
+      expires_at_us: null,
+      created_at_us: 1,
+      consistency_token: "tok",
+    };
+    expect(Object.keys(share).sort()).toEqual([...(schemas.get("Share")?.properties ?? [])].sort());
+    expect(Object.keys(decodeShare(share)).sort()).toEqual(Object.keys(share).sort());
+    const link: Record<string, unknown> = {
+      link_share_id: "l1",
+      resource_id: "r1",
+      role: "viewer",
+      audience: "tenant",
+      password_protected: false,
+      expires_at_us: null,
+      state: "active",
+      version: 1,
+      created_at_us: 1,
+      token: null,
+      consistency_token: "tok",
+    };
+    expect(Object.keys(link).sort()).toEqual([...(schemas.get("Link")?.properties ?? [])].sort());
+    expect(Object.keys(decodeLink(link)).sort()).toEqual(Object.keys(link).sort());
   });
 });

@@ -1,16 +1,19 @@
 // Typed clients for the M2 resource, space, listing, trash and operation routes (contract M2 §5, §7, §13;
 // docs/contracts/openapi/m2.yaml, checked by resources.openapi.test.ts). Every request goes through the
 // consistency-token store ([R11] [R19]).
-import type { ApiClient, HttpMethod } from "./client";
-import { isWriteMethod } from "./client";
 import {
-  CONSISTENCY_HEADER,
-  isConsistencyTokenInvalid,
-  type ConsistencyStore,
-  type ConsistencyTelemetry,
-} from "./consistency";
-import { idempotencyKey as defaultIdempotencyKey } from "./idempotency";
-import { isApiError } from "./problem";
+  ConsistentCaller,
+  fillPath,
+  sig,
+  writeOpts,
+  type ApiRoute,
+  type CallOptions,
+  type ConsistentCallerOptions,
+  type Invocation,
+  type VersionedWriteOptions,
+  type WriteOptions,
+} from "./consistent";
+import { int, isRecord, optInt, optToken, str, strOrNull } from "./wire";
 
 // ---- route table (the single source the client builds requests from; checked against m2.yaml) ----
 
@@ -29,21 +32,7 @@ export type ResourceRouteId =
   | "listTrash"
   | "getOperation";
 
-export interface ResourceRoute {
-  readonly method: HttpMethod;
-  /** OpenAPI path template, e.g. `/api/v2/resources/{id}:move`. */
-  readonly path: string;
-  /** Query parameters the client may send. */
-  readonly query: readonly string[];
-  /** Sends `If-Match` when the caller gives a version. */
-  readonly ifMatch: boolean;
-  /** Request body schema name in m2.yaml `components.schemas`, or null for no body. */
-  readonly body: string | null;
-  /** Success status. */
-  readonly success: number;
-  /** Success body schema name in m2.yaml `components.schemas`. */
-  readonly response: string;
-}
+export type ResourceRoute = ApiRoute;
 
 export const RESOURCE_ROUTES: Readonly<Record<ResourceRouteId, ResourceRoute>> = Object.freeze({
   createResource: { method: "POST", path: "/api/v2/resources", query: [], ifMatch: false, body: "CreateResource", success: 201, response: "Resource" },
@@ -73,9 +62,7 @@ export const REQUEST_BODY_FIELDS: Readonly<Record<string, { readonly fields: rea
 
 /** Fills `{id}` in a route path. IDs and URNs are percent-encoded; the `:verb` suffix stays literal. */
 export function routePath(route: ResourceRoute, id?: string): string {
-  if (!route.path.includes("{id}")) return route.path;
-  if (id === undefined || id.length === 0) throw new TypeError("route needs an id");
-  return route.path.replace("{id}", encodeURIComponent(id));
+  return fillPath(route.path, id !== undefined ? { id } : {});
 }
 
 // ---- URNs (spec §4.1: cs:{tenant}:{type}:{id}) ----
@@ -186,44 +173,6 @@ export const LISTING_ORDERS: readonly ListingOrder[] = ["name", "modified", "typ
 /** §7.3: page size ≤ 200. */
 export const MAX_PAGE_SIZE = 200;
 
-type Json = Record<string, unknown>;
-
-function isRecord(v: unknown): v is Json {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function str(r: Json, k: string): string {
-  const v = r[k];
-  if (typeof v !== "string" || v.length === 0) throw new TypeError(`${k} missing`);
-  return v;
-}
-
-function strOrNull(r: Json, k: string): string | null {
-  const v = r[k];
-  if (v === null || v === undefined) return null;
-  if (typeof v !== "string") throw new TypeError(`${k} must be a string or null`);
-  return v;
-}
-
-function int(r: Json, k: string): number {
-  const v = r[k];
-  if (typeof v !== "number" || !Number.isSafeInteger(v)) throw new TypeError(`${k} must be an integer`);
-  return v;
-}
-
-function optInt(r: Json, k: string): Partial<Record<string, number>> {
-  const v = r[k];
-  if (v === undefined || v === null) return {};
-  return { [k]: int(r, k) };
-}
-
-function optToken(r: Json): { consistency_token?: string } {
-  const v = r.consistency_token;
-  if (v === undefined) return {};
-  if (typeof v !== "string") throw new TypeError("consistency_token must be a string");
-  return { consistency_token: v };
-}
-
 const SPACE_KINDS: ReadonlySet<string> = new Set(["personal", "shared", "app_private"]);
 
 export function decodeResource(v: unknown): Resource {
@@ -315,33 +264,7 @@ export function decodeOperation(v: unknown): Operation {
 
 // ---- client ----
 
-export interface ResourcesClientOptions {
-  /** An authenticated client (its auth hook is the M1 session). */
-  readonly client: ApiClient;
-  readonly store: ConsistencyStore;
-  /** The current tenant (the access token's `tid`), or undefined when signed out. Keys the token store. */
-  readonly tenant: () => string | undefined;
-  /** Told when tokens are dropped after `consistency_token_invalid` ([R19]). */
-  readonly telemetry?: ConsistencyTelemetry;
-  readonly idempotencyKeyFactory?: () => string;
-}
-
-/** Options common to every call. */
-export interface CallOptions {
-  readonly signal?: AbortSignal;
-}
-
-/** Options of mutations. */
-export interface WriteOptions extends CallOptions {
-  /** Idempotency-Key; a fresh one per call by default, reused by the client's retries (App. C rule C4). */
-  readonly idempotencyKey?: string;
-}
-
-/** Options of mutations that accept `If-Match`. */
-export interface VersionedWriteOptions extends WriteOptions {
-  /** The resource version the change is based on; sent as `If-Match: "<version>"` (§5.2). */
-  readonly ifVersion?: number;
-}
+export type ResourcesClientOptions = ConsistentCallerOptions;
 
 export interface PageOptions extends CallOptions {
   readonly pageSize?: number;
@@ -367,22 +290,8 @@ export interface RestoreInput {
   readonly name?: string;
 }
 
-interface Invocation<T> {
-  readonly id?: string;
-  readonly query?: Readonly<Record<string, string | number | undefined>>;
-  readonly body?: unknown;
-  readonly ifVersion?: number;
-  readonly idempotencyKey?: string;
-  readonly signal?: AbortSignal;
-  readonly decode: (body: unknown) => T;
-}
-
 function checkPageSize(n: number | undefined): void {
   if (n !== undefined && (!Number.isInteger(n) || n < 1 || n > MAX_PAGE_SIZE)) throw new RangeError("page size must be 1..200");
-}
-
-function sig(signal: AbortSignal | undefined): { signal?: AbortSignal } {
-  return signal !== undefined ? { signal } : {};
 }
 
 /**
@@ -398,29 +307,21 @@ function sig(signal: AbortSignal | undefined): { signal?: AbortSignal } {
  *   the ApiClient's D.3 policy with backoff, every attempt with the same tokens and Idempotency-Key.
  */
 export class ResourcesClient {
-  private readonly client: ApiClient;
-  private readonly store: ConsistencyStore;
-  private readonly tenant: () => string | undefined;
-  private readonly telemetry: ConsistencyTelemetry | undefined;
-  private readonly newKey: () => string;
+  private readonly caller: ConsistentCaller;
 
   constructor(opts: ResourcesClientOptions) {
-    this.client = opts.client;
-    this.store = opts.store;
-    this.tenant = opts.tenant;
-    this.telemetry = opts.telemetry;
-    this.newKey = opts.idempotencyKeyFactory ?? defaultIdempotencyKey;
+    this.caller = new ConsistentCaller(opts);
   }
 
   /** `POST /api/v2/resources` (§5.1): 201 after the creation pivot. */
   createResource(input: CreateResourceInput, opts: WriteOptions = {}): Promise<Resource> {
-    return this.call("createResource", { body: input, decode: decodeResource, ...this.writeOpts(opts) });
+    return this.call("createResource", { body: input, decode: decodeResource, ...writeOpts(opts) });
   }
 
   /** `POST /api/v2/resources:batchMove` (§5.6): 202 with the operation. */
   batchMove(items: readonly string[], destination: string, opts: WriteOptions = {}): Promise<OperationAccepted> {
     if (items.length < 1 || items.length > 10_000) throw new RangeError("batch move takes 1..10000 items");
-    return this.call("batchMove", { body: { items, destination }, decode: decodeOperationAccepted, ...this.writeOpts(opts) });
+    return this.call("batchMove", { body: { items, destination }, decode: decodeOperationAccepted, ...writeOpts(opts) });
   }
 
   /** `GET /api/v2/resources/{id}` (ID or URN). */
@@ -430,33 +331,33 @@ export class ResourcesClient {
 
   /** `PATCH /api/v2/resources/{id}` with a new name (§5.2). */
   rename(id: string, name: string, opts: VersionedWriteOptions = {}): Promise<Resource> {
-    return this.call("updateResource", { id, body: { name }, decode: decodeResource, ...this.writeOpts(opts) });
+    return this.call("updateResource", { id, body: { name }, decode: decodeResource, ...writeOpts(opts) });
   }
 
   /** `PATCH /api/v2/resources/{id}` with new metadata (§5.2). */
   updateMetadata(id: string, metadata: Readonly<Record<string, unknown>>, opts: VersionedWriteOptions = {}): Promise<Resource> {
-    return this.call("updateResource", { id, body: { metadata }, decode: decodeResource, ...this.writeOpts(opts) });
+    return this.call("updateResource", { id, body: { metadata }, decode: decodeResource, ...writeOpts(opts) });
   }
 
   /** `POST /api/v2/resources/{id}:move` (§5.3). */
   move(id: string, parent: string, opts: VersionedWriteOptions = {}): Promise<Resource> {
-    return this.call("moveResource", { id, body: { parent }, decode: decodeResource, ...this.writeOpts(opts) });
+    return this.call("moveResource", { id, body: { parent }, decode: decodeResource, ...writeOpts(opts) });
   }
 
   /** `POST /api/v2/resources/{id}:trash` (§5.4). */
   trash(id: string, opts: VersionedWriteOptions = {}): Promise<Resource> {
-    return this.call("trashResource", { id, decode: decodeResource, ...this.writeOpts(opts) });
+    return this.call("trashResource", { id, decode: decodeResource, ...writeOpts(opts) });
   }
 
   /** `POST /api/v2/resources/{id}:restore` (§5.4). */
   restore(id: string, input: RestoreInput = {}, opts: VersionedWriteOptions = {}): Promise<Resource> {
     const body = { ...(input.parent !== undefined && { parent: input.parent }), ...(input.name !== undefined && { name: input.name }) };
-    return this.call("restoreResource", { id, body, decode: decodeResource, ...this.writeOpts(opts) });
+    return this.call("restoreResource", { id, body, decode: decodeResource, ...writeOpts(opts) });
   }
 
   /** `POST /api/v2/resources/{id}:purge` (§5.5). */
   purge(id: string, opts: WriteOptions = {}): Promise<Purged> {
-    return this.call("purgeResource", { id, decode: decodePurged, ...this.writeOpts(opts) });
+    return this.call("purgeResource", { id, decode: decodePurged, ...writeOpts(opts) });
   }
 
   /** `GET /api/v2/resources/{id}/children` (§7). */
@@ -478,7 +379,7 @@ export class ResourcesClient {
 
   /** `POST /api/v2/spaces`: a shared space owned by the caller. */
   createSpace(name: string, opts: WriteOptions = {}): Promise<Resource> {
-    return this.call("createSpace", { body: { name }, decode: decodeResource, ...this.writeOpts(opts) });
+    return this.call("createSpace", { body: { name }, decode: decodeResource, ...writeOpts(opts) });
   }
 
   /** `GET /api/v2/spaces/{id}/trash` (§5.4). */
@@ -497,57 +398,8 @@ export class ResourcesClient {
     return this.call("getOperation", { id, query: { items_from: opts.itemsFrom, limit: opts.limit }, decode: decodeOperation, ...sig(opts.signal) });
   }
 
-  private writeOpts(opts: VersionedWriteOptions): { ifVersion?: number; idempotencyKey?: string; signal?: AbortSignal } {
-    return {
-      ...(opts.ifVersion !== undefined && { ifVersion: opts.ifVersion }),
-      ...(opts.idempotencyKey !== undefined && { idempotencyKey: opts.idempotencyKey }),
-      ...sig(opts.signal),
-    };
+  private call<T>(routeId: ResourceRouteId, inv: Invocation<T> & { readonly id?: string }): Promise<T> {
+    const { id, ...rest } = inv;
+    return this.caller.call(RESOURCE_ROUTES[routeId], { ...rest, ...(id !== undefined && { params: { id } }) });
   }
-
-  private async call<T>(routeId: ResourceRouteId, inv: Invocation<T>): Promise<T> {
-    const route = RESOURCE_ROUTES[routeId];
-    const path = routePath(route, inv.id);
-    const write = isWriteMethod(route.method);
-    const key = write ? (inv.idempotencyKey ?? this.newKey()) : undefined;
-    const tenant = this.tenant();
-    const generation = this.store.generation;
-    let sent = tenant !== undefined ? this.store.select(tenant) : [];
-    let retried = false;
-    for (;;) {
-      const headers: Record<string, string> = {};
-      if (sent.length > 0) headers[CONSISTENCY_HEADER] = sent.join(",");
-      if (route.ifMatch && inv.ifVersion !== undefined) headers["If-Match"] = `"${inv.ifVersion}"`;
-      const query = Object.fromEntries(Object.entries(inv.query ?? {}).filter(([k]) => route.query.includes(k)));
-      try {
-        const r = await this.client.request<T>(route.method, path, {
-          headers,
-          query,
-          ...(inv.body !== undefined && { body: inv.body }),
-          ...(key !== undefined && { idempotencyKey: key }),
-          ...sig(inv.signal),
-          decode: inv.decode,
-        });
-        if (write && tenant !== undefined && this.store.generation === generation) {
-          const token = r.headers.get(CONSISTENCY_HEADER) ?? bodyToken(r.data);
-          if (token !== undefined && token.length > 0) this.store.supersede(tenant, sent, token);
-        }
-        return r.data;
-      } catch (e) {
-        if (!isApiError(e) || !isConsistencyTokenInvalid(e.problem) || tenant === undefined || sent.length === 0) throw e;
-        this.store.drop(tenant, sent);
-        const retry = !write && !retried;
-        this.telemetry?.({ kind: "consistency_tokens_dropped", count: sent.length, retried: retry });
-        if (!retry) throw e;
-        retried = true;
-        sent = this.store.select(tenant);
-      }
-    }
-  }
-}
-
-function bodyToken(data: unknown): string | undefined {
-  if (!isRecord(data)) return undefined;
-  const t = data.consistency_token;
-  return typeof t === "string" ? t : undefined;
 }
