@@ -74,6 +74,38 @@ impl cs_api::RevocationGate for Gate {
     }
 }
 
+/// Captures every notifier hand-off (invitation links are secrets: only tests read them).
+#[derive(Default)]
+pub struct Capture {
+    pub sent: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait::async_trait]
+impl cs_identity::notify::Notifier for Capture {
+    async fn recovery_link(
+        &self,
+        to: &str,
+        token: &cs_common::secret::Secret<String>,
+    ) -> Result<(), cs_common::Error> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((to.to_owned(), token.expose_secret().clone()));
+        Ok(())
+    }
+    async fn invitation_link(
+        &self,
+        to: &str,
+        token: &cs_common::secret::Secret<String>,
+    ) -> Result<(), cs_common::Error> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((to.to_owned(), token.expose_secret().clone()));
+        Ok(())
+    }
+}
+
 pub struct Env {
     pub t: Option<TestDomains>,
     pub az: DomainPool,
@@ -92,6 +124,7 @@ pub struct Env {
     pub admin: IdentityAdmin,
     pub auth: Arc<AuthService>,
     pub tenant: TenantId,
+    pub notifier: Arc<Capture>,
     /// Heartbeats are published while true (false: the node goes stale after S).
     pub heartbeats: Arc<AtomicBool>,
     /// The background resources worker runs while false.
@@ -199,19 +232,39 @@ pub async fn setup() -> Option<Env> {
     let svc = ResourceService::new(rs.clone(), ResourcesPolicy::default()).unwrap();
     let mut pools = BTreeMap::new();
     pools.insert(RS, rs.clone());
+    pools.insert(ID, id.clone());
     let mut exec = SagaExecutor::new(ops.clone(), pools);
     exec.register(Arc::new(CreationSaga::with_router(
         ResourcesPolicy::default(),
         svc.router().clone(),
     )))
     .unwrap();
-    let exec = Arc::new(exec);
-    let auth = Arc::new(AuthService::new(
-        id.clone(),
-        kms.clone(),
-        DOMAIN,
-        SessionPolicy::default(),
+    let guest_saga = Arc::new(cs_resources_http::GuestShareSaga::new(
+        svc.router().clone(),
+        64,
+        86_400,
     ));
+    exec.register(guest_saga.clone()).unwrap();
+    let exec = Arc::new(exec);
+    let auth = Arc::new(
+        AuthService::new(id.clone(), kms.clone(), DOMAIN, SessionPolicy::default())
+            .with_epochs(Arc::new(cs_resources_http::AuthzEpochSource(az.clone()))),
+    );
+    let notifier = Arc::new(Capture::default());
+    let sharing = cs_resources_http::SharingParts {
+        admin: IdentityAdmin::new(id.clone()).unwrap(),
+        policies: cs_identity::tenant_policy::PolicyStore::new(id.clone()),
+        invitations: cs_identity::invitations::Invitations::new(id.clone(), 86_400),
+        notifier: notifier.clone(),
+        links: cs_identity::link_token::LinkTokens::new(kms.clone(), DOMAIN),
+        link_limiter: Arc::new(cs_identity::ratelimit::RateLimiter::local_only(
+            cs_identity::ratelimit::RateLimits::default(),
+        )),
+        identity_cluster: IC,
+        argon2_concurrency: 4,
+        argon2_params: cs_resources_http::LinkPasswordParams::default(),
+        guest_saga,
+    };
     let cursor_keys = cs_authz::secrets::load(&az, kms.as_ref(), "listing-cursor")
         .await
         .unwrap();
@@ -231,6 +284,7 @@ pub async fn setup() -> Option<Env> {
             aud: AUD.into(),
             resources_cluster: RC,
             idempotency_retention_hours: 48,
+            sharing,
         })
         .unwrap(),
     );
@@ -287,6 +341,7 @@ pub async fn setup() -> Option<Env> {
         admin,
         auth,
         tenant,
+        notifier,
         heartbeats,
         worker_paused,
         stop,
