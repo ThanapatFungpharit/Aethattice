@@ -16,6 +16,9 @@
 //!   the resources share index, so a saga that touched the guest meanwhile always wins. No
 //!   compensation ever disables a user [R14].
 
+// Errors are the platform error (App. D) on the cold path.
+#![allow(clippy::result_large_err)]
+
 use crate::admin::{
     AdminResult, UserKind, UserStatus, app, is_unique_violation, require_active_tenant,
 };

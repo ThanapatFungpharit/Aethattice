@@ -18,6 +18,9 @@
 //! The authz projector decides whether the change tightens (§6.5 [R4]); a tenant projection
 //! rebuild re-reads this document from the identity snapshot (rev 10 (5)).
 
+// Errors are the platform error (App. D) on the cold path.
+#![allow(clippy::result_large_err)]
+
 use crate::admin::{AdminError, AdminResult};
 use crate::events::{AuthzPolicyValues, EVENT_VERSION, TENANT_POLICY_CHANGED, TenantPolicyChanged};
 use cs_common::error::{Error, ErrorCode, FieldError};
@@ -307,7 +310,7 @@ impl TenantPolicy {
             return false;
         };
         let d = domain.to_ascii_lowercase();
-        self.guest_domains_allowlist.iter().any(|a| *a == d)
+        self.guest_domains_allowlist.contains(&d)
     }
 
     /// The JSON view of the admin API.

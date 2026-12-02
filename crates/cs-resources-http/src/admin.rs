@@ -120,6 +120,7 @@ async fn prior(
 }
 
 /// Store and render the response of an identity write.
+#[allow(clippy::too_many_arguments)]
 async fn finish_identity(
     api: &ResourcesApi,
     c: &Caller,
@@ -684,6 +685,7 @@ struct KindQ {
     kind: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn remove_member(
     Extension(api): Extension<Arc<ResourcesApi>>,
     method: Method,

@@ -561,7 +561,7 @@ pub async fn create_share_tx(
     router: &crate::routing::Router,
     j: u32,
 ) -> Result<ShareReceipt, DbError> {
-    let (r, _) = lock_target(tx, ctx.tenant, resource, &fence, false).await?;
+    let (r, _) = lock_target(tx, ctx.tenant, resource, fence, false).await?;
     if r.state != ResourceState::Active || r.type_name == TYPE_TENANT {
         return fail(ResourceError::Conflict("this resource cannot be shared"));
     }
