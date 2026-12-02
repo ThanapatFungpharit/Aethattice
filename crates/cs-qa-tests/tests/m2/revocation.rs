@@ -354,7 +354,7 @@ async fn resource_side_revocations_within_bound() {
 
         // resource.moved: out of the folder bob can view.
         let shared = w.folder(alice, &o.folder, &format!("mv{i}")).await;
-        let it = w.item(alice, &shared, "moved").await;
+        let it = w.item(alice, &shared, &format!("moved{i}")).await;
         w.share_user(alice, &shared, bob, "Viewer")
             .await
             .expect(201);

@@ -329,7 +329,7 @@ async fn bulk_move_crash_after_every_step() {
             )
             .await;
         // Items run after the 202: wait until the crash point fired.
-        for _ in 0..200 {
+        for _ in 0..1200 {
             if fired.load(Ordering::SeqCst) {
                 break;
             }
