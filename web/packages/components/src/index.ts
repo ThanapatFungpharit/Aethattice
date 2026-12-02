@@ -9,3 +9,5 @@ export { CsListing, type ListingAction, type ListingActionDetail, type ListingEn
 export { CsTrashView, type TrashEntryDetail, type TrashSource } from "./cs-trash-view";
 export { CsResourcePicker, type PickDetail, type PickerEntry, type PickerMode, type PickerSource } from "./cs-resource-picker";
 export { LocaleController, deepActiveElement, formatMicros, problemOf, tabbableElements, typeLabel } from "./shared";
+export { CsPeoplePicker, looksLikeEmail, userLabel, type PeopleChangeDetail, type PeopleSource, type PersonPick } from "./cs-people-picker";
+export { CsShareDialog, endOfDayMicros, microsToDate, sharingDetailMessage, type ShareDialogSource } from "./cs-share-dialog";
