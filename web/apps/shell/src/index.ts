@@ -3,9 +3,13 @@ import {
   ApiClient,
   AuthSession,
   ConsistencyStore,
+  DirectoryClient,
   DpopKeyManager,
+  LinkSession,
   ResourcesClient,
+  SharingClient,
   bindConsistencyStore,
+  bindLinkSession,
   browserCredentials,
   httpRefreshTransport,
   installTokens,
@@ -31,6 +35,12 @@ const authedClient = new ApiClient({ baseUrl, auth: session, dpop });
 const consistency = new ConsistencyStore();
 bindConsistencyStore(consistency, session);
 const resources = new ResourcesClient({ client: authedClient, store: consistency, tenant: () => session.tenantId });
+const sharing = new SharingClient({ client: authedClient, store: consistency, tenant: () => session.tenantId });
+const directory = new DirectoryClient({ client: authedClient, store: consistency, tenant: () => session.tenantId });
+// M2 §8.3 [R6]: link tokens live only in memory, are sent only by the link's own client, and go with the session.
+// A signed-in user resolves with their access token (tenant-audience links need it); otherwise anonymously.
+const links = new LinkSession({ baseUrl, dpop, resolver: () => (session.state.authenticated ? authedClient : client) });
+bindLinkSession(links, session);
 const worker = new Worker(new URL("./opaque-worker.ts", import.meta.url), { type: "module" });
 const engine = workerOpaqueEngine(worker);
 
@@ -39,6 +49,9 @@ app.client = client;
 app.identity = { client, engine, session };
 app.authedClient = authedClient;
 app.resources = resources;
+app.sharing = sharing;
+app.directory = directory;
+app.links = links;
 // WebAuthn (contract §2.2): the browser API directly; passkey options are hidden where it is unavailable.
 app.credentials = browserCredentials();
 app.showDevLink = import.meta.env.DEV;

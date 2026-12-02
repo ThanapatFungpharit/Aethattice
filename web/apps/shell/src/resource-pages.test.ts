@@ -1,4 +1,17 @@
-import { ApiClient, AuthSession, ConsistencyStore, ResourcesClient, RetryPolicy, noAuthChannel, noCrossTabLock, type Clock, type IdentityDeps } from "@cs/sdk";
+import {
+  ApiClient,
+  AuthSession,
+  ConsistencyStore,
+  DirectoryClient,
+  LinkSession,
+  ResourcesClient,
+  RetryPolicy,
+  SharingClient,
+  noAuthChannel,
+  noCrossTabLock,
+  type Clock,
+  type IdentityDeps,
+} from "@cs/sdk";
 import type { CsTextField } from "@cs/components";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import "./cs-shell-app";
@@ -34,6 +47,7 @@ interface Req {
   path: string;
   search: string;
   consistency: string | null;
+  auth: string | null;
   body: unknown;
 }
 
@@ -53,7 +67,8 @@ function backend() {
     const method = init?.method ?? "GET";
     const path = decodeURIComponent(url.pathname);
     const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, string>) : undefined;
-    reqs.push({ method, path, search: url.search, consistency: new Headers(init?.headers).get("CS-Consistency"), body });
+    const headers = new Headers(init?.headers);
+    reqs.push({ method, path, search: url.search, consistency: headers.get("CS-Consistency"), auth: headers.get("Authorization"), body });
     const o = overrides.get(`${method} ${path}`);
     if (o) return Promise.resolve(o());
     const find = (ref: string) => [...resources.values()].find((r) => r.id === ref || urn(r) === ref);
@@ -68,6 +83,16 @@ function backend() {
       if (!parent) return Promise.resolve(problem("not_found", 404));
       const items = [...resources.values()].filter((r) => r.parent_id === parent.id).map((r) => ({ id: r.id, name: r.name, type: r.type, modified_at_us: 1 }));
       return Promise.resolve(json({ items, next_cursor: null }));
+    }
+    if (method === "GET" && (m = /^\/api\/v2\/resources\/([^/]+)\/shares$/.exec(path))) {
+      return Promise.resolve(json({ items: [], inherit: find(m[1]!)?.id !== ARCHIVE.id, next_cursor: null }));
+    }
+    if (method === "GET" && /^\/api\/v2\/resources\/([^/]+)\/links$/.test(path)) return Promise.resolve(json({ items: [] }));
+    if (method === "POST" && path === "/api/v2/links/resolve") {
+      // ls1.open: no password; ls1.locked: password "correct horse"; anything else: unknown.
+      const ok = body?.token === "ls1.open" || (body?.token === "ls1.locked" && body.password === "correct horse");
+      if (!ok) return Promise.resolve(problem("not_found", 404));
+      return Promise.resolve(json({ link_token: LINK_JWT, token_type: "Bearer", expires_in: 600, resource_id: FOLDER.id, role: "viewer" }));
     }
     if (method === "POST" && path === "/api/v2/resources") {
       const r = { id: `0190c1d2-0000-7000-8000-0000000001${String(resources.size).padStart(2, "0")}`, type: body?.type ?? "", name: body?.name ?? "", parent_id: body?.parent ?? null };
@@ -111,6 +136,8 @@ function backend() {
   return { fetchFn, reqs, overrides, trashed };
 }
 
+const LINK_JWT = `h.${btoa(JSON.stringify({ tid: T, sub: "link:l1" })).replace(/=+$/, "")}.s`;
+
 function jwt(claims: Record<string, string>): string {
   const b64 = btoa(JSON.stringify(claims)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
   return `h.${b64}.s`;
@@ -148,15 +175,21 @@ async function mountShell(path: string, opts: { signedIn?: boolean } = {}) {
   const authedClient = new ApiClient({ baseUrl: "https://shell.test", fetch: be.fetchFn, clock, auth: session, retryPolicy: new RetryPolicy() });
   const store = new ConsistencyStore();
   const resources = new ResourcesClient({ client: authedClient, store, tenant: () => session.tenantId });
+  const sharing = new SharingClient({ client: authedClient, store, tenant: () => session.tenantId });
+  const directory = new DirectoryClient({ client: authedClient, store, tenant: () => session.tenantId });
+  const links = new LinkSession({ baseUrl: "https://shell.test", fetch: be.fetchFn, clock, retryPolicy: RetryPolicy.none(), resolver: () => (session.state.authenticated ? authedClient : client) });
   const el = document.createElement("cs-shell-app");
   el.client = client;
   el.identity = { client, engine: {} as IdentityDeps["engine"], session };
   el.authedClient = authedClient;
   el.resources = resources;
+  el.sharing = sharing;
+  el.directory = directory;
+  el.links = links;
   if (opts.signedIn !== false) el.user = { tenant: T, login: "alice" };
   document.body.appendChild(el);
   await settle(el);
-  return { el, be, store };
+  return { el, be, store, links };
 }
 
 function browser(el: CsShellApp) {
@@ -180,7 +213,7 @@ describe("routeFromPath (spec §14.1 URL space)", () => {
     expect(routeFromPath("/index.html")).toBeUndefined();
     expect(routeFromPath(`/r/${urn(FOLDER)}`)).toEqual({ route: "resource", urn: urn(FOLDER) });
     expect(routeFromPath(`/r/${encodeURIComponent(urn(FOLDER))}`)).toEqual({ route: "resource", urn: urn(FOLDER) });
-    expect(routeFromPath("/s/abc.def")).toEqual({ route: "link" });
+    expect(routeFromPath("/s/abc.def")).toEqual({ route: "link", token: "abc.def" });
     expect(routeFromPath("/com.example.drive/files/1")).toEqual({ route: "app", appId: "com.example.drive" });
     expect(routeFromPath("/r/")).toEqual({ route: "app", appId: "r" });
   });
@@ -387,16 +420,115 @@ describe("trash page, placeholders and app routes", () => {
     expect(sr(sr(el).querySelector("cs-shared-page")).querySelector("p")?.textContent).toBe("Items that others share with you will appear here.");
   });
 
-  it("shows the link placeholder for /s/{token} without reading the token", async () => {
-    const { el, be } = await mountShell("/s/secret-link-token");
-    expect(sr(sr(el).querySelector("cs-link-page")).querySelector("p")?.textContent).toBe("Opening shared links is not available yet.");
-    expect(be.reqs.some((r) => r.path.includes("secret-link-token") || r.search.includes("secret-link-token"))).toBe(false);
-  });
-
   it("answers application routes with a 404 page until M5", async () => {
     const { el } = await mountShell("/com.example.drive/files");
     const page = sr(el).querySelector("cs-app-not-found");
     expect(page?.getAttribute("app-id")).toBe("com.example.drive");
     expect(sr(page).querySelector("h1")?.textContent).toBe("Application not found");
+  });
+});
+
+describe("sharing in the resource browser", () => {
+  it("opens the share dialog for the open resource, bound to its shares and links", async () => {
+    const { el, be } = await mountShell(`/r/${urn(FOLDER)}`);
+    const b = browser(el);
+    await settle(b);
+    const share = sr(b).querySelector("cs-button.share");
+    expect(share?.textContent.trim()).toBe("Share");
+    press(share);
+    await settle(b);
+    const dialog = sr(b).querySelector("cs-share-dialog");
+    await settle(dialog);
+    expect(dialog?.open).toBe(true);
+    expect(dialog?.getAttribute("resource-name")).toBe("Reports");
+    expect(dialog?.canInherit).toBe(true);
+    expect(be.reqs.some((r) => r.method === "GET" && r.path === `/api/v2/resources/${FOLDER.id}/shares`)).toBe(true);
+    expect(be.reqs.some((r) => r.method === "GET" && r.path === `/api/v2/resources/${FOLDER.id}/links`)).toBe(true);
+    expect(dialog?.linkHref?.("ls1.a.b")).toBe(`${location.origin}/s/ls1.a.b`);
+    expect(sr(dialog).querySelector(".no-shares")?.textContent).toBe("Nobody has been given access directly.");
+  });
+
+  it("shows the inheritance-break indicator on a resource that does not inherit", async () => {
+    const { el, be } = await mountShell(`/r/${urn(ARCHIVE)}`);
+    be.overrides.set(`GET /api/v2/resources/${urn(ARCHIVE)}`, () => json({ ...full(ARCHIVE), inherit: false }));
+    const b = browser(el);
+    await b.reload();
+    await settle(b);
+    expect(sr(b).querySelector(".inherit-off")?.textContent).toContain("Inheritance off");
+  });
+});
+
+describe("link page (/s/{token})", () => {
+  it("resolves the link and opens the shared resource with the link token, never the user's", async () => {
+    const { el, be } = await mountShell("/s/ls1.open");
+    const page = sr(el).querySelector("cs-link-page");
+    await settle(page);
+    const resolve = be.reqs.find((r) => r.path === "/api/v2/links/resolve");
+    expect(resolve?.body).toEqual({ token: "ls1.open" });
+    const get = be.reqs.find((r) => r.method === "GET" && r.path === `/api/v2/resources/${FOLDER.id}`);
+    expect(get?.auth).toBe(`Bearer ${LINK_JWT}`);
+    expect(sr(page).querySelector("h1")?.textContent).toBe("Reports");
+    expect(sr(page).querySelector(".link-scope")?.textContent).toBe("Shared with you through a link (Viewer)");
+    const listing = sr(page).querySelector("cs-listing");
+    await settle(listing);
+    expect(be.reqs.find((r) => r.path === `/api/v2/resources/${FOLDER.id}/children`)?.auth).toBe(`Bearer ${LINK_JWT}`);
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it("shows one generic page for unknown links, asks for a password there, and opens a password link", async () => {
+    const { el, be } = await mountShell("/s/ls1.locked", { signedIn: false });
+    const page = sr(el).querySelector("cs-link-page");
+    await settle(page);
+    const unavailable = sr(page).querySelector('[data-state="link-unavailable"]');
+    expect(unavailable?.querySelector("h1")?.textContent).toBe("This link is not available");
+    expect(sr(page).querySelector(".sign-in-hint")).not.toBeNull();
+    const field = sr(page).querySelector("cs-text-field.link-password");
+    expect(field?.getAttribute("type")).toBe("password");
+    if (!page) throw new Error("no page");
+    page.password = "wrong password";
+    await page.resolve("wrong password");
+    // A wrong password reads exactly like an unknown link.
+    expect(sr(page).querySelector('[data-state="link-unavailable"] h1')?.textContent).toBe("This link is not available");
+    await page.resolve("correct horse");
+    await settle(page);
+    expect(sr(page).querySelector("h1")?.textContent).toBe("Reports");
+    expect(be.reqs.filter((r) => r.path === "/api/v2/links/resolve").map((r) => r.body)).toEqual([
+      { token: "ls1.locked" },
+      { token: "ls1.locked", password: "wrong password" },
+      { token: "ls1.locked", password: "correct horse" },
+    ]);
+    // The password is not kept.
+    expect(page.password).toBe("");
+  });
+
+  it("shows the same page for unknown, revoked and expired links", async () => {
+    const texts: string[] = [];
+    for (const token of ["ls1.unknown", "ls1.revoked", "ls1.expired"]) {
+      const { el } = await mountShell(`/s/${token}`);
+      const page = sr(el).querySelector("cs-link-page");
+      await settle(page);
+      texts.push(sr(page).querySelector('[data-state="link-unavailable"]')?.textContent.replace(/\s+/g, " ") ?? "");
+      document.body.innerHTML = "";
+    }
+    expect(new Set(texts).size).toBe(1);
+    expect(texts[0]).toContain("This link is not available");
+  });
+
+  it("shows rate limiting as an error with a retry, and drops the token when the page is left", async () => {
+    const { el, be, links } = await mountShell("/s/ls1.open");
+    let page = sr(el).querySelector("cs-link-page");
+    await settle(page);
+    expect(links.size).toBe(1);
+    el.go("/#/trash");
+    await settle(el);
+    expect(links.size).toBe(0);
+    be.overrides.set("POST /api/v2/links/resolve", () => new Response(JSON.stringify({ type: "https://e.test/rate_limited", title: "rate_limited", status: 429, code: "rate_limited", retryable: true, request_id: "rq" }), { status: 429, headers: { "Content-Type": "application/problem+json" } }));
+    el.go("/s/ls1.open");
+    await settle(el);
+    page = sr(el).querySelector("cs-link-page");
+    await settle(page);
+    expect(sr(page).querySelector("cs-error-banner")?.problem?.code).toBe("rate_limited");
+    expect(sr(page).querySelector("cs-button.retry")).not.toBeNull();
   });
 });
