@@ -100,12 +100,31 @@ async fn full_router() -> (axum::Router, tempfile::TempDir) {
         DecisionCache::new(consumer, None, 10, 60),
     );
     let auth = Arc::new(AuthService::new(
-        id,
+        id.clone(),
         kms.clone(),
         "x.test",
         SessionPolicy::default(),
     ));
     let svc = ResourceService::new(rs, ResourcesPolicy::default()).unwrap();
+    let guest_saga = Arc::new(cs_resources_http::GuestShareSaga::new(
+        svc.router().clone(),
+        64,
+        3600,
+    ));
+    let sharing = cs_resources_http::SharingParts {
+        admin: cs_identity::admin::IdentityAdmin::new(id.clone()).unwrap(),
+        policies: cs_identity::tenant_policy::PolicyStore::new(id.clone()),
+        invitations: cs_identity::invitations::Invitations::new(id.clone(), 3600),
+        notifier: Arc::new(cs_identity::notify::Discard),
+        links: cs_identity::link_token::LinkTokens::new(kms.clone(), "x.test"),
+        link_limiter: Arc::new(cs_identity::ratelimit::RateLimiter::local_only(
+            cs_identity::ratelimit::RateLimits::default(),
+        )),
+        identity_cluster: Uuid::nil(),
+        argon2_concurrency: 4,
+        argon2_params: cs_resources_http::LinkPasswordParams::default(),
+        guest_saga,
+    };
     let api = ResourcesApi::new(ResourcesApiParts {
         auth: auth.clone(),
         gate,
@@ -121,6 +140,7 @@ async fn full_router() -> (axum::Router, tempfile::TempDir) {
         aud: "https://x.test".into(),
         resources_cluster: Uuid::nil(),
         idempotency_retention_hours: 48,
+        sharing,
     })
     .unwrap();
     let routes = cs_api::public_routes()
@@ -185,7 +205,14 @@ async fn every_routed_operation_is_documented_and_vice_versa() {
     assert!(paths.contains("/api/v2/resources/{id}"), "{paths:?}");
     let mut served = BTreeSet::new();
     for p in &paths {
-        let concrete = p.replace("{id}", "x").replace("{sid}", "x");
+        let concrete = p
+            .replace("{id}", "x")
+            .replace("{sid}", "x")
+            .replace("{share_id}", "x")
+            .replace("{link_id}", "x")
+            .replace("{member}", "x")
+            .replace("{role}", "x")
+            .replace("{subject}", "x");
         let resp = router
             .clone()
             .oneshot(
@@ -209,8 +236,9 @@ async fn every_routed_operation_is_documented_and_vice_versa() {
             }
         }
     }
-    // M0 (2) + M1 (28) + M2 (10 routed operations; the four `:verb` methods share one POST).
-    assert_eq!(served.len(), 40, "{served:?}");
+    // M0 (2) + M1 (28) + M2 (B4a: 10 routed operations, the four `:verb` methods share one
+    // POST; B4b: 34 routed operations, `:verb` methods sharing their route's POST).
+    assert_eq!(served.len(), 74, "{served:?}");
     let documented: BTreeSet<(String, String)> = yaml_operations()
         .iter()
         .map(|(p, m)| routed(p, m))
