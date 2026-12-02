@@ -8,6 +8,7 @@
   "storage-receipt/v1",
   "data-plane-token/v1",
   "state-attestation/v1",
+  "journal-routing/v1",
   "test/v1"
  ],
  "description": "Independent QA vectors for the cs-sig/v1 signing envelope (M0 contract \u00a73, erratum C8).",
@@ -497,7 +498,7 @@
   }
  ],
  "max_envelope_bytes": 16384,
- "openssl_cross_checked_signatures": 16,
+ "openssl_cross_checked_signatures": 17,
  "valid": [
   {
    "context": "test/v1",
@@ -597,6 +598,17 @@
    "payload_hex": "a2636374787473746174652d6174746573746174696f6e2f76316373657107",
    "signature_hex": "0c4c354981ceb38444382ab19f5fa32945035f8ad2c3159dd7434430462c9b4e7f85bef5caf95274d87e329a46e0a579588bf87c294326048fb4002ba17ec500",
    "signed_bytes_hex": "63732d7369672f76310073746174652d6174746573746174696f6e2f763100a2636374787473746174652d6174746573746174696f6e2f76316373657107"
+  },
+  {
+   "context": "journal-routing/v1",
+   "envelope_b64url": "hQFyam91cm5hbC1yb3V0aW5nL3YxZ3FhLWFAdjFYHaJjY3R4cmpvdXJuYWwtcm91dGluZy92MWNzZXEHWEDBH-guamkXq5g7DGIVrOZ8TnDdqzcAETDFMLy2fBlI3eNuB3hklI7kKo4VwcgrGzsSFVyemP8OH66GKVLYBWIH",
+   "envelope_hex": "8501726a6f75726e616c2d726f7574696e672f76316771612d61407631581da263637478726a6f75726e616c2d726f7574696e672f763163736571075840c11fe82e6a6917ab983b0c6215ace67c4e70ddab37001130c530bcb67c1948dde36e077864948ee42a8e15c1c82b1b3b12155c9e98ff0e1fae862952d8056207",
+   "key_id": "qa-a@v1",
+   "name": "context_journal_routing_v1",
+   "note": "",
+   "payload_hex": "a263637478726a6f75726e616c2d726f7574696e672f76316373657107",
+   "signature_hex": "c11fe82e6a6917ab983b0c6215ace67c4e70ddab37001130c530bcb67c1948dde36e077864948ee42a8e15c1c82b1b3b12155c9e98ff0e1fae862952d8056207",
+   "signed_bytes_hex": "63732d7369672f7631006a6f75726e616c2d726f7574696e672f763100a263637478726a6f75726e616c2d726f7574696e672f76316373657107"
   },
   {
    "context": "test/v1",

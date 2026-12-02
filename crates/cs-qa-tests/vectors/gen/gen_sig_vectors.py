@@ -308,6 +308,7 @@ CONTEXTS = [
     "storage-receipt/v1",
     "data-plane-token/v1",
     "state-attestation/v1",
+    "journal-routing/v1",  # M0 contract rev 7 (M2 §17 (a))
     "test/v1",
 ]
 
