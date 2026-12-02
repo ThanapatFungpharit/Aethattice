@@ -990,3 +990,125 @@ async fn av_epoch_floor_and_large_subtree_purge() {
     }
     env.cleanup().await;
 }
+
+/// §8.1 expiry worker (`share.expired`) and §8.2 [R14] invited-guest GC: a guest with a live
+/// share is never disabled; once its share is gone and its invitation is older than the
+/// policy, it is disabled (and nothing else ever disables it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn share_expiry_and_guest_gc() {
+    let Some(env) = setup().await else { return };
+    let (_, ta) = admin(&env, "admin@example.test").await;
+    let bob = env.member(env.tenant, "bob@example.test").await;
+    let tb = env.token(env.tenant, bob).await;
+    let space = env.personal_space(&ta).await;
+    let f = folder(&env, &ta, &space, "Expiring").await;
+    let soon = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros()
+        + 1_500_000) as i64;
+    let r = write(
+        &env,
+        Method::POST,
+        &format!("/api/v2/resources/{f}/shares"),
+        &ta,
+        Some(
+            json!({"subject": {"user": bob.to_string()}, "role": "Viewer", "expires_at_us": soon}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let fpath = format!("/api/v2/resources/{f}");
+    until_status(&env, &fpath, &tb, StatusCode::OK, S * 3).await;
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    // The ADS never honours the expired tuple, before the worker runs.
+    until_status(&env, &fpath, &tb, StatusCode::NOT_FOUND, S).await;
+    assert!(env.svc.expire_due(100).await.unwrap() >= 1);
+    let shares = env
+        .svc
+        .list_shares(
+            env.tenant,
+            ResourceId::from_uuid(Uuid::parse_str(&f).unwrap()).unwrap(),
+            None,
+            true,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(shares[0].state, "expired");
+    // Guest GC.
+    set_policy(
+        &env,
+        &ta,
+        json!({"external_sharing": "allowed", "guest_invite_gc_days": 1}),
+    )
+    .await;
+    let r = write(
+        &env,
+        Method::POST,
+        &format!("/api/v2/resources/{f}/shares"),
+        &ta,
+        Some(json!({"subject": {"email": "visitor@example.org"}, "role": "Viewer"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let share_id = r.s("share_id");
+    let tenant = env.tenant;
+    let age = |days: i32| {
+        let id = env.id.clone();
+        async move {
+            id.transaction(move |tx| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "UPDATE users SET invited_at = now() - make_interval(days => $2) WHERE tenant_id = $1 AND login = 'visitor@example.org'",
+                    )
+                    .bind(tenant.as_uuid())
+                    .bind(days)
+                    .execute(tx.conn())
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let gc = || {
+        cs_resources_http::gc_invited_guests(
+            &env.api.sharing.invitations,
+            &env.api.sharing.policies,
+            &env.svc,
+            100,
+        )
+    };
+    age(3).await;
+    // A live share protects the guest.
+    assert_eq!(gc().await.unwrap(), 0);
+    let r = write(
+        &env,
+        Method::DELETE,
+        &format!("/api/v2/resources/{f}/shares/{share_id}"),
+        &ta,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    age(3).await;
+    assert_eq!(gc().await.unwrap(), 1);
+    let status: String = env
+        .id
+        .transaction(move |tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "SELECT status FROM users WHERE tenant_id = $1 AND login = 'visitor@example.org'",
+                )
+                .bind(tenant.as_uuid())
+                .fetch_one(tx.conn())
+                .await?)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(status, "disabled");
+    env.cleanup().await;
+}
