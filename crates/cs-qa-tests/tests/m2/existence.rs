@@ -24,9 +24,24 @@ fn ops(id: &str, dest: &str) -> Vec<(&'static str, Req)> {
                 .idem(&key())
                 .json(json!({"parent": dest})),
         ),
-        ("trash", Req::post(&format!("{base}:trash")).idem(&key()).json(json!({}))),
-        ("restore", Req::post(&format!("{base}:restore")).idem(&key()).json(json!({}))),
-        ("purge", Req::post(&format!("{base}:purge")).idem(&key()).json(json!({}))),
+        (
+            "trash",
+            Req::post(&format!("{base}:trash"))
+                .idem(&key())
+                .json(json!({})),
+        ),
+        (
+            "restore",
+            Req::post(&format!("{base}:restore"))
+                .idem(&key())
+                .json(json!({})),
+        ),
+        (
+            "purge",
+            Req::post(&format!("{base}:purge"))
+                .idem(&key())
+                .json(json!({})),
+        ),
         ("children", Req::get(&format!("{base}/children"))),
         ("shares", Req::get(&format!("{base}/shares"))),
         ("links", Req::get(&format!("{base}/links"))),
@@ -38,9 +53,9 @@ fn ops(id: &str, dest: &str) -> Vec<(&'static str, Req)> {
         ),
         (
             "create under",
-            Req::post("/api/v2/resources").idem(&key()).json(
-                json!({"type": "devfixture.item", "parent": id, "name": "c"}),
-            ),
+            Req::post("/api/v2/resources")
+                .idem(&key())
+                .json(json!({"type": "devfixture.item", "parent": id, "name": "c"})),
         ),
     ]
 }
@@ -66,13 +81,18 @@ async fn not_found_byte_identical_for_absent_foreign_hidden_purged() {
     let gone = w.item(&a.alice, &a.folder, "Gone").await;
     w.share_user(&a.alice, &gone, bob, "Viewer").await;
     w.await_view(bob, &gone).await;
-    w.verb(&a.alice, &gone, "trash", json!({})).await.expect(200);
+    w.verb(&a.alice, &gone, "trash", json!({}))
+        .await
+        .expect(200);
     let p = w.verb(&a.alice, &gone, "purge", json!({})).await;
     assert!(p.ok(), "purge: {}", p.text());
     let absent = uuid::Uuid::now_v7().to_string();
     let targets = vec![
         ("absent", absent.clone()),
-        ("absent urn", format!("cs:{}:devfixture.item:{absent}", a.alice.tid())),
+        (
+            "absent urn",
+            format!("cs:{}:devfixture.item:{absent}", a.alice.tid()),
+        ),
         ("foreign", other.item.clone()),
         ("foreign folder", other.folder.clone()),
         (
@@ -109,7 +129,11 @@ async fn not_found_byte_identical_for_absent_foreign_hidden_purged() {
     // Destination-side errors in a move follow the same rule (§13).
     let mine = w.item(bob, &dest, "Mine").await;
     let mut first: Option<String> = None;
-    for (label, d) in [("absent", &absent), ("foreign", &other.folder), ("hidden", &a.folder)] {
+    for (label, d) in [
+        ("absent", &absent),
+        ("foreign", &other.folder),
+        ("hidden", &a.folder),
+    ] {
         let r = w.verb(bob, &mine, "move", json!({"parent": d})).await;
         r.expect_code(404, "not_found");
         let n = r.normalized();
@@ -120,7 +144,11 @@ async fn not_found_byte_identical_for_absent_foreign_hidden_purged() {
     }
     // Timing (design): recorded, not asserted.
     let mut t: Vec<(String, f64)> = Vec::new();
-    for (label, id) in [("absent", &absent), ("foreign", &other.item), ("hidden", &a.item)] {
+    for (label, id) in [
+        ("absent", &absent),
+        ("foreign", &other.item),
+        ("hidden", &a.item),
+    ] {
         let mut v = Vec::new();
         for _ in 0..15 {
             let s = Instant::now();
@@ -143,7 +171,9 @@ async fn permission_denied_and_resource_trashed_only_with_view() {
     let carol = w.member(&a.admin, "carol").await;
     let bob = &a.bob;
     let other = w.item(&a.alice, &a.folder, "Other").await;
-    w.share_user(&a.alice, &a.folder, bob, "Viewer").await.expect(201);
+    w.share_user(&a.alice, &a.folder, bob, "Viewer")
+        .await
+        .expect(201);
     w.await_view(bob, &a.item).await;
     let dest = w.folder(bob, &w.personal_space(bob).await, "BobDest").await;
 
@@ -173,17 +203,29 @@ async fn permission_denied_and_resource_trashed_only_with_view() {
     let _ = other;
     // (1) carol (no view): not_found on the same operations.
     for (what, r) in all(&w, &carol, &a.item, &dest).await {
-        assert_eq!((r.status, r.code()), (404, "not_found"), "{what}: {}", r.text());
+        assert_eq!(
+            (r.status, r.code()),
+            (404, "not_found"),
+            "{what}: {}",
+            r.text()
+        );
     }
 
     // (2) trash `sub`: the folder itself and the leaf below it are resource_trashed for bob,
     // not_found for carol (byte-identical with absent).
-    w.verb(&a.alice, &a.sub, "trash", json!({})).await.expect(200);
+    w.verb(&a.alice, &a.sub, "trash", json!({}))
+        .await
+        .expect(200);
     for id in [&a.sub, &a.leaf] {
         let r = w.get(bob, id).await;
         r.expect_code(409, "resource_trashed");
         let r = w.rename_on(0, bob, id, "zz").await;
-        assert_eq!(r.code(), "resource_trashed", "rule 2 before rule 3: {}", r.text());
+        assert_eq!(
+            r.code(),
+            "resource_trashed",
+            "rule 2 before rule 3: {}",
+            r.text()
+        );
         let c = w.get(&carol, id).await;
         c.expect_code(404, "not_found");
         let absent = w.get(&carol, &uuid::Uuid::now_v7().to_string()).await;
@@ -195,10 +237,16 @@ async fn permission_denied_and_resource_trashed_only_with_view() {
     let r = w.verb(bob, &a.sub, "purge", json!({})).await;
     r.expect_code(403, "permission_denied");
     // Listing a trashed folder: resource_trashed for viewers (§7.3), not_found otherwise.
-    w.children(bob, &a.sub, "").await.expect_code(409, "resource_trashed");
-    w.children(&carol, &a.sub, "").await.expect_code(404, "not_found");
+    w.children(bob, &a.sub, "")
+        .await
+        .expect_code(409, "resource_trashed");
+    w.children(&carol, &a.sub, "")
+        .await
+        .expect_code(404, "not_found");
     // The owner restores; bob sees it again.
-    w.verb(&a.alice, &a.sub, "restore", json!({})).await.expect(200);
+    w.verb(&a.alice, &a.sub, "restore", json!({}))
+        .await
+        .expect(200);
     w.until("restored visible", Duration::from_secs(10), || async {
         w.get(bob, &a.leaf).await.status == 200
     })

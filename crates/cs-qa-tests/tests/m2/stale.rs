@@ -24,11 +24,20 @@ async fn time_to_stale(w: &World, o: &scn::Org, t0: Instant) -> Duration {
     loop {
         let r = w.get(&o.alice, &o.item).await;
         if is_stale(&r) {
-            assert!(r.body["retryable"].as_bool().unwrap_or(false), "{}", r.text());
+            assert!(
+                r.body["retryable"].as_bool().unwrap_or(false),
+                "{}",
+                r.text()
+            );
             assert!(r.body["retry_after_ms"].is_number(), "{}", r.text());
             return t0.elapsed();
         }
-        assert_eq!(r.status, 200, "unexpected answer before staleness: {}", r.text());
+        assert_eq!(
+            r.status,
+            200,
+            "unexpected answer before staleness: {}",
+            r.text()
+        );
         assert!(
             t0.elapsed() < S + Duration::from_secs(5),
             "node never went stale"
@@ -44,17 +53,33 @@ async fn stale_checks(w: &World, o: &scn::Org, what: &str) {
         w.rename_on(0, &o.alice, &o.item, "x").await,
         w.children(&o.alice, &o.folder, "").await,
         w.call(Req::get("/api/v2/spaces").bearer(&o.alice.at)).await,
-        w.call(Req::get("/api/v2/admin/policies").bearer(&o.admin.at)).await,
+        w.call(Req::get("/api/v2/admin/policies").bearer(&o.admin.at))
+            .await,
     ] {
-        assert!(is_stale(&r), "{what}: protected request not refused: {}", r.text());
+        assert!(
+            is_stale(&r),
+            "{what}: protected request not refused: {}",
+            r.text()
+        );
     }
     // Readiness fails the revocation barrier; public routes are unaffected (§6.7).
     let rz = w.call(Req::get("/readyz")).await;
-    assert_eq!(rz.status, 503, "{what}: /readyz must fail while stale: {}", rz.text());
+    assert_eq!(
+        rz.status,
+        503,
+        "{what}: /readyz must fail while stale: {}",
+        rz.text()
+    );
     w.call(Req::get("/healthz")).await.expect(200);
     w.call(Req::get("/api/v2/auth/jwks")).await.expect(200);
     // Link resolve's not-found path stays public.
-    let r = scn::resolve(w, "ls1.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA", None, None).await;
+    let r = scn::resolve(
+        w,
+        "ls1.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA",
+        None,
+        None,
+    )
+    .await;
     assert_ne!(r.status, 200, "{}", r.text());
 }
 
@@ -66,7 +91,10 @@ async fn stopped_heartbeat_publisher_makes_node_stale_within_s() {
     w.publish(false);
     let t0 = Instant::now();
     let d = time_to_stale(&w, &o, t0).await;
-    record(&format!("stale stopped-publisher stop→stale_ms={:.1}", ms(d)));
+    record(&format!(
+        "stale stopped-publisher stop→stale_ms={:.1}",
+        ms(d)
+    ));
     // The last heartbeat was observed at most one interval + one poll before the stop.
     assert!(d <= S + Duration::from_millis(150), "stale after {d:?} > S");
     stale_checks(&w, &o, "stopped publisher").await;
@@ -84,7 +112,10 @@ async fn injected_feed_gap_makes_node_stale_within_s() {
     let Some(w) = scn::world().await else { return };
     let o = scn::org(&w).await;
     // A real revocation so the tenant has a feed head.
-    let sh = w.share_user(&o.alice, &o.item, &o.bob, "Viewer").await.s("share_id");
+    let sh = w
+        .share_user(&o.alice, &o.item, &o.bob, "Viewer")
+        .await
+        .s("share_id");
     w.call(
         Req::delete(&format!("/api/v2/resources/{}/shares/{sh}", o.item))
             .bearer(&o.alice.at)
@@ -95,7 +126,9 @@ async fn injected_feed_gap_makes_node_stale_within_s() {
     w.until("feed head", Duration::from_secs(10), || async {
         w.i64(
             DomainId::Authz,
-            &format!("SELECT count(*) FROM tenant_feed_heads WHERE tenant_id = '{t}' AND NOT dirty"),
+            &format!(
+                "SELECT count(*) FROM tenant_feed_heads WHERE tenant_id = '{t}' AND NOT dirty"
+            ),
         )
         .await
             == 1
@@ -106,7 +139,9 @@ async fn injected_feed_gap_makes_node_stale_within_s() {
     let t0 = Instant::now();
     w.exec(
         DomainId::Authz,
-        &format!("UPDATE tenant_feed_heads SET head = head + 2, dirty = true WHERE tenant_id = '{t}'"),
+        &format!(
+            "UPDATE tenant_feed_heads SET head = head + 2, dirty = true WHERE tenant_id = '{t}'"
+        ),
     )
     .await;
     let d = time_to_stale(&w, &o, t0).await;
@@ -144,7 +179,10 @@ async fn corrupt_heartbeat_signature_makes_node_stale() {
     .await;
     let d = time_to_stale(&w, &o, t0).await;
     let reason = w.n(0).staleness();
-    record(&format!("stale corrupt-signature inject→stale_ms={:.1} reason={reason:?}", ms(d)));
+    record(&format!(
+        "stale corrupt-signature inject→stale_ms={:.1} reason={reason:?}",
+        ms(d)
+    ));
     // A signature failure is immediate (§6.6 "checksum failures … make the consumer stale
     // immediately"), well within S.
     assert!(d <= S, "stale after {d:?}");
@@ -166,17 +204,15 @@ async fn epoch_regression_makes_node_stale() {
         w.n(0).consumer.epoch(o.alice.tenant).deployment >= 1
     })
     .await;
-    // Fresh tokens carry the new epoch floor (`av`).
-    let mut alice = o.alice.clone();
-    w.login(&mut alice).await;
+    // The existing session's token (av at the old epoch) stays usable at the higher epoch.
+    w.get(&o.alice, &o.item).await.expect(200);
     let t0 = Instant::now();
     w.exec(
         DomainId::Authz,
         "UPDATE deployment_epoch SET epoch = epoch - 1, version = version + 1 WHERE singleton",
     )
     .await;
-    let mut o2 = scn::Org { ..o };
-    o2.alice = alice;
+    let o2 = o;
     let d = time_to_stale(&w, &o2, t0).await;
     record(&format!(
         "stale epoch-regression inject→stale_ms={:.1} reason={:?}",
@@ -194,13 +230,19 @@ async fn epoch_regression_makes_node_stale() {
 async fn paused_projector_with_write_token_fails_closed_within_budget() {
     let Some(w) = scn::world().await else { return };
     let o = scn::org(&w).await;
-    w.share_user(&o.alice, &o.folder, &o.bob, "Viewer").await.expect(201);
+    w.share_user(&o.alice, &o.folder, &o.bob, "Viewer")
+        .await
+        .expect(201);
     w.await_view(&o.bob, &o.item).await;
     w.pause_projector(true);
     let wr = w.rename_on(0, &o.alice, &o.item, "Renamed").await;
     wr.expect(200);
     let ctx = wr.ctx().unwrap();
-    assert_eq!(wr.s("consistency_token"), ctx, "body and header carry the same context");
+    assert_eq!(
+        wr.s("consistency_token"),
+        ctx,
+        "body and header carry the same context"
+    );
     let mut worst = Duration::ZERO;
     for _ in 0..3 {
         let r = w
@@ -221,8 +263,15 @@ async fn paused_projector_with_write_token_fails_closed_within_budget() {
         r.expect_code(503, "unavailable");
         assert!(r.has_detail("projection_behind"), "{}", r.text());
     }
-    record(&format!("stale-projection projection_behind worst_ms={:.1} budget_ms={}", ms(worst), ADS_WAIT.as_millis()));
-    assert!(worst <= ADS_WAIT + Duration::from_millis(500), "answer after {worst:?}");
+    record(&format!(
+        "stale-projection projection_behind worst_ms={:.1} budget_ms={}",
+        ms(worst),
+        ADS_WAIT.as_millis()
+    ));
+    assert!(
+        worst <= ADS_WAIT + Duration::from_millis(500),
+        "answer after {worst:?}"
+    );
     w.pause_projector(false);
     w.until("caught up", Duration::from_secs(10), || async {
         let r = w
@@ -252,7 +301,10 @@ async fn valkey_down_means_misses_only() {
     };
     let o = scn::org(&w).await;
     w.n(0).call(Req::get("/readyz")).await.expect(200);
-    let sh = w.share_user(&o.alice, &o.item, &o.bob, "Viewer").await.s("share_id");
+    let sh = w
+        .share_user(&o.alice, &o.item, &o.bob, "Viewer")
+        .await
+        .s("share_id");
     for n in 0..2 {
         w.until("allowed", Duration::from_secs(10), || async {
             w.get_on(n, &o.bob, &o.item).await.status == 200
@@ -260,7 +312,9 @@ async fn valkey_down_means_misses_only() {
         .await;
         for _ in 0..5 {
             w.get_on(n, &o.bob, &o.item).await.expect(200);
-            w.get_on(n, &o.bob, &o.leaf).await.expect_code(404, "not_found");
+            w.get_on(n, &o.bob, &o.leaf)
+                .await
+                .expect_code(404, "not_found");
         }
     }
     w.call(

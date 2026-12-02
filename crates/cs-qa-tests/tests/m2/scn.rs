@@ -67,7 +67,12 @@ pub async fn link(w: &World, owner: &U, res: &str, body: Value) -> (String, Stri
 }
 
 /// Resolve a link; returns the response.
-pub async fn resolve(w: &World, token: &str, password: Option<&str>, user: Option<&U>) -> crate::fx::R {
+pub async fn resolve(
+    w: &World,
+    token: &str,
+    password: Option<&str>,
+    user: Option<&U>,
+) -> crate::fx::R {
     let mut b = json!({"token": token});
     if let Some(p) = password {
         b["password"] = json!(p);

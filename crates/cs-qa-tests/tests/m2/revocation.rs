@@ -11,6 +11,7 @@
 //!   (gate criterion: zero, for reads and writes; [OP-5]);
 //! * **overlap** = probes that started before `t_commit` and were allowed after it (concurrent
 //!   with the revocation; recorded, bounded by the 2 s age fence for writes).
+//!
 //! Every sample goes to `target/qa-m2-logs/measurements.txt`; the gate asserts 99% ≤ 2 s and
 //! 100% ≤ S (S = 2 s).
 
@@ -64,7 +65,10 @@ where
         let started = Instant::now();
         loop {
             tokio::task::yield_now().await;
-            assert!(started.elapsed() < Duration::from_secs(60), "{kind}: prober ran 60 s");
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{kind}: prober ran 60 s"
+            );
             let s = Instant::now();
             let r = probe().await;
             let e = Instant::now();
@@ -104,7 +108,10 @@ where
         kind: kind.to_owned(),
         latency,
         after_commit_allowed: log.iter().filter(|(s, _, a)| *s >= c && *a).count(),
-        overlap_allowed: log.iter().filter(|(s, e, a)| *s < c && *e > c && *a).count(),
+        overlap_allowed: log
+            .iter()
+            .filter(|(s, e, a)| *s < c && *e > c && *a)
+            .count(),
         probes: log.len(),
     };
     record(&format!(
@@ -174,22 +181,29 @@ fn later_us(d: Duration) -> i64 {
 /// shared folder, inheritance break, trash, purge. Three samples each.
 #[tokio::test]
 async fn resource_side_revocations_within_bound() {
-    let Some(wo) = scn::world_with(two_nodes()).await else { return };
+    let Some(wo) = scn::world_with(two_nodes()).await else {
+        return;
+    };
     let w = &wo;
-    let o = scn::org(&w).await;
+    let o = scn::org(w).await;
     let (alice, bob) = (&o.alice, &o.bob);
     let other = w.folder(alice, &o.space, "Elsewhere").await;
     for i in 0..3 {
         // share.revoked
         let it = w.item(alice, &o.folder, &format!("sr{i}")).await;
         let sh = w.share_user(alice, &it, bob, "Viewer").await.s("share_id");
-        let s = measure("share.revoked", || get1(&w, bob, &it), view, || {
-            w.call(
-                Req::delete(&format!("/api/v2/resources/{it}/shares/{sh}"))
-                    .bearer(&alice.at)
-                    .idem(&key()),
-            )
-        })
+        let s = measure(
+            "share.revoked",
+            || get1(w, bob, &it),
+            view,
+            || {
+                w.call(
+                    Req::delete(&format!("/api/v2/resources/{it}/shares/{sh}"))
+                        .bearer(&alice.at)
+                        .idem(&key()),
+                )
+            },
+        )
         .await;
         bound(&s);
 
@@ -217,7 +231,7 @@ async fn resource_side_revocations_within_bound() {
         .await;
         bound(&s);
         // Still a viewer.
-        get1(&w, bob, &it).await.expect(200);
+        get1(w, bob, &it).await.expect(200);
 
         // share.expired: the commit instant is the expiry itself.
         let it = w.item(alice, &o.folder, &format!("se{i}")).await;
@@ -231,41 +245,51 @@ async fn resource_side_revocations_within_bound() {
             )
             .await;
         assert!(r.ok(), "{}", r.text());
-        let s = measure("share.expired", || get1(&w, bob, &it), view, || async {
-            let now = later_us(Duration::ZERO);
-            if exp > now {
-                tokio::time::sleep(Duration::from_micros((exp - now) as u64)).await;
-            }
-            // A synthetic "response" marking the expiry instant.
-            R {
-                status: 200,
-                headers: Default::default(),
-                raw: vec![],
-                body: Value::Null,
-                elapsed: Duration::ZERO,
-            }
-        })
+        let s = measure(
+            "share.expired",
+            || get1(w, bob, &it),
+            view,
+            || async {
+                let now = later_us(Duration::ZERO);
+                if exp > now {
+                    tokio::time::sleep(Duration::from_micros((exp - now) as u64)).await;
+                }
+                // A synthetic "response" marking the expiry instant.
+                R {
+                    status: 200,
+                    headers: Default::default(),
+                    raw: vec![],
+                    body: Value::Null,
+                    elapsed: Duration::ZERO,
+                }
+            },
+        )
         .await;
         bound(&s);
 
         // link_share.revoked
         let it = w.item(alice, &o.folder, &format!("lr{i}")).await;
-        let (lid, tok) = scn::link(&w, alice, &it, json!({"role": "Viewer"})).await;
-        let lt = resolve_lt(&w, &tok, bob).await;
-        let s = measure("link_share.revoked", || get_link(&w, &lt, &it), view, || {
-            w.call(
-                Req::delete(&format!("/api/v2/resources/{it}/links/{lid}"))
-                    .bearer(&alice.at)
-                    .idem(&key()),
-            )
-        })
+        let (lid, tok) = scn::link(w, alice, &it, json!({"role": "Viewer"})).await;
+        let lt = resolve_lt(w, &tok, bob).await;
+        let s = measure(
+            "link_share.revoked",
+            || get_link(w, &lt, &it),
+            view,
+            || {
+                w.call(
+                    Req::delete(&format!("/api/v2/resources/{it}/links/{lid}"))
+                        .bearer(&alice.at)
+                        .idem(&key()),
+                )
+            },
+        )
         .await;
         bound(&s);
 
         // link_share.updated (Editor → Viewer): link writes stop.
         let it = w.item(alice, &o.folder, &format!("lu{i}")).await;
-        let (lid, tok) = scn::link(&w, alice, &it, json!({"role": "Editor"})).await;
-        let lt = resolve_lt(&w, &tok, bob).await;
+        let (lid, tok) = scn::link(w, alice, &it, json!({"role": "Editor"})).await;
+        let lt = resolve_lt(w, &tok, bob).await;
         let n = std::sync::atomic::AtomicU32::new(0);
         let s = measure(
             "link_share.updated(write)",
@@ -299,62 +323,88 @@ async fn resource_side_revocations_within_bound() {
         // link_share.expired
         let it = w.item(alice, &o.folder, &format!("le{i}")).await;
         let exp = later_us(Duration::from_millis(3_000));
-        let (_, tok) = scn::link(&w, alice, &it, json!({"role": "Viewer", "expires_at_us": exp})).await;
-        let lt = resolve_lt(&w, &tok, bob).await;
-        let s = measure("link_share.expired", || get_link(&w, &lt, &it), view, || async {
-            let now = later_us(Duration::ZERO);
-            if exp > now {
-                tokio::time::sleep(Duration::from_micros((exp - now) as u64)).await;
-            }
-            R {
-                status: 200,
-                headers: Default::default(),
-                raw: vec![],
-                body: Value::Null,
-                elapsed: Duration::ZERO,
-            }
-        })
+        let (_, tok) = scn::link(
+            w,
+            alice,
+            &it,
+            json!({"role": "Viewer", "expires_at_us": exp}),
+        )
+        .await;
+        let lt = resolve_lt(w, &tok, bob).await;
+        let s = measure(
+            "link_share.expired",
+            || get_link(w, &lt, &it),
+            view,
+            || async {
+                let now = later_us(Duration::ZERO);
+                if exp > now {
+                    tokio::time::sleep(Duration::from_micros((exp - now) as u64)).await;
+                }
+                R {
+                    status: 200,
+                    headers: Default::default(),
+                    raw: vec![],
+                    body: Value::Null,
+                    elapsed: Duration::ZERO,
+                }
+            },
+        )
         .await;
         bound(&s);
 
         // resource.moved: out of the folder bob can view.
         let shared = w.folder(alice, &o.folder, &format!("mv{i}")).await;
         let it = w.item(alice, &shared, "moved").await;
-        w.share_user(alice, &shared, bob, "Viewer").await.expect(201);
-        let s = measure("resource.moved", || get1(&w, bob, &it), view, || {
-            w.verb(alice, &it, "move", json!({"parent": other}))
-        })
+        w.share_user(alice, &shared, bob, "Viewer")
+            .await
+            .expect(201);
+        let s = measure(
+            "resource.moved",
+            || get1(w, bob, &it),
+            view,
+            || w.verb(alice, &it, "move", json!({"parent": other})),
+        )
         .await;
         bound(&s);
 
         // resource.inherit_changed
         let shared = w.folder(alice, &o.folder, &format!("ih{i}")).await;
         let it = w.item(alice, &shared, "inh").await;
-        w.share_user(alice, &shared, bob, "Viewer").await.expect(201);
-        let s = measure("resource.inherit_changed", || get1(&w, bob, &it), view, || {
-            w.call(
-                Req::new("PUT", &format!("/api/v2/resources/{it}/inheritance"))
-                    .bearer(&alice.at)
-                    .idem(&key())
-                    .json(json!({"inherit": false})),
-            )
-        })
+        w.share_user(alice, &shared, bob, "Viewer")
+            .await
+            .expect(201);
+        let s = measure(
+            "resource.inherit_changed",
+            || get1(w, bob, &it),
+            view,
+            || {
+                w.call(
+                    Req::new("PUT", &format!("/api/v2/resources/{it}/inheritance"))
+                        .bearer(&alice.at)
+                        .idem(&key())
+                        .json(json!({"inherit": false})),
+                )
+            },
+        )
         .await;
         bound(&s);
 
         // resource.trashed (bob keeps view; content access ends: resource_trashed).
         let it = w.item(alice, &o.folder, &format!("tr{i}")).await;
         w.share_user(alice, &it, bob, "Editor").await.expect(201);
-        let s = measure("resource.trashed", || get1(&w, bob, &it), view, || {
-            w.verb(alice, &it, "trash", json!({}))
-        })
+        let s = measure(
+            "resource.trashed",
+            || get1(w, bob, &it),
+            view,
+            || w.verb(alice, &it, "trash", json!({})),
+        )
         .await;
         bound(&s);
 
         // resource.purged (from trashed, viewers see resource_trashed; after purge not_found).
         let s = measure(
             "resource.purged",
-            || get1(&w, bob, &it),
+            || get1(w, bob, &it),
             |r| r.code() == "resource_trashed",
             || w.verb(alice, &it, "purge", json!({})),
         )
@@ -368,7 +418,9 @@ async fn resource_side_revocations_within_bound() {
 /// disable, session revocation, tenant role revocation, and policy tightening for links.
 #[tokio::test]
 async fn identity_side_revocations_within_bound() {
-    let Some(w) = scn::world_with(two_nodes()).await else { return };
+    let Some(w) = scn::world_with(two_nodes()).await else {
+        return;
+    };
     let o = scn::org(&w).await;
     let (alice, admin) = (&o.alice, &o.admin);
     for i in 0..2 {
@@ -385,13 +437,21 @@ async fn identity_side_revocations_within_bound() {
         )
         .await
         .expect(201);
-        let s = measure("group.member_removed", || get1(&w, &victim, &it), view, || {
-            w.call(
-                Req::delete(&format!("/api/v2/admin/groups/{g}/members/user:{}", victim.uid()))
+        let s = measure(
+            "group.member_removed",
+            || get1(&w, &victim, &it),
+            view,
+            || {
+                w.call(
+                    Req::delete(&format!(
+                        "/api/v2/admin/groups/{g}/members/{}?kind=user",
+                        victim.uid()
+                    ))
                     .bearer(&admin.at)
                     .idem(&key()),
-            )
-        })
+                )
+            },
+        )
         .await;
         bound(&s);
 
@@ -411,28 +471,42 @@ async fn identity_side_revocations_within_bound() {
         )
         .await
         .expect(201);
-        let s = measure("group.nested_removed", || get1(&w, &victim, &it), view, || {
-            w.call(
-                Req::delete(&format!("/api/v2/admin/groups/{outer}/members/group:{inner}"))
+        let s = measure(
+            "group.nested_removed",
+            || get1(&w, &victim, &it),
+            view,
+            || {
+                w.call(
+                    Req::delete(&format!(
+                        "/api/v2/admin/groups/{outer}/members/{inner}?kind=group"
+                    ))
                     .bearer(&admin.at)
                     .idem(&key()),
-            )
-        })
+                )
+            },
+        )
         .await;
         bound(&s);
 
         // identity.user.disabled
         let victim = w.member(admin, &format!("ud{i}")).await;
         let it = w.item(alice, &o.folder, &format!("d{i}")).await;
-        w.share_user(alice, &it, &victim, "Viewer").await.expect(201);
-        let s = measure("user.disabled", || get1(&w, &victim, &it), view, || {
-            w.call(
-                Req::post(&format!("/api/v2/admin/users/{}:disable", victim.uid()))
-                    .bearer(&admin.at)
-                    .idem(&key())
-                    .json(json!({})),
-            )
-        })
+        w.share_user(alice, &it, &victim, "Viewer")
+            .await
+            .expect(201);
+        let s = measure(
+            "user.disabled",
+            || get1(&w, &victim, &it),
+            view,
+            || {
+                w.call(
+                    Req::post(&format!("/api/v2/admin/users/{}:disable", victim.uid()))
+                        .bearer(&admin.at)
+                        .idem(&key())
+                        .json(json!({})),
+                )
+            },
+        )
         .await;
         bound(&s);
 
@@ -441,12 +515,15 @@ async fn identity_side_revocations_within_bound() {
         let s1 = victim.clone();
         w.login(&mut victim).await;
         let it = w.item(alice, &o.folder, &format!("s{i}")).await;
-        w.share_user(alice, &it, &victim, "Viewer").await.expect(201);
-        let s = measure("session.revoked", || get1(&w, &s1, &it), view, || {
-            w.call(
-                Req::delete(&format!("/api/v2/me/sessions/{}", s1.sid)).bearer(&victim.at),
-            )
-        })
+        w.share_user(alice, &it, &victim, "Viewer")
+            .await
+            .expect(201);
+        let s = measure(
+            "session.revoked",
+            || get1(&w, &s1, &it),
+            view,
+            || w.call(Req::delete(&format!("/api/v2/me/sessions/{}", s1.sid)).bearer(&victim.at)),
+        )
         .await;
         bound(&s);
 
@@ -462,7 +539,10 @@ async fn identity_side_revocations_within_bound() {
         .expect(200);
         let s = measure(
             "tenant_role.revoked",
-            || w.n(1).call(Req::get("/api/v2/admin/policies").bearer(&second.at)),
+            || {
+                w.n(1)
+                    .call(Req::get("/api/v2/admin/policies").bearer(&second.at))
+            },
             |r| r.status == 200,
             || {
                 w.call(
@@ -480,9 +560,12 @@ async fn identity_side_revocations_within_bound() {
         let it = w.item(alice, &o.folder, &format!("p{i}")).await;
         let (_, tok) = scn::link(&w, alice, &it, json!({"role": "Viewer"})).await;
         let lt = resolve_lt(&w, &tok, &o.bob).await;
-        let s = measure("policy.link_sharing_disabled", || get_link(&w, &lt, &it), view, || {
-            scn::patch_policy(&w, admin, json!({"link_sharing": "disabled"}))
-        })
+        let s = measure(
+            "policy.link_sharing_disabled",
+            || get_link(&w, &lt, &it),
+            view,
+            || scn::patch_policy(&w, admin, json!({"link_sharing": "disabled"})),
+        )
         .await;
         bound(&s);
         let r = scn::resolve(&w, &tok, None, Some(&o.bob)).await;
@@ -490,9 +573,11 @@ async fn identity_side_revocations_within_bound() {
         scn::patch_policy(&w, admin, json!({"link_sharing": "tenant"}))
             .await
             .expect(200);
-        w.until("link restored after loosening", Duration::from_secs(10), || async {
-            get_link(&w, &lt, &it).await.status == 200
-        })
+        w.until(
+            "link restored after loosening",
+            Duration::from_secs(10),
+            || async { get_link(&w, &lt, &it).await.status == 200 },
+        )
         .await;
     }
     w.finish().await;
@@ -502,11 +587,16 @@ async fn identity_side_revocations_within_bound() {
 /// revocation. No read that started after the commit is allowed.
 #[tokio::test]
 async fn simultaneous_reads_and_revocation() {
-    let Some(w) = scn::world_with(two_nodes()).await else { return };
+    let Some(w) = scn::world_with(two_nodes()).await else {
+        return;
+    };
     let o = scn::org(&w).await;
     for round in 0..3 {
         let it = w.item(&o.alice, &o.folder, &format!("sim{round}")).await;
-        let sh = w.share_user(&o.alice, &it, &o.bob, "Viewer").await.s("share_id");
+        let sh = w
+            .share_user(&o.alice, &it, &o.bob, "Viewer")
+            .await
+            .s("share_id");
         w.await_view(&o.bob, &it).await;
         let commit: Mutex<Option<Instant>> = Mutex::new(None);
         let log: Mutex<Vec<(Instant, Instant, bool)>> = Mutex::new(Vec::new());
@@ -550,9 +640,12 @@ async fn simultaneous_reads_and_revocation() {
             revoker
         );
         let c = commit.lock().unwrap().unwrap();
-        let log = log.lock().unwrap();
+        let log = log.lock().unwrap().clone();
         let after = log.iter().filter(|(s, _, a)| *s >= c && *a).count();
-        let overlap = log.iter().filter(|(s, e, a)| *s < c && *e > c && *a).count();
+        let overlap = log
+            .iter()
+            .filter(|(s, e, a)| *s < c && *e > c && *a)
+            .count();
         let last_allowed_end = log
             .iter()
             .filter(|(_, _, a)| *a)
@@ -575,7 +668,10 @@ async fn paused_projector_fails_closed_after_revocation() {
     let Some(w) = scn::world().await else { return };
     let o = scn::org(&w).await;
     let it = w.item(&o.alice, &o.folder, "pp").await;
-    let sh = w.share_user(&o.alice, &it, &o.bob, "Editor").await.s("share_id");
+    let sh = w
+        .share_user(&o.alice, &it, &o.bob, "Editor")
+        .await
+        .s("share_id");
     w.await_view(&o.bob, &it).await;
     w.pause_projector(true);
     w.call(
@@ -586,11 +682,20 @@ async fn paused_projector_fails_closed_after_revocation() {
     .await;
     for _ in 0..3 {
         let r = w.get(&o.bob, &it).await;
-        assert_ne!(r.status, 200, "allowed on the older projection: {}", r.text());
+        assert_ne!(
+            r.status,
+            200,
+            "allowed on the older projection: {}",
+            r.text()
+        );
         r.expect_code(503, "unavailable");
         assert!(r.has_detail("projection_behind"), "{}", r.text());
         assert!(r.body["consistency_token"].is_string(), "{}", r.text());
-        assert!(r.elapsed < crate::fx::ADS_WAIT + Duration::from_millis(800), "{:?}", r.elapsed);
+        assert!(
+            r.elapsed < crate::fx::ADS_WAIT + Duration::from_millis(800),
+            "{:?}",
+            r.elapsed
+        );
         let wr = w.rename_on(0, &o.bob, &it, "nope").await;
         assert_ne!(wr.status, 200, "write allowed on the older projection");
     }
@@ -606,12 +711,17 @@ async fn paused_projector_fails_closed_after_revocation() {
 /// after the downgrade commit lands; overlapping writes are counted (bounded by the age fence).
 #[tokio::test]
 async fn concurrent_writes_vs_acl_change_never_commit_after() {
-    let Some(w) = scn::world_with(two_nodes()).await else { return };
+    let Some(w) = scn::world_with(two_nodes()).await else {
+        return;
+    };
     let o = scn::org(&w).await;
     let mut total_overlap = 0;
     for round in 0..3 {
         let it = w.item(&o.alice, &o.folder, &format!("cw{round}")).await;
-        let sh = w.share_user(&o.alice, &it, &o.bob, "Editor").await.s("share_id");
+        let sh = w
+            .share_user(&o.alice, &it, &o.bob, "Editor")
+            .await
+            .s("share_id");
         w.await_view(&o.bob, &it).await;
         let commit: Mutex<Option<Instant>> = Mutex::new(None);
         let log: Mutex<Vec<(Instant, Instant, bool, String)>> = Mutex::new(Vec::new());
@@ -649,16 +759,22 @@ async fn concurrent_writes_vs_acl_change_never_commit_after() {
         };
         tokio::join!(writer(0, 0), writer(1, 1), writer(1, 2), revoker);
         let c = commit.lock().unwrap().unwrap();
-        let log = log.lock().unwrap();
+        let log = log.lock().unwrap().clone();
         let after: Vec<_> = log.iter().filter(|(s, _, a, _)| *s >= c && *a).collect();
-        let overlap = log.iter().filter(|(s, e, a, _)| *s < c && *e > c && *a).count();
+        let overlap = log
+            .iter()
+            .filter(|(s, e, a, _)| *s < c && *e > c && *a)
+            .count();
         total_overlap += overlap;
         record(&format!(
             "revocation concurrent-write round={round} writes={} after_commit_committed={} overlap_committed={overlap}",
             log.len(),
             after.len()
         ));
-        assert!(after.is_empty(), "writes started after the commit landed: {after:?}");
+        assert!(
+            after.is_empty(),
+            "writes started after the commit landed: {after:?}"
+        );
         // The final name is one written by a write that was allowed.
         let g = w.get(&o.alice, &it).await;
         let final_name = g.s("name");
@@ -668,7 +784,9 @@ async fn concurrent_writes_vs_acl_change_never_commit_after() {
             "final name {final_name} was written by a refused write"
         );
     }
-    record(&format!("revocation concurrent-write total_overlap={total_overlap}"));
+    record(&format!(
+        "revocation concurrent-write total_overlap={total_overlap}"
+    ));
     w.finish().await;
 }
 
@@ -686,25 +804,36 @@ async fn valkey_cache_entry_never_used_after_revocation() {
     };
     let o = scn::org(&w).await;
     let it = w.item(&o.alice, &o.folder, "vk").await;
-    let sh = w.share_user(&o.alice, &it, &o.bob, "Viewer").await.s("share_id");
+    let sh = w
+        .share_user(&o.alice, &it, &o.bob, "Viewer")
+        .await
+        .s("share_id");
     w.await_view(&o.bob, &it).await;
     for _ in 0..5 {
         w.get_on(0, &o.bob, &it).await.expect(200);
         w.get_on(1, &o.bob, &it).await.expect(200);
     }
-    let s = measure("share.revoked(valkey)", || get1(&w, &o.bob, &it), view, || {
-        w.call(
-            Req::delete(&format!("/api/v2/resources/{it}/shares/{sh}"))
-                .bearer(&o.alice.at)
-                .idem(&key()),
-        )
-    })
+    let s = measure(
+        "share.revoked(valkey)",
+        || get1(&w, &o.bob, &it),
+        view,
+        || {
+            w.call(
+                Req::delete(&format!("/api/v2/resources/{it}/shares/{sh}"))
+                    .bearer(&o.alice.at)
+                    .idem(&key()),
+            )
+        },
+    )
     .await;
     bound(&s);
     for n in 0..2 {
         for _ in 0..10 {
             let r = w.get_on(n, &o.bob, &it).await;
-            assert_ne!(r.status, 200, "node {n} served a cached allow after the revocation");
+            assert_ne!(
+                r.status, 200,
+                "node {n} served a cached allow after the revocation"
+            );
         }
     }
     w.finish().await;

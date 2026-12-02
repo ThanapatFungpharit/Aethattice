@@ -22,7 +22,11 @@ async fn independent_checks(w: &World, t: &str, j: u64, gen1_only: bool) {
     assert!(!rows.is_empty());
     for r in &rows {
         assert_eq!(r[2], "1", "shard {} does not start at 1", r[0]);
-        assert_eq!(r[1], r[3], "shard {} has a gap (count {} max {})", r[0], r[1], r[3]);
+        assert_eq!(
+            r[1], r[3],
+            "shard {} has a gap (count {} max {})",
+            r[0], r[1], r[3]
+        );
     }
     // Every resource row's stored position names one of its own journal entries.
     let bad = w
@@ -35,7 +39,10 @@ async fn independent_checks(w: &World, t: &str, j: u64, gen1_only: bool) {
             ),
         )
         .await;
-    assert_eq!(bad, 0, "resource rows whose journal position is not their own entry");
+    assert_eq!(
+        bad, 0,
+        "resource rows whose journal position is not their own entry"
+    );
     if gen1_only {
         // [R15] routing generation 1 is exactly hash(resource_id) mod J.
         let rows = w
@@ -46,7 +53,12 @@ async fn independent_checks(w: &World, t: &str, j: u64, gen1_only: bool) {
             .await;
         for r in rows {
             let h = crate::crash::route_hash(&r[1]);
-            assert_eq!((h % j).to_string(), r[0], "entry of {} in the wrong shard", r[1]);
+            assert_eq!(
+                (h % j).to_string(),
+                r[0],
+                "entry of {} in the wrong shard",
+                r[1]
+            );
         }
     }
 }
@@ -68,14 +80,29 @@ async fn contiguity_under_concurrent_writers_and_gap_detection() {
         async move {
             for i in 0..12 {
                 let r = w
-                    .create_on(node, &o.alice, &o.folder, "devfixture.item", &format!("j{tag}-{i}"))
+                    .create_on(
+                        node,
+                        &o.alice,
+                        &o.folder,
+                        "devfixture.item",
+                        &format!("j{tag}-{i}"),
+                    )
                     .await;
                 assert_eq!(r.status, 201, "{}", r.text());
-                w.rename_on(node, &o.alice, &r.id(), &format!("k{tag}-{i}")).await.expect(200);
+                w.rename_on(node, &o.alice, &r.id(), &format!("k{tag}-{i}"))
+                    .await
+                    .expect(200);
             }
         }
     };
-    tokio::join!(writer(0, 0), writer(1, 1), writer(0, 2), writer(1, 3), writer(0, 4), writer(1, 5));
+    tokio::join!(
+        writer(0, 0),
+        writer(1, 1),
+        writer(0, 2),
+        writer(1, 3),
+        writer(0, 4),
+        writer(1, 5)
+    );
     let t = o.alice.tid();
     w.verify_contiguity(o.alice.tenant).await.unwrap();
     independent_checks(&w, &t, 8, true).await;
@@ -98,7 +125,10 @@ async fn contiguity_under_concurrent_writers_and_gap_detection() {
     )
     .await;
     let r = w.verify_contiguity(o.alice.tenant).await;
-    assert!(r.is_err(), "a removed journal entry was not detected as a gap");
+    assert!(
+        r.is_err(),
+        "a removed journal entry was not detected as a gap"
+    );
     assert!(format!("{r:?}").to_lowercase().contains("gap"), "{r:?}");
     w.finish().await;
 }
@@ -123,7 +153,9 @@ async fn split_under_concurrent_writers_loses_nothing() {
             while !stop.load(Ordering::SeqCst) {
                 i += 1;
                 let name = format!("s{tag}-{i}");
-                let r = w.create(&o.alice, &o.folder, "devfixture.item", &name).await;
+                let r = w
+                    .create(&o.alice, &o.folder, "devfixture.item", &name)
+                    .await;
                 if r.status == 201 {
                     created.lock().unwrap().push(name);
                 } else {
@@ -160,17 +192,28 @@ async fn split_under_concurrent_writers_loses_nothing() {
     let mut names = Vec::new();
     let mut c = String::new();
     loop {
-        let q = if c.is_empty() { "page_size=200".to_owned() } else { format!("page_size=200&cursor={c}") };
+        let q = if c.is_empty() {
+            "page_size=200".to_owned()
+        } else {
+            format!("page_size=200&cursor={c}")
+        };
         let r = w.children(&o.alice, &o.folder, &q).await;
         r.expect(200);
-        names.extend(r.items().iter().map(|i| i["name"].as_str().unwrap().to_owned()));
+        names.extend(
+            r.items()
+                .iter()
+                .map(|i| i["name"].as_str().unwrap().to_owned()),
+        );
         c = r.s("next_cursor");
         if c.is_empty() {
             break;
         }
     }
     let created = created.lock().unwrap().clone();
-    crate::fx::record(&format!("journal split-under-writers acknowledged_creates={}", created.len()));
+    crate::fx::record(&format!(
+        "journal split-under-writers acknowledged_creates={}",
+        created.len()
+    ));
     for n in &created {
         assert_eq!(names.iter().filter(|x| *x == n).count(), 1, "{n}");
     }

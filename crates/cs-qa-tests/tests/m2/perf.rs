@@ -18,7 +18,9 @@ async fn perf_smoke_records_latencies() {
         items.push(w.item(&o.alice, &f, &format!("p{i:04}")).await);
         create.push(s.elapsed());
     }
-    w.share_user(&o.alice, &f, &o.bob, "Viewer").await.expect(201);
+    w.share_user(&o.alice, &f, &o.bob, "Viewer")
+        .await
+        .expect(201);
     w.await_view(&o.bob, &items[0]).await;
     let mut cached = Vec::new();
     for _ in 0..60 {
@@ -33,9 +35,11 @@ async fn perf_smoke_records_latencies() {
         uncached.push(s.elapsed());
     }
     let mut write = Vec::new();
-    for i in 0..60 {
+    for (i, it) in items.iter().enumerate().take(60) {
         let s = Instant::now();
-        w.rename_on(0, &o.alice, &items[i], &format!("q{i:04}")).await.expect(200);
+        w.rename_on(0, &o.alice, it, &format!("q{i:04}"))
+            .await
+            .expect(200);
         write.push(s.elapsed());
     }
     let mut page = Vec::new();

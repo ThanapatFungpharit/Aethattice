@@ -19,7 +19,7 @@ async fn max_depth(w: &World, t: &str) -> i64 {
                UNION ALL \
                SELECT w.id, r.parent_id, w.d + 1 FROM walk w JOIN resources r \
                  ON r.tenant_id = '{t}' AND r.resource_id = w.parent \
-               WHERE w.d < 300 AND r.parent_id IS NOT NULL) \
+               WHERE w.d < 300) \
              SELECT coalesce(max(d), 0)::bigint FROM walk"
         ),
     )
@@ -66,7 +66,9 @@ async fn concurrent_opposite_moves_never_create_a_cycle() {
         for r in [&r1, &r2] {
             if !r.ok() {
                 assert!(
-                    r.has_detail("move_into_descendant") || r.code() == "unavailable" || r.code() == "conflict",
+                    r.has_detail("move_into_descendant")
+                        || r.code() == "unavailable"
+                        || r.code() == "conflict",
                     "loser: {}",
                     r.text()
                 );
@@ -99,12 +101,16 @@ async fn depth_256_and_create_racing_a_deepening_move() {
     refused.expect_code(400, "invalid_request");
     assert!(refused.has_detail("depth_limit"), "{}", refused.text());
     let deepest = (chain.len() - 1) as i64;
-    crate::fx::record(&format!("hierarchy depth-limit deepest_accepted_depth={deepest}"));
+    crate::fx::record(&format!(
+        "hierarchy depth-limit deepest_accepted_depth={deepest}"
+    ));
     assert_eq!(deepest, 256, "deepest accepted depth must be exactly 256");
     assert_eq!(max_depth(&w, &t).await, 256);
     // A move that would exceed 256 is refused.
     let sub = w.folder(&o.alice, &o.space, "sub").await;
-    let r = w.verb(&o.alice, &sub, "move", json!({"parent": chain[256]})).await;
+    let r = w
+        .verb(&o.alice, &sub, "move", json!({"parent": chain[256]}))
+        .await;
     r.expect_code(400, "invalid_request");
     assert!(r.has_detail("depth_limit"), "{}", r.text());
     // [R8] create-under vs deepening move: S (height 3) moves under depth 252 (→ 256) while a
@@ -121,15 +127,28 @@ async fn depth_256_and_create_racing_a_deepening_move() {
             w.verb(&o.alice, &s, "move", json!({"parent": dest})),
             w.create(&o.alice, &s3, "devfixture.item", &xname)
         );
-        outcomes.push(format!("move {} {:?} / create {} {:?}", m.status, m.details(), c.status, c.details()));
+        outcomes.push(format!(
+            "move {} {:?} / create {} {:?}",
+            m.status,
+            m.details(),
+            c.status,
+            c.details()
+        ));
         let d = max_depth(&w, &t).await;
-        assert!(d <= 256, "round {round}: depth {d} > 256 ({})", outcomes.last().unwrap());
+        assert!(
+            d <= 256,
+            "round {round}: depth {d} > 256 ({})",
+            outcomes.last().unwrap()
+        );
         // Move S back for the next round if it moved.
         if m.ok() {
-            w.verb(&o.alice, &s, "move", json!({"parent": o.space})).await;
+            w.verb(&o.alice, &s, "move", json!({"parent": o.space}))
+                .await;
         }
     }
-    crate::fx::record(&format!("hierarchy create-vs-deepening-move outcomes={outcomes:?}"));
+    crate::fx::record(&format!(
+        "hierarchy create-vs-deepening-move outcomes={outcomes:?}"
+    ));
     w.finish().await;
 }
 
@@ -163,7 +182,9 @@ async fn subtree_purge_uses_only_f1_transitions() {
     // One descendant is already trashed by the user.
     let pre = ids[5].clone();
     w.verb(&o.alice, &pre, "trash", json!({})).await.expect(200);
-    w.verb(&o.alice, &root, "trash", json!({})).await.expect(200);
+    w.verb(&o.alice, &root, "trash", json!({}))
+        .await
+        .expect(200);
     let r = w.verb(&o.alice, &root, "purge", json!({})).await;
     assert!(r.ok(), "purge: {}", r.text());
     w.until("subtree purged", std::time::Duration::from_secs(60), || async {
@@ -180,9 +201,17 @@ async fn subtree_purge_uses_only_f1_transitions() {
     .await;
     for id in &ids {
         let ops = ops_of(&w, &t, id).await;
-        let tail: Vec<&str> = ops.iter().map(String::as_str).filter(|o| ["trash", "purge_start", "purge"].contains(o)).collect();
+        let tail: Vec<&str> = ops
+            .iter()
+            .map(String::as_str)
+            .filter(|o| ["trash", "purge_start", "purge"].contains(o))
+            .collect();
         // active → trashed (user or system) → purging → purged; never active → purging.
-        assert_eq!(tail, vec!["trash", "purge_start", "purge"], "{id}: journal {ops:?}");
+        assert_eq!(
+            tail,
+            vec!["trash", "purge_start", "purge"],
+            "{id}: journal {ops:?}"
+        );
     }
     let sys = w
         .i64(

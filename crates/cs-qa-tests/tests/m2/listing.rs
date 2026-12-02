@@ -17,7 +17,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Page through `folder` (order, page size); returns (id, name) in returned order, or the
 /// first error response.
-async fn list_all(w: &World, u: &U, folder: &str, order: &str, size: usize) -> Result<Vec<(String, String, i64)>, crate::fx::R> {
+#[allow(clippy::result_large_err)]
+async fn list_all(
+    w: &World,
+    u: &U,
+    folder: &str,
+    order: &str,
+    size: usize,
+) -> Result<Vec<(String, String, i64)>, crate::fx::R> {
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..10_000 {
@@ -102,7 +109,10 @@ async fn churn(w: &World, u: &U, folder: &str, elsewhere: &str, stop: &AtomicBoo
                     w.rename_on(0, u, &id, &format!("a{}", uniq(""))).await;
                 }
                 1 => {
-                    if w.verb(u, &id, "move", json!({"parent": elsewhere})).await.ok() {
+                    if w.verb(u, &id, "move", json!({"parent": elsewhere}))
+                        .await
+                        .ok()
+                    {
                         live.retain(|x| x != &id);
                     }
                 }
@@ -138,11 +148,18 @@ async fn stable_entries_exactly_once_under_concurrent_mutation() {
         for order in ["modified", "type"] {
             let got = list_all(&w, &o.alice, &f, order, 6).await.unwrap();
             for id in stable.keys() {
-                assert_eq!(got.iter().filter(|g| &g.0 == id).count(), 1, "order {order}");
+                assert_eq!(
+                    got.iter().filter(|g| &g.0 == id).count(),
+                    1,
+                    "order {order}"
+                );
             }
             let mut seen = HashSet::new();
             for g in &got {
-                assert!(seen.insert(g.0.clone()) || order != "type", "order {order}: {g:?} twice");
+                assert!(
+                    seen.insert(g.0.clone()) || order != "type",
+                    "order {order}: {g:?} twice"
+                );
             }
         }
         stop.store(true, Ordering::SeqCst);
@@ -187,8 +204,11 @@ async fn guarantees_hold_during_rebucketing_grow_and_shrink() {
             stop.store(true, Ordering::SeqCst);
             rounds
         };
-        let (_, rounds, n) = tokio::join!(rebucket, lister, churn(&w, &o.alice, &f, &elsewhere, &stop));
-        crate::fx::record(&format!("listing rebucket target={target} listings={rounds} churn_ops={n}"));
+        let (_, rounds, n) =
+            tokio::join!(rebucket, lister, churn(&w, &o.alice, &f, &elsewhere, &stop));
+        crate::fx::record(&format!(
+            "listing rebucket target={target} listings={rounds} churn_ops={n}"
+        ));
         let layout = w
             .rows(
                 cs_common::vector::DomainId::Resources,
@@ -198,7 +218,11 @@ async fn guarantees_hold_during_rebucketing_grow_and_shrink() {
                 ),
             )
             .await;
-        assert_eq!(layout[0][0], target.to_string(), "layout after re-bucketing: {layout:?}");
+        assert_eq!(
+            layout[0][0],
+            target.to_string(),
+            "layout after re-bucketing: {layout:?}"
+        );
     }
     w.finish().await;
 }
@@ -295,11 +319,17 @@ fn reforge(w: &World, cursor: &str, f: impl FnOnce(&mut ciborium::Value)) -> Str
     ciborium::ser::into_writer(&v, &mut out).unwrap();
     let mut msg = b"cs-listing-cursor/v1\0".to_vec();
     msg.extend_from_slice(&out);
-    format!("lc1.{}.{}", b64(&out), b64(&hmac_sha256(&w.cursor_key(), &msg)))
+    format!(
+        "lc1.{}.{}",
+        b64(&out),
+        b64(&hmac_sha256(&w.cursor_key(), &msg))
+    )
 }
 
 fn field<'a>(v: &'a mut ciborium::Value, k: &str) -> &'a mut ciborium::Value {
-    let ciborium::Value::Map(m) = v else { panic!("cursor payload is not a map") };
+    let ciborium::Value::Map(m) = v else {
+        panic!("cursor payload is not a map")
+    };
     &mut m
         .iter_mut()
         .find(|(kk, _)| kk.as_text() == Some(k))
@@ -335,37 +365,62 @@ async fn cursor_tamper_expiry_and_authz_requirement() {
         format!("{}x", c),
         "garbage".to_owned(),
     ] {
-        let r = w.children(&o.alice, &o.folder, &format!("page_size=2&cursor={bad}")).await;
+        let r = w
+            .children(&o.alice, &o.folder, &format!("page_size=2&cursor={bad}"))
+            .await;
         assert!(invalid(&r), "tampered cursor {bad}: {}", r.text());
     }
     // Bound to its folder, principal and order.
-    let r = w.children(&o.alice, &o.sub, &format!("page_size=2&cursor={c}")).await;
+    let r = w
+        .children(&o.alice, &o.sub, &format!("page_size=2&cursor={c}"))
+        .await;
     assert!(invalid(&r), "other folder: {}", r.text());
-    w.share_user(&o.alice, &o.folder, &o.bob, "Viewer").await.expect(201);
+    w.share_user(&o.alice, &o.folder, &o.bob, "Viewer")
+        .await
+        .expect(201);
     w.await_view(&o.bob, &o.folder).await;
-    let r = w.children(&o.bob, &o.folder, &format!("page_size=2&cursor={c}")).await;
+    let r = w
+        .children(&o.bob, &o.folder, &format!("page_size=2&cursor={c}"))
+        .await;
     assert!(invalid(&r), "other principal: {}", r.text());
     let r = w
-        .children(&o.alice, &o.folder, &format!("order=modified&page_size=2&cursor={c}"))
+        .children(
+            &o.alice,
+            &o.folder,
+            &format!("order=modified&page_size=2&cursor={c}"),
+        )
         .await;
     assert!(invalid(&r), "other order: {}", r.text());
     // A validly signed cursor that expired: cursor_expired (§7.2, [R19]).
     let expired = reforge(&w, &c, |v| {
         *field(v, "exp") = ciborium::Value::Integer(1_000_000u64.into());
     });
-    let r = w.children(&o.alice, &o.folder, &format!("page_size=2&cursor={expired}")).await;
+    let r = w
+        .children(
+            &o.alice,
+            &o.folder,
+            &format!("page_size=2&cursor={expired}"),
+        )
+        .await;
     r.expect_code(410, "cursor_expired");
     // [R10] The cursor's authz requirement binds later pages: a requirement ahead of every
     // projection position cannot be satisfied → unavailable (projection_behind), never a page.
     let ahead = reforge(&w, &c, |v| {
         let authz = field(v, "authz");
-        assert!(bump_vec(authz), "the cursor carries the previous page's requirement (authz.vec)");
+        assert!(
+            bump_vec(authz),
+            "the cursor carries the previous page's requirement (authz.vec)"
+        );
     });
-    let r = w.children(&o.alice, &o.folder, &format!("page_size=2&cursor={ahead}")).await;
+    let r = w
+        .children(&o.alice, &o.folder, &format!("page_size=2&cursor={ahead}"))
+        .await;
     r.expect_code(503, "unavailable");
     assert!(r.has_detail("projection_behind"), "{}", r.text());
     // The untouched cursor still works.
-    w.children(&o.alice, &o.folder, &format!("page_size=2&cursor={c}")).await.expect(200);
+    w.children(&o.alice, &o.folder, &format!("page_size=2&cursor={c}"))
+        .await
+        .expect(200);
     w.finish().await;
 }
 
@@ -378,17 +433,24 @@ async fn folder_changes_mid_listing() {
     let f = w.folder(&o.alice, &o.space, "Mid").await;
     let other = w.folder(&o.alice, &o.space, "Other").await;
     let stable = fill(&w, &o.alice, &f, "s", 8).await;
-    let sh = w.share_user(&o.alice, &f, &o.bob, "Viewer").await.s("share_id");
+    let sh = w
+        .share_user(&o.alice, &f, &o.bob, "Viewer")
+        .await
+        .s("share_id");
     w.await_view(&o.bob, &f).await;
     // Rename and move the folder between pages.
     let p1 = w.children(&o.bob, &f, "page_size=3").await;
     p1.expect(200);
     w.rename_on(0, &o.alice, &f, "Mid2").await.expect(200);
-    w.verb(&o.alice, &f, "move", json!({"parent": other})).await.expect(200);
+    w.verb(&o.alice, &f, "move", json!({"parent": other}))
+        .await
+        .expect(200);
     let mut got: Vec<String> = p1.item_ids();
     let mut c = p1.s("next_cursor");
     while !c.is_empty() {
-        let r = w.children(&o.bob, &f, &format!("page_size=3&cursor={c}")).await;
+        let r = w
+            .children(&o.bob, &f, &format!("page_size=3&cursor={c}"))
+            .await;
         r.expect(200);
         got.extend(r.item_ids());
         c = r.s("next_cursor");
@@ -405,13 +467,17 @@ async fn folder_changes_mid_listing() {
             .idem(&key()),
     )
     .await;
-    let r = w.children(&o.bob, &f, &format!("page_size=3&cursor={c}")).await;
+    let r = w
+        .children(&o.bob, &f, &format!("page_size=3&cursor={c}"))
+        .await;
     r.expect_code(403, "permission_denied");
     // Trashed between pages → resource_trashed for a viewer.
     let p1 = w.children(&o.alice, &f, "page_size=3").await;
     let c = p1.s("next_cursor");
     w.verb(&o.alice, &f, "trash", json!({})).await.expect(200);
-    let r = w.children(&o.alice, &f, &format!("page_size=3&cursor={c}")).await;
+    let r = w
+        .children(&o.alice, &f, &format!("page_size=3&cursor={c}"))
+        .await;
     r.expect_code(409, "resource_trashed");
     w.finish().await;
 }
@@ -420,12 +486,16 @@ async fn folder_changes_mid_listing() {
 /// embedded CBOR bytes) and move every position 1,000,000 ahead.
 fn bump_vec(v: &mut ciborium::Value) -> bool {
     fn bump_list(l: &mut ciborium::Value) -> bool {
-        let ciborium::Value::Array(comps) = l else { return false };
+        let ciborium::Value::Array(comps) = l else {
+            return false;
+        };
         if comps.is_empty() {
             return false;
         }
         for comp in comps.iter_mut() {
-            let ciborium::Value::Array(xs) = comp else { return false };
+            let ciborium::Value::Array(xs) = comp else {
+                return false;
+            };
             let last = xs.len() - 1;
             let p: i128 = xs[last].as_integer().map(i128::from).unwrap_or(0);
             xs[last] = ciborium::Value::Integer(((p + 1_000_000) as u64).into());

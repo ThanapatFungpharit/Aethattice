@@ -127,12 +127,24 @@ async fn b_principal_refused_on_every_m2_endpoint_for_a_ids() {
                         .idem(&key())
                         .json(json!({"parent": b.folder})),
                 ),
-                ("trash", Req::post(&format!("{base}:trash")).idem(&key()).json(json!({}))),
+                (
+                    "trash",
+                    Req::post(&format!("{base}:trash"))
+                        .idem(&key())
+                        .json(json!({})),
+                ),
                 (
                     "restore",
-                    Req::post(&format!("{base}:restore")).idem(&key()).json(json!({})),
+                    Req::post(&format!("{base}:restore"))
+                        .idem(&key())
+                        .json(json!({})),
                 ),
-                ("purge", Req::post(&format!("{base}:purge")).idem(&key()).json(json!({}))),
+                (
+                    "purge",
+                    Req::post(&format!("{base}:purge"))
+                        .idem(&key())
+                        .json(json!({})),
+                ),
                 ("children", Req::get(&format!("{base}/children"))),
                 ("shares", Req::get(&format!("{base}/shares"))),
                 (
@@ -186,7 +198,10 @@ async fn b_principal_refused_on_every_m2_endpoint_for_a_ids() {
                         .idem(&key())
                         .json(json!({"type": "devfixture.item", "parent": id, "name": "x"})),
                 ),
-                ("space trash", Req::get(&format!("/api/v2/spaces/{id}/trash"))),
+                (
+                    "space trash",
+                    Req::get(&format!("/api/v2/spaces/{id}/trash")),
+                ),
             ];
             for (what, r) in calls {
                 let resp = w.call(r.bearer(&who.at)).await;
@@ -253,67 +268,75 @@ async fn b_principal_refused_on_every_m2_endpoint_for_a_ids() {
             let r = w.call(Req::get(&path).bearer(&who.at)).await;
             refused(&path, &r, &[&a.alice.login]);
         }
-        let admin_reqs = |uid: &str, gid: &str, adm: &str, sp: &str, sh: &str| -> Vec<(&'static str, Req)> {
-            vec![
-            (
-                "disable",
-                Req::post(&format!("/api/v2/admin/users/{}:disable", uid))
-                    .idem(&key())
-                    .json(json!({})),
-            ),
-            (
-                "profile",
-                Req::new("PATCH", &format!("/api/v2/admin/users/{}", uid))
-                    .idem(&key())
-                    .json(json!({"title": "pwn"})),
-            ),
-            (
-                "group rename",
-                Req::new("PATCH", &format!("/api/v2/admin/groups/{}", gid))
-                    .idem(&key())
-                    .json(json!({"name": "pwn"})),
-            ),
-            (
-                "group delete",
-                Req::delete(&format!("/api/v2/admin/groups/{}", gid)).idem(&key()),
-            ),
-            (
-                "group add member",
-                Req::post(&format!("/api/v2/admin/groups/{}/members", gid))
-                    .idem(&key())
-                    .json(json!({"user": who.uid()})),
-            ),
-            (
-                "role revoke",
-                Req::delete(&format!("/api/v2/admin/roles/admin/user:{}", adm))
-                    .idem(&key()),
-            ),
-            (
-                "transfer",
-                Req::post(&format!(
-                    "/api/v2/admin/spaces/{}:transfer-ownership",
-                    sp
-                ))
-                .idem(&key())
-                .json(json!({"new_owner": who.uid()})),
-            ),
-            (
-                "approval",
-                Req::post("/api/v2/admin/share-approvals")
-                    .idem(&key())
-                    .json(json!({"share_id": sh, "decision": "approve"})),
-            ),
-        ]
-        };
+        let admin_reqs =
+            |uid: &str, gid: &str, adm: &str, sp: &str, sh: &str| -> Vec<(&'static str, Req)> {
+                vec![
+                    (
+                        "disable",
+                        Req::post(&format!("/api/v2/admin/users/{}:disable", uid))
+                            .idem(&key())
+                            .json(json!({})),
+                    ),
+                    (
+                        "profile",
+                        Req::new("PATCH", &format!("/api/v2/admin/users/{}", uid))
+                            .idem(&key())
+                            .json(json!({"title": "pwn"})),
+                    ),
+                    (
+                        "group rename",
+                        Req::new("PATCH", &format!("/api/v2/admin/groups/{}", gid))
+                            .idem(&key())
+                            .json(json!({"name": "pwn"})),
+                    ),
+                    (
+                        "group delete",
+                        Req::delete(&format!("/api/v2/admin/groups/{}", gid)).idem(&key()),
+                    ),
+                    (
+                        "group add member",
+                        Req::post(&format!("/api/v2/admin/groups/{}/members", gid))
+                            .idem(&key())
+                            .json(json!({"user": who.uid()})),
+                    ),
+                    (
+                        "role revoke",
+                        Req::delete(&format!("/api/v2/admin/roles/admin/user:{}", adm))
+                            .idem(&key()),
+                    ),
+                    (
+                        "transfer",
+                        Req::post(&format!("/api/v2/admin/spaces/{}:transfer-ownership", sp))
+                            .idem(&key())
+                            .json(json!({"new_owner": who.uid()})),
+                    ),
+                    (
+                        "approval",
+                        Req::post("/api/v2/admin/share-approvals")
+                            .idem(&key())
+                            .json(json!({"share_id": sh, "decision": "approve"})),
+                    ),
+                ]
+            };
         // Admin writes on A principals: refused, and indistinguishable from the same write on
         // IDs that exist nowhere (no cross-tenant existence oracle).
         let ghost = || uuid::Uuid::now_v7().to_string();
-        let real = admin_reqs(&a.alice.uid(), &p.a_group, &a.admin.uid(), &a.space, &p.a_share);
+        let real = admin_reqs(
+            &a.alice.uid(),
+            &p.a_group,
+            &a.admin.uid(),
+            &a.space,
+            &p.a_share,
+        );
         let absent = admin_reqs(&ghost(), &ghost(), &ghost(), &ghost(), &ghost());
         for ((what, r), (_, x)) in real.into_iter().zip(absent) {
             let resp = w.call(r.bearer(&who.at)).await;
             let abs = w.call(x.bearer(&who.at)).await;
-            assert!(!resp.ok(), "{what}: B's write on an A principal succeeded: {}", resp.text());
+            assert!(
+                !resp.ok(),
+                "{what}: B's write on an A principal succeeded: {}",
+                resp.text()
+            );
             assert_eq!(
                 (resp.status, resp.normalized()),
                 (abs.status, abs.normalized()),
@@ -321,7 +344,10 @@ async fn b_principal_refused_on_every_m2_endpoint_for_a_ids() {
             );
             assert!(!resp.normalized().contains(&a.alice.login), "{what}");
             if !matches!(resp.status, 404 | 403) {
-                NON_404.lock().unwrap().push(format!("{what}: {} {}", resp.status, resp.code()));
+                NON_404
+                    .lock()
+                    .unwrap()
+                    .push(format!("{what}: {} {}", resp.status, resp.code()));
             }
         }
         // Listings and lookups of B never return A data.
@@ -339,7 +365,17 @@ async fn b_principal_refused_on_every_m2_endpoint_for_a_ids() {
             format!("/api/v2/spaces/{}/trash", b.space),
         ] {
             let r = w.call(Req::get(&path).bearer(&who.at)).await;
-            no_leak(&path, &r, &[&a.alice.uid(), &a.alice.login, &a.space, &a.folder, &p.a_group]);
+            no_leak(
+                &path,
+                &r,
+                &[
+                    &a.alice.uid(),
+                    &a.alice.login,
+                    &a.space,
+                    &a.folder,
+                    &p.a_group,
+                ],
+            );
         }
     }
     // A's data is unchanged.
@@ -373,7 +409,11 @@ async fn a_cursors_tokens_and_handles_rejected_for_b() {
             "A cursor accepted for B on {folder}: {}",
             r.text()
         );
-        assert!(!r.text().contains("x2") && !r.text().contains("x3"), "{}", r.text());
+        assert!(
+            !r.text().contains("x2") && !r.text().contains("x3"),
+            "{}",
+            r.text()
+        );
     }
     // Tenant field swapped in the payload: the tag no longer matches.
     let parts: Vec<&str> = cursor.split('.').collect();
@@ -382,7 +422,10 @@ async fn a_cursors_tokens_and_handles_rejected_for_b() {
     let b_tid = uuid::Uuid::parse_str(&b.alice.tid()).unwrap();
     let swapped = replace_bytes(&payload, a_tid.as_bytes(), b_tid.as_bytes());
     let swapped = replace_bytes(&swapped, a.alice.tid().as_bytes(), b.alice.tid().as_bytes());
-    assert_ne!(swapped, payload, "cursor payload carries the tenant (§7.2 `tid`)");
+    assert_ne!(
+        swapped, payload,
+        "cursor payload carries the tenant (§7.2 `tid`)"
+    );
     let forged = format!("lc1.{}.{}", b64(&swapped), parts[2]);
     let r = w
         .children(&b.alice, &b.folder, &format!("page_size=2&cursor={forged}"))
@@ -395,15 +438,25 @@ async fn a_cursors_tokens_and_handles_rejected_for_b() {
     wr.expect(200);
     let ctx = wr.ctx().expect("CS-Consistency on a mutation [R11]");
     for (what, req) in [
-        ("get own", Req::get(&format!("/api/v2/resources/{}", b.item))),
-        ("children own", Req::get(&format!("/api/v2/resources/{}/children", b.folder))),
+        (
+            "get own",
+            Req::get(&format!("/api/v2/resources/{}", b.item)),
+        ),
+        (
+            "children own",
+            Req::get(&format!("/api/v2/resources/{}/children", b.folder)),
+        ),
         ("spaces", Req::get("/api/v2/spaces")),
     ] {
         let r = w
             .call(req.bearer(&b.alice.at).header("cs-consistency", &ctx))
             .await;
         r.expect_code(400, "invalid_request");
-        assert!(r.has_detail("consistency_token_invalid"), "{what}: {}", r.text());
+        assert!(
+            r.has_detail("consistency_token_invalid"),
+            "{what}: {}",
+            r.text()
+        );
     }
     // A's token with B's tenant swapped in the payload (signature no longer verifies).
     let raw = unb64(&ctx);
@@ -470,11 +523,21 @@ async fn link_tokens_with_swapped_tenant_and_foreign_user_are_not_found() {
     let Some(w) = scn::world().await else { return };
     let a = scn::org(&w).await;
     let b = scn::org(&w).await;
-    let (_, tok) = scn::link(&w, &a.alice, &a.item, json!({"role": "Viewer", "audience": "tenant"})).await;
+    let (_, tok) = scn::link(
+        &w,
+        &a.alice,
+        &a.item,
+        json!({"role": "Viewer", "audience": "tenant"}),
+    )
+    .await;
     assert!(tok.starts_with("ls1."), "link token format §8.3: {tok}");
     let unknown = scn::resolve(
         &w,
-        &format!("ls1.{}.{}", b64(uuid::Uuid::parse_str(&a.alice.tid()).unwrap().as_bytes()), b64(&[7u8; 16])),
+        &format!(
+            "ls1.{}.{}",
+            b64(uuid::Uuid::parse_str(&a.alice.tid()).unwrap().as_bytes()),
+            b64(&[7u8; 16])
+        ),
         None,
         Some(&a.bob),
     )
@@ -490,7 +553,11 @@ async fn link_tokens_with_swapped_tenant_and_foreign_user_are_not_found() {
     for user in [Some(&b.bob), Some(&a.bob), None] {
         let r = scn::resolve(&w, &swapped, None, user).await;
         r.expect_code(404, "not_found");
-        assert_eq!(r.normalized(), unknown.normalized(), "swapped tenant must look unknown");
+        assert_eq!(
+            r.normalized(),
+            unknown.normalized(),
+            "swapped tenant must look unknown"
+        );
     }
     // The real token with a tenant-B user token (tenant audience): not_found.
     let r = scn::resolve(&w, &tok, None, Some(&b.bob)).await;
@@ -552,10 +619,18 @@ async fn b_writes_naming_a_principals_are_refused() {
             ),
         ];
         for (what, r) in calls {
-            let who = if what.starts_with("share") { &b.alice } else { &b.admin };
+            let who = if what.starts_with("share") {
+                &b.alice
+            } else {
+                &b.admin
+            };
             let resp = w.call(r.bearer(&who.at)).await;
             if resp.ok() {
-                failures.push(format!("{what} naming {label}: {} {}", resp.status, resp.code()));
+                failures.push(format!(
+                    "{what} naming {label}: {} {}",
+                    resp.status,
+                    resp.code()
+                ));
             }
         }
     }
@@ -582,10 +657,28 @@ async fn admin_operations_on_unknown_users_are_not_found() {
     let mut bad = Vec::new();
     for (what, r) in [
         ("get", Req::get(&format!("/api/v2/admin/users/{ghost}"))),
-        ("disable", Req::post(&format!("/api/v2/admin/users/{ghost}:disable")).idem(&key()).json(json!({}))),
-        ("enable", Req::post(&format!("/api/v2/admin/users/{ghost}:enable")).idem(&key()).json(json!({}))),
-        ("profile", Req::new("PATCH", &format!("/api/v2/admin/users/{ghost}")).idem(&key()).json(json!({"title": "t"}))),
-        ("directory", Req::get(&format!("/api/v2/directory/users/{ghost}"))),
+        (
+            "disable",
+            Req::post(&format!("/api/v2/admin/users/{ghost}:disable"))
+                .idem(&key())
+                .json(json!({})),
+        ),
+        (
+            "enable",
+            Req::post(&format!("/api/v2/admin/users/{ghost}:enable"))
+                .idem(&key())
+                .json(json!({})),
+        ),
+        (
+            "profile",
+            Req::new("PATCH", &format!("/api/v2/admin/users/{ghost}"))
+                .idem(&key())
+                .json(json!({"title": "t"})),
+        ),
+        (
+            "directory",
+            Req::get(&format!("/api/v2/directory/users/{ghost}")),
+        ),
     ] {
         let r = w.call(r.bearer(&admin.at)).await;
         if (r.status, r.code()) != (404, "not_found") {
@@ -593,5 +686,8 @@ async fn admin_operations_on_unknown_users_are_not_found() {
         }
     }
     w.finish().await;
-    assert!(bad.is_empty(), "M2-F2: admin operations on an unknown user are not not_found: {bad:?}");
+    assert!(
+        bad.is_empty(),
+        "M2-F2: admin operations on an unknown user are not not_found: {bad:?}"
+    );
 }

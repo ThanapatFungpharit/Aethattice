@@ -36,7 +36,7 @@ use cs_db::{DomainPool, RetryPolicy};
 use cs_identity::admin::{IdentityAdmin, NewUser, UserKind};
 use cs_identity::auth::AuthService;
 use cs_identity::session::SessionPolicy;
-use cs_kms::{Kms as _, KeyPurpose, LocalSoftwareKms};
+use cs_kms::{KeyPurpose, Kms as _, LocalSoftwareKms};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -223,7 +223,10 @@ impl ApiNode {
         BODIES
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push(format!("{status} {headers:?} {}", String::from_utf8_lossy(&raw)));
+            .push(format!(
+                "{status} {headers:?} {}",
+                String::from_utf8_lossy(&raw)
+            ));
         if let Some(c) = headers.get("set-cookie").and_then(|v| v.to_str().ok())
             && let Some(rt) = c.strip_prefix("__Secure-cs_rt=")
         {
@@ -421,7 +424,11 @@ fn routing_key() -> RoutingKey {
     let sk = ed25519_dalek::SigningKey::from_bytes(&m1fx::rand_bytes::<32>());
     let signer = LocalSigner::new(kid.clone(), sk);
     let mut res = StaticKeyResolver::new();
-    res.insert(kid.clone(), signer.verifying_key(), &[Context::JournalRouting]);
+    res.insert(
+        kid.clone(),
+        signer.verifying_key(),
+        &[Context::JournalRouting],
+    );
     RoutingKey {
         signer,
         kid,
@@ -505,10 +512,7 @@ impl World {
         let dir = tempfile::tempdir().unwrap();
         let kms = Arc::new(LocalSoftwareKms::init(&dir.path().join("root.key"), None).unwrap());
         let root = std::fs::read(dir.path().join("root.key")).unwrap();
-        m1fx::secret(
-            "KMS root key",
-            String::from_utf8_lossy(&root).trim(),
-        );
+        m1fx::secret("KMS root key", String::from_utf8_lossy(&root).trim());
         m1fx::secret("KMS root key (hex)", &hex::encode(&root));
 
         // ---- worker role, authz side (start_authz_worker, --dev).
@@ -530,9 +534,12 @@ impl World {
             cs_authz::projector::ProjectorConfig::default(),
         )
         .unwrap();
-        let publisher =
-            cs_authz::heartbeat::Publisher::new(az.clone(), feed.clone(), &format!("https://{DOMAIN}"))
-                .unwrap();
+        let publisher = cs_authz::heartbeat::Publisher::new(
+            az.clone(),
+            feed.clone(),
+            &format!("https://{DOMAIN}"),
+        )
+        .unwrap();
 
         // ---- resources service (shared policy of every node and the worker).
         let mut policy = cs_resources::ResourcesPolicy {
@@ -608,13 +615,10 @@ impl World {
                 .await
                 .unwrap(),
         };
-        let cursor_keys = cs_authz::secrets::load(
-            &az,
-            kms.as_ref(),
-            cs_authz::secrets::LISTING_CURSOR_KEY,
-        )
-        .await
-        .unwrap();
+        let cursor_keys =
+            cs_authz::secrets::load(&az, kms.as_ref(), cs_authz::secrets::LISTING_CURSOR_KEY)
+                .await
+                .unwrap();
         for k in &cursor_keys {
             m1fx::secret("listing-cursor HMAC key (hex)", &hex::encode(&k.key[..]));
             m1fx::secret(
@@ -641,7 +645,9 @@ impl World {
             };
             let valkey = match v {
                 Valkey::None => None,
-                Valkey::Real => Some(cs_authz::cache::ValkeyTier::new(&m1fx::valkey_url()).unwrap()),
+                Valkey::Real => {
+                    Some(cs_authz::cache::ValkeyTier::new(&m1fx::valkey_url()).unwrap())
+                }
                 Valkey::Down => Some(cs_authz::cache::ValkeyTier::new(m1fx::VALKEY_DOWN).unwrap()),
             };
             let cache = cs_authz::cache::DecisionCache::new(
@@ -767,9 +773,11 @@ impl World {
         };
         w.start_loops();
         for i in 0..w.nodes.len() {
-            w.until(&format!("node {i} fresh"), Duration::from_secs(20), || async {
-                w.nodes[i].fresh()
-            })
+            w.until(
+                &format!("node {i} fresh"),
+                Duration::from_secs(20),
+                || async { w.nodes[i].fresh() },
+            )
             .await;
         }
         Some(w)
@@ -943,7 +951,12 @@ impl World {
         rows.iter()
             .map(|r| {
                 (0..r.len())
-                    .map(|i| r.try_get::<Option<String>, _>(i).ok().flatten().unwrap_or_default())
+                    .map(|i| {
+                        r.try_get::<Option<String>, _>(i)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default()
+                    })
                     .collect()
             })
             .collect()
@@ -987,12 +1000,7 @@ impl World {
 
     async fn register_grant(&self, t: TenantId, grant: &str, login: &str) {
         let n = &self.nodes[0];
-        let (start, c) = m1fx::Env::reg_start(
-            n,
-            json!({"grant": grant, "login": login}),
-            PW,
-        )
-        .await;
+        let (start, c) = m1fx::Env::reg_start(n, json!({"grant": grant, "login": login}), PW).await;
         assert_eq!(start.status, 200, "register/start: {}", start.body);
         let f = m1fx::Env::reg_finish(
             n,
@@ -1024,7 +1032,8 @@ impl World {
             .unwrap();
         let link = self.admin.issue_setup_link(t, u.user_id).await.unwrap();
         m1fx::secret("setup link", link.token.expose_secret());
-        self.register_grant(t, link.token.expose_secret(), &login).await;
+        self.register_grant(t, link.token.expose_secret(), &login)
+            .await;
         let mut x = U {
             tenant: t,
             id: u.user_id,
@@ -1035,12 +1044,16 @@ impl World {
         self.login(&mut x).await;
         // The admin tuple is written by the resources worker from identity.setup_link.completed.
         let at = x.at.clone();
-        self.until("first admin can administer", Duration::from_secs(30), || async {
-            self.call(Req::get("/api/v2/admin/policies").bearer(&at))
-                .await
-                .status
-                == 200
-        })
+        self.until(
+            "first admin can administer",
+            Duration::from_secs(30),
+            || async {
+                self.call(Req::get("/api/v2/admin/policies").bearer(&at))
+                    .await
+                    .status
+                    == 200
+            },
+        )
         .await;
         x
     }
@@ -1257,7 +1270,9 @@ impl World {
 
     /// Every retained heartbeat, verified with the feed keys and decoded (hb_seq, JSON).
     pub async fn heartbeats(&self) -> Vec<(u64, Value)> {
-        let resolver = cs_authz::signing::load_feed_resolver(&self.az).await.unwrap();
+        let resolver = cs_authz::signing::load_feed_resolver(&self.az)
+            .await
+            .unwrap();
         let mut c = self.db(DomainId::Authz).connect().await;
         let rows: Vec<(i64, Vec<u8>)> =
             sqlx::query_as("SELECT hb_seq, envelope FROM heartbeats ORDER BY hb_seq")
@@ -1314,7 +1329,12 @@ impl World {
             .map(|_| ())
             .map_err(|e| format!("{e:?}"))
     }
-    pub async fn start_rebucket(&self, t: TenantId, folder: &str, target: u32) -> Result<(), String> {
+    pub async fn start_rebucket(
+        &self,
+        t: TenantId,
+        folder: &str,
+        target: u32,
+    ) -> Result<(), String> {
         self.svc
             .start_rebucket(t, rid(folder), target)
             .await
@@ -1450,7 +1470,8 @@ pub fn scan_logs_from(start: usize) -> Vec<String> {
     let log = m1fx::log_from(start);
     let found = scan_text(&log);
     if !found.is_empty() {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/qa-m2-logs");
+        let dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/qa-m2-logs");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(
             dir.join(format!("leak-{}-{start}.jsonl", std::process::id())),
@@ -1507,10 +1528,7 @@ impl Drop for World {
 pub static BODIES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn all_responses() -> String {
-    BODIES
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .join("\n")
+    BODIES.lock().unwrap_or_else(|p| p.into_inner()).join("\n")
 }
 
 pub fn ms(d: Duration) -> f64 {
