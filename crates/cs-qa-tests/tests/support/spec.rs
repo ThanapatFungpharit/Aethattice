@@ -56,7 +56,8 @@ pub const PROBLEM_REQUIRED_FIELDS: &[&str] = &[
     "retryable",
 ];
 
-/// Contract §3: closed context registry.
+/// Contract §3: closed context registry. M0 rev 7 (M2 contract §17 (a)) adds
+/// `journal-routing/v1` (signed journal routing generations, M2 §4.3).
 pub const SIG_CONTEXTS: &[&str] = &[
     "consistency-context/v1",
     "snapshot-handle/v1",
@@ -66,6 +67,7 @@ pub const SIG_CONTEXTS: &[&str] = &[
     "storage-receipt/v1",
     "data-plane-token/v1",
     "state-attestation/v1",
+    "journal-routing/v1",
     "test/v1",
 ];
 pub const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
@@ -89,8 +91,9 @@ pub const DOMAINS: &[&str] = &[
 pub const ROLES: &[&str] = &[
     "edge", "api", "realtime", "worker", "search", "storage", "control",
 ];
-/// Roles whose milestone is M1 or later per IMPLEMENTATION_PLAN.md; the M0 binary must refuse them.
-pub const ROLES_NOT_IN_M0: &[&str] = &["realtime", "worker", "search", "storage", "control"];
+/// Roles not enabled yet; the binary must refuse them. (Name kept from M0.) `worker` is enabled
+/// in M2 (M2 contract §16); `control` stays refused until M8.
+pub const ROLES_NOT_IN_M0: &[&str] = &["realtime", "search", "storage", "control"];
 
 /// Contract §4.
 pub const MAX_VECTOR_COMPONENTS: usize = 64;
