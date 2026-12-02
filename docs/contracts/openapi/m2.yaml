@@ -1451,7 +1451,7 @@ components:
         state: {type: string, enum: [active, revoked, expired]}
         version: {type: integer}
         created_at_us: {type: integer}
-        token: {type: [string, "null"], description: "`ls1.` token: only in the creating response."}
+        token: {type: [string, "null"], description: "`ls1.` token: only in the creating response. A replayed create (same Idempotency-Key) returns `token: null`; a client that lost the original response revokes the link and creates a new one (contract rev 14)."}
         consistency_token: {type: string}
     LinksPage:
       type: object
@@ -1623,8 +1623,6 @@ components:
         guest_personal_space: {type: boolean}
         guest_domains_allowlist: {type: array, maxItems: 100, items: {type: string}}
         guest_invite_gc_days: {type: integer, minimum: 1, maximum: 365}
-        link_resolve_per_link_per_min: {type: integer, minimum: 3, maximum: 100}
-        link_resolve_per_source_per_min: {type: integer, minimum: 10, maximum: 1000}
         mfa_required: {type: [boolean, "null"]}
         consistency_token: {type: string}
     PolicyPatch:

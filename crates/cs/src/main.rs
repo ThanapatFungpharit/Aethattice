@@ -715,7 +715,7 @@ fn start_resources_worker(
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
     let svc = cs_resources::ResourceService::new(
         resources.clone(),
-        cs_resources::ResourcesPolicy::default(),
+        cs_resources::ResourcesPolicy::from_policy(&cfg.policy),
     )
     .map_err(|e| format!("cs: resources policy: {e}"))?;
     let guest_saga = Arc::new(cs_resources_http::GuestShareSaga::new(
@@ -805,7 +805,7 @@ async fn build_resources_api(
     let e = |e: cs_common::Error| format!("cs: resource API: {}", admin_error(&e));
     let svc = cs_resources::ResourceService::new(
         resources.clone(),
-        cs_resources::ResourcesPolicy::default(),
+        cs_resources::ResourcesPolicy::from_policy(&cfg.policy),
     )
     .map_err(|e| format!("cs: resources policy: {e}"))?;
     let lifetime = cfg.policy.get(PolicyKey::SetupLinkLifetimeSecs);
@@ -836,7 +836,12 @@ async fn build_resources_api(
         links: cs_identity::link_token::LinkTokens::new(kms.clone(), domain_of(iss)),
         link_limiter: Arc::new(link_limiter),
         identity_cluster: cluster(cfg, &DomainId::Identity, dev)?,
-        argon2_concurrency: 4,
+        argon2_concurrency: usize::try_from(
+            cfg.policy.get(PolicyKey::LinkPasswordVerificationsPerNode),
+        )
+        .unwrap_or(4),
+        link_resolve_per_link_per_min: cfg.policy.get(PolicyKey::LinkResolvePerLinkPerMin),
+        link_resolve_per_source_per_min: cfg.policy.get(PolicyKey::LinkResolvePerSourcePerMin),
         argon2_params: cs_resources_http::LinkPasswordParams::default(),
         guest_saga,
     };
@@ -952,7 +957,7 @@ async fn grant_tenant_admin(cfg: &Config, tenant: TenantId, user: UserId) -> Res
         }
         let svc = cs_resources::ResourceService::new(
             pool.clone(),
-            cs_resources::ResourcesPolicy::default(),
+            cs_resources::ResourcesPolicy::from_policy(&cfg.policy),
         )
         .map_err(|e| format!("cs admin: {e}"))?;
         let actor = cs_common::id::PrincipalId::from_uuid(user.into_uuid())

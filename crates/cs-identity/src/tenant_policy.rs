@@ -106,10 +106,6 @@ pub struct TenantPolicy {
     pub guest_domains_allowlist: Vec<String>,
     /// Days after which invited guests without shares are disabled (1–365, default 30).
     pub guest_invite_gc_days: u32,
-    /// Link-resolve rate limit per link per minute (3–100, default 10).
-    pub link_resolve_per_link_per_min: u32,
-    /// Link-resolve rate limit per source per minute (10–1000, default 60).
-    pub link_resolve_per_source_per_min: u32,
     /// M1 tenant override of `mfa_required`; `None` = deployment default.
     pub mfa_required: Option<bool>,
 }
@@ -123,8 +119,6 @@ impl Default for TenantPolicy {
             guest_personal_space: false,
             guest_domains_allowlist: Vec::new(),
             guest_invite_gc_days: 30,
-            link_resolve_per_link_per_min: 10,
-            link_resolve_per_source_per_min: 60,
             mfa_required: None,
         }
     }
@@ -148,10 +142,6 @@ struct Doc {
     guest_domains_allowlist: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     guest_invite_gc_days: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    link_resolve_per_link_per_min: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    link_resolve_per_source_per_min: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mfa_required: Option<i64>,
 }
@@ -251,14 +241,6 @@ impl TenantPolicy {
         if let Some(v) = d.guest_invite_gc_days {
             p.guest_invite_gc_days = range("guest_invite_gc_days", v, 1, 365).map_err(bad)?;
         }
-        if let Some(v) = d.link_resolve_per_link_per_min {
-            p.link_resolve_per_link_per_min =
-                range("link_resolve_per_link_per_min", v, 3, 100).map_err(bad)?;
-        }
-        if let Some(v) = d.link_resolve_per_source_per_min {
-            p.link_resolve_per_source_per_min =
-                range("link_resolve_per_source_per_min", v, 10, 1000).map_err(bad)?;
-        }
         // M1 semantics: a value other than 0/1 means "no override".
         p.mfa_required = match d.mfa_required {
             Some(0) => Some(false),
@@ -278,8 +260,6 @@ impl TenantPolicy {
             guest_personal_space: Some(i64::from(self.guest_personal_space)),
             guest_domains_allowlist: Some(self.guest_domains_allowlist.clone()),
             guest_invite_gc_days: Some(i64::from(self.guest_invite_gc_days)),
-            link_resolve_per_link_per_min: Some(i64::from(self.link_resolve_per_link_per_min)),
-            link_resolve_per_source_per_min: Some(i64::from(self.link_resolve_per_source_per_min)),
             mfa_required: self.mfa_required.map(i64::from),
         };
         let b = cs_crypto::cbor::to_canonical(&d).map_err(Error::internal)?;
@@ -323,8 +303,6 @@ impl TenantPolicy {
             "guest_personal_space": self.guest_personal_space,
             "guest_domains_allowlist": self.guest_domains_allowlist,
             "guest_invite_gc_days": self.guest_invite_gc_days,
-            "link_resolve_per_link_per_min": self.link_resolve_per_link_per_min,
-            "link_resolve_per_source_per_min": self.link_resolve_per_source_per_min,
             "mfa_required": self.mfa_required,
         })
     }
@@ -346,10 +324,6 @@ pub struct PolicyPatch {
     pub guest_domains_allowlist: Option<Vec<String>>,
     #[serde(default)]
     pub guest_invite_gc_days: Option<i64>,
-    #[serde(default)]
-    pub link_resolve_per_link_per_min: Option<i64>,
-    #[serde(default)]
-    pub link_resolve_per_source_per_min: Option<i64>,
     /// `Some(None)` clears the override (JSON `null`).
     #[serde(default, deserialize_with = "nullable")]
     pub mfa_required: Option<Option<bool>>,
@@ -387,13 +361,6 @@ impl PolicyPatch {
         if let Some(v) = self.guest_invite_gc_days {
             p.guest_invite_gc_days = range("guest_invite_gc_days", v, 1, 365)?;
         }
-        if let Some(v) = self.link_resolve_per_link_per_min {
-            p.link_resolve_per_link_per_min = range("link_resolve_per_link_per_min", v, 3, 100)?;
-        }
-        if let Some(v) = self.link_resolve_per_source_per_min {
-            p.link_resolve_per_source_per_min =
-                range("link_resolve_per_source_per_min", v, 10, 1000)?;
-        }
         if let Some(v) = self.mfa_required {
             p.mfa_required = v;
         }
@@ -423,14 +390,6 @@ impl PolicyPatch {
         ch(
             "guest_invite_gc_days",
             p.guest_invite_gc_days != base.guest_invite_gc_days,
-        );
-        ch(
-            "link_resolve_per_link_per_min",
-            p.link_resolve_per_link_per_min != base.link_resolve_per_link_per_min,
-        );
-        ch(
-            "link_resolve_per_source_per_min",
-            p.link_resolve_per_source_per_min != base.link_resolve_per_source_per_min,
         );
         ch("mfa_required", p.mfa_required != base.mfa_required);
         Ok((p, changed))
@@ -610,14 +569,6 @@ mod tests {
         for bad in [
             PolicyPatch {
                 guest_invite_gc_days: Some(0),
-                ..Default::default()
-            },
-            PolicyPatch {
-                link_resolve_per_link_per_min: Some(101),
-                ..Default::default()
-            },
-            PolicyPatch {
-                link_resolve_per_source_per_min: Some(9),
                 ..Default::default()
             },
             PolicyPatch {

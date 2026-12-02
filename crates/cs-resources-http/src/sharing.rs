@@ -1307,7 +1307,8 @@ async fn resolve_link(
         parse_body(&headers, &body, false)?.ok_or_else(|| invalid("body required"))?;
     let parsed = parse_link_token(&b.token);
     let source = source.0;
-    // Limits: the token tenant's policy when the tenant segment parses, else the defaults.
+    // The tenant policy decides link suspension (§6.5); the rate limits are deployment
+    // policies (§15).
     let policy = match parsed {
         Some((t, _)) => api
             .sharing
@@ -1327,11 +1328,11 @@ async fn resolve_link(
         .check_limits(&[
             (
                 Key::new(Dimension::Account, "link_resolve", &[&tok_digest]),
-                i64::from(policy.link_resolve_per_link_per_min),
+                api.sharing.link_resolve_per_link_per_min,
             ),
             (
                 Key::new(Dimension::Source, "link_resolve", &[source.as_bytes()]),
-                i64::from(policy.link_resolve_per_source_per_min),
+                api.sharing.link_resolve_per_source_per_min,
             ),
         ])
         .await

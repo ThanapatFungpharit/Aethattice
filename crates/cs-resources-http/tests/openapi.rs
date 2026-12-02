@@ -122,6 +122,8 @@ async fn full_router() -> (axum::Router, tempfile::TempDir) {
         )),
         identity_cluster: Uuid::nil(),
         argon2_concurrency: 4,
+        link_resolve_per_link_per_min: 10,
+        link_resolve_per_source_per_min: 60,
         argon2_params: cs_resources_http::LinkPasswordParams::default(),
         guest_saga,
     };

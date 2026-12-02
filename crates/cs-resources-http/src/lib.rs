@@ -141,8 +141,12 @@ pub struct SharingParts {
     pub link_limiter: Arc<cs_identity::ratelimit::RateLimiter>,
     /// Cluster ID of the identity domain (vector components of identity writes).
     pub identity_cluster: Uuid,
-    /// Policy: concurrent link-password verifications per node (1–64, default 4).
+    /// Policy `link_password_verifications_per_node` (1–64, default 4).
     pub argon2_concurrency: usize,
+    /// Policy `link_resolve_per_link_per_min` (3–100, default 10).
+    pub link_resolve_per_link_per_min: i64,
+    /// Policy `link_resolve_per_source_per_min` (10–1000, default 60).
+    pub link_resolve_per_source_per_min: i64,
     /// Fixed in production ([`LinkPasswordParams::default`]); tests may lower it.
     pub argon2_params: LinkPasswordParams,
     /// The registered guest-share saga (its in-memory invitation hand-off).
