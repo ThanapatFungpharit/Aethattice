@@ -1248,3 +1248,346 @@ async fn guest_saga_crash_injection_and_reconciler_delivers_invitation() {
     eprintln!("crash points exercised: {k}");
     env.cleanup().await;
 }
+
+async fn count_events(env: &Env, event_type: &'static str) -> i64 {
+    let tenant = env.tenant;
+    env.id
+        .transaction(move |tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "SELECT count(*) FROM outbox WHERE tenant_id = $1 AND event_type = $2",
+                )
+                .bind(tenant.as_uuid())
+                .bind(event_type)
+                .fetch_one(tx.conn())
+                .await?)
+            })
+        })
+        .await
+        .unwrap()
+}
+
+fn without_token(r: &Resp) -> Value {
+    let mut v = r.json.clone();
+    if let Value::Object(m) = &mut v {
+        m.remove("consistency_token");
+    }
+    v
+}
+
+/// TL rev 14 (Q2): identity admin writes keep their idempotency record in the identity domain,
+/// in the effect's transaction. A replay returns the stored result; a lost response retried,
+/// and concurrent duplicates, never execute twice; another body under the key is a mismatch.
+/// Group routes report cycle and limit errors (M1 §6.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_idempotency_and_group_errors() {
+    let Some(env) = setup().await else { return };
+    let (_, ta) = admin(&env, "admin@example.test").await;
+    let bob = env.member(env.tenant, "bob@example.test").await;
+    let path = format!("/api/v2/admin/users/{bob}:disable");
+    let k = key();
+    let hdr = [("idempotency-key", k.as_str())];
+    let before = count_events(&env, "identity.user.disabled").await;
+    // Concurrent duplicates.
+    let (a, b) = tokio::join!(
+        settle(&env, Method::POST, &path, &ta, None, &hdr),
+        settle(&env, Method::POST, &path, &ta, None, &hdr),
+    );
+    let ok: Vec<&Resp> = [&a, &b]
+        .into_iter()
+        .filter(|r| r.status == StatusCode::OK)
+        .collect();
+    assert!(
+        !ok.is_empty(),
+        "{} {} / {} {}",
+        a.status,
+        a.json,
+        b.status,
+        b.json
+    );
+    for r in [&a, &b] {
+        assert!(
+            r.status == StatusCode::OK || r.code() == "outcome_unknown",
+            "{} {}",
+            r.status,
+            r.json
+        );
+    }
+    // The response was "lost": the retry replays the stored result.
+    let again = settle(&env, Method::POST, &path, &ta, None, &hdr).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.json);
+    assert_eq!(without_token(&again), without_token(ok[0]));
+    assert_eq!(again.json["status"], "disabled");
+    assert_eq!(
+        count_events(&env, "identity.user.disabled").await,
+        before + 1
+    );
+    // The record lives in the identity domain.
+    let tenant = env.tenant;
+    let kk = k.clone();
+    let n: i64 = env
+        .id
+        .transaction(move |tx| {
+            let kk = kk.clone();
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "SELECT count(*) FROM idempotency_records WHERE tenant_id = $1 AND key = $2 AND state = 'completed'",
+                )
+                .bind(tenant.as_uuid())
+                .bind(&kk)
+                .fetch_one(tx.conn())
+                .await?)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    // Same key, another request: idempotency_mismatch.
+    let r = settle(
+        &env,
+        Method::POST,
+        &format!("/api/v2/admin/users/{bob}:enable"),
+        &ta,
+        None,
+        &hdr,
+    )
+    .await;
+    assert_eq!(r.code(), "idempotency_mismatch", "{}", r.json);
+    // Groups: create, rename, cycle, depth limit (harness limit: depth 3).
+    let mut groups = Vec::new();
+    for i in 0..5 {
+        let r = write(
+            &env,
+            Method::POST,
+            "/api/v2/admin/groups",
+            &ta,
+            Some(json!({"name": format!("g{i}")})),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+        groups.push(r.s("id"));
+    }
+    let r = write(
+        &env,
+        Method::PATCH,
+        &format!("/api/v2/admin/groups/{}", groups[0]),
+        &ta,
+        Some(json!({"name": "renamed"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["name"], "renamed");
+    let add = |parent: &str, child: &str| {
+        let (p, ch) = (parent.to_owned(), child.to_owned());
+        let (env, ta) = (&env, &ta);
+        async move {
+            write(
+                env,
+                Method::POST,
+                &format!("/api/v2/admin/groups/{p}/members"),
+                ta,
+                Some(json!({"group": ch})),
+            )
+            .await
+        }
+    };
+    let r = add(&groups[0], &groups[1]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = add(&groups[1], &groups[0]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json);
+    assert!(
+        r.detail_codes().contains(&"group_cycle".to_owned()),
+        "{}",
+        r.json
+    );
+    let r = add(&groups[1], &groups[2]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = add(&groups[2], &groups[3]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = add(&groups[3], &groups[4]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json);
+    assert!(
+        r.detail_codes()
+            .contains(&"group_complexity_limit".to_owned()),
+        "{}",
+        r.json
+    );
+    // A non-empty group cannot be deleted; an empty one can.
+    let r = write(
+        &env,
+        Method::DELETE,
+        &format!("/api/v2/admin/groups/{}", groups[3]),
+        &ta,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    let r = write(
+        &env,
+        Method::DELETE,
+        &format!("/api/v2/admin/groups/{}", groups[4]),
+        &ta,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    env.cleanup().await;
+}
+
+/// §8.2 approvals over HTTP: a share needing approval is pending without tuples and without an
+/// invitation; approve writes the tuples and sends the invitation; reject ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn share_approvals_approve_and_reject() {
+    let Some(env) = setup().await else { return };
+    let (_, ta) = admin(&env, "admin@example.test").await;
+    let space = env.personal_space(&ta).await;
+    let f = folder(&env, &ta, &space, "Approvals").await;
+    set_policy(&env, &ta, json!({"external_sharing": "requires_approval"})).await;
+    let mut ids = Vec::new();
+    for email in ["one@example.org", "two@example.org"] {
+        let r = write(
+            &env,
+            Method::POST,
+            &format!("/api/v2/resources/{f}/shares"),
+            &ta,
+            Some(json!({"subject": {"email": email}, "role": "Viewer"})),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+        assert_eq!(r.json["state"], "pending_approval");
+        assert_eq!(r.json["invite"], "pending_approval");
+        ids.push(r.s("share_id"));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        env.notifier.sent.lock().unwrap().is_empty(),
+        "no invitation before approval"
+    );
+    let l = settle(
+        &env,
+        Method::GET,
+        "/api/v2/admin/share-approvals",
+        &ta,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(l.status, StatusCode::OK, "{}", l.json);
+    assert_eq!(l.json["items"].as_array().unwrap().len(), 2);
+    let r = write(
+        &env,
+        Method::POST,
+        "/api/v2/admin/share-approvals",
+        &ta,
+        Some(json!({"share_id": ids[0], "decision": "approve"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["state"], "active");
+    env.until("invitation after approval", || async {
+        env.notifier
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(to, _)| to == "one@example.org")
+    })
+    .await;
+    let r = write(
+        &env,
+        Method::POST,
+        "/api/v2/admin/share-approvals",
+        &ta,
+        Some(json!({"share_id": ids[1], "decision": "reject"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["state"], "revoked");
+    let l = settle(
+        &env,
+        Method::GET,
+        "/api/v2/admin/share-approvals",
+        &ta,
+        None,
+        &[],
+    )
+    .await;
+    assert!(l.json["items"].as_array().unwrap().is_empty());
+    // A rejected share sends nothing; deciding it again is a conflict.
+    assert!(
+        !env.notifier
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(to, _)| to == "two@example.org")
+    );
+    let r = write(
+        &env,
+        Method::POST,
+        "/api/v2/admin/share-approvals",
+        &ta,
+        Some(json!({"share_id": ids[1], "decision": "approve"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    env.cleanup().await;
+}
+
+/// §8.3 [R22]: link-resolve rate limits per link (deployment policy, default 10/min) and the
+/// per-node cap on concurrent Argon2 verifications (harness: 4) answer `rate_limited`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn link_resolve_rate_limits_and_argon2_cap() {
+    let Some(env) = setup().await else { return };
+    let tenant_seg = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(env.tenant.as_bytes())
+    };
+    let tok = |i: u8| {
+        use base64::Engine as _;
+        format!(
+            "ls1.{tenant_seg}.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([i; 16])
+        )
+    };
+    // Per link: 10 attempts pass (as not_found), the 11th is rate_limited.
+    let mut codes = Vec::new();
+    for _ in 0..11 {
+        let r = resolve(&env, None, &tok(1), None).await;
+        codes.push(r.status);
+    }
+    assert!(
+        codes[..10].iter().all(|s| *s == StatusCode::NOT_FOUND),
+        "{codes:?}"
+    );
+    assert_eq!(codes[10], StatusCode::TOO_MANY_REQUESTS);
+    // Argon2 cap: 16 concurrent resolves of distinct links; at most 4 verify at a time.
+    let futs: Vec<_> = (2u8..18)
+        .map(|i| {
+            let t = tok(i);
+            let env = &env;
+            async move { resolve(env, None, &t, None).await }
+        })
+        .collect();
+    let rs = futures::future::join_all(futs).await;
+    let limited = rs
+        .iter()
+        .filter(|r| r.status == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert!(
+        limited >= 1,
+        "no rate_limited among {:?}",
+        rs.iter().map(|r| r.status).collect::<Vec<_>>()
+    );
+    for r in &rs {
+        assert!(matches!(
+            r.status,
+            StatusCode::NOT_FOUND | StatusCode::TOO_MANY_REQUESTS
+        ));
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(r.code(), "rate_limited");
+            assert!(r.json["retry_after_ms"].as_u64().is_some());
+        }
+    }
+    env.cleanup().await;
+}
