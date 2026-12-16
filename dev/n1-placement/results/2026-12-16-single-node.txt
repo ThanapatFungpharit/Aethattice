@@ -1,0 +1,169 @@
+NOTICE:  database "n1_check" does not exist, skipping
+DROP DATABASE
+CREATE DATABASE
+ysqlsh:/tmp/n1-setup.sql:3: NOTICE:  table "fe_spec" does not exist, skipping
+ysqlsh:/tmp/n1-setup.sql:3: NOTICE:  table "fe_n1" does not exist, skipping
+ysqlsh:/tmp/n1-setup.sql:3: NOTICE:  table "fe_n1_split" does not exist, skipping
+ysqlsh:/tmp/n1-setup.sql:3: NOTICE:  table "params" does not exist, skipping
+DROP TABLE
+CREATE TABLE
+INSERT 0 1
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+SELECT 1000000
+Timing is on.
+INSERT 0 1000000
+Time: 9941.825 ms (00:09.942)
+INSERT 0 1000000
+Time: 12326.962 ms (00:12.327)
+INSERT 0 1000000
+Time: 7782.182 ms (00:07.782)
+== before any split
+== cluster nodes
+   host   | cloud  |   region    | zone  
+----------+--------+-------------+-------
+ yugabyte | cloud1 | datacenter1 | rack1
+
+== tablets per table, and tablet leaders per node
+   relname   | tablets | leader_nodes  | replicas_per_tablet 
+-------------+---------+---------------+---------------------
+ fe_n1       |       1 | yugabyte:5433 |                   1
+ fe_n1_split |       8 | yugabyte:5433 |                   1
+ fe_spec     |       1 | yugabyte:5433 |                   1
+
+SELECT 3000000
+SELECT 3000000
+== big folder: rows, distinct hash values, tablets and leader nodes it touches
+   relname   |  rows   | buckets | tablets_touched | leader_nodes_touched 
+-------------+---------+---------+-----------------+----------------------
+ fe_n1       | 1000000 |      64 |               1 |                    1
+ fe_n1_split | 1000000 |      64 |               8 |                    1
+ fe_spec     | 1000000 |      64 |               1 |                    1
+
+== big folder: rows per leader node
+   relname   |    leader     |  rows   |  pct  
+-------------+---------------+---------+-------
+ fe_n1       | yugabyte:5433 | 1000000 | 100.0
+ fe_n1_split | yugabyte:5433 | 1000000 | 100.0
+ fe_spec     | yugabyte:5433 | 1000000 | 100.0
+
+== big folder: rows per tablet (max/min/mean over tablets touched)
+   relname   | tablets_touched | max_rows | min_rows | mean_rows 
+-------------+-----------------+----------+----------+-----------
+ fe_n1       |               1 |  1000000 |  1000000 |   1000000
+ fe_n1_split |               8 |   203082 |    47257 |    125000
+ fe_spec     |               1 |  1000000 |  1000000 |   1000000
+
+== big folder: buckets per tablet (max/min over tablets touched)
+   relname   | max_buckets_per_tablet | min_buckets_per_tablet 
+-------------+------------------------+------------------------
+ fe_n1       |                     64 |                     64
+ fe_n1_split |                     13 |                      3
+ fe_spec     |                     64 |                     64
+
+== analytic: tablets and leader nodes spanned by one folder for other B, over 1000 random folders (same tablet map)
+SELECT 1000
+   relname   |  b  | min_tablets | avg_tablets | max_tablets | min_leader_nodes | avg_leader_nodes 
+-------------+-----+-------------+-------------+-------------+------------------+------------------
+ fe_n1       |   1 |           1 |        1.00 |           1 |                1 |             1.00
+ fe_n1       |   4 |           1 |        1.00 |           1 |                1 |             1.00
+ fe_n1       |  16 |           1 |        1.00 |           1 |                1 |             1.00
+ fe_n1       |  64 |           1 |        1.00 |           1 |                1 |             1.00
+ fe_n1       | 256 |           1 |        1.00 |           1 |                1 |             1.00
+ fe_n1_split |   1 |           1 |        1.00 |           1 |                1 |             1.00
+ fe_n1_split |   4 |           1 |        3.32 |           4 |                1 |             1.00
+ fe_n1_split |  16 |           4 |        7.08 |           8 |                1 |             1.00
+ fe_n1_split |  64 |           7 |        8.00 |           8 |                1 |             1.00
+ fe_n1_split | 256 |           8 |        8.00 |           8 |                1 |             1.00
+
+== analytic: hottest tablet of one folder vs an even share, presplit table, 1000 random folders
+  b   | avg_hottest_vs_even | worst_hottest_vs_even 
+------+---------------------+-----------------------
+   16 |                2.11 |                  4.50
+   64 |                1.53 |                  2.63
+  256 |                1.26 |                  1.63
+ 1024 |                1.13 |                  1.34
+(4 rows)
+
+== physical check: on-disk SST bytes per tablet after a flush (leader and follower replicas)
+table        node       tablet                                sst_bytes
+fe_n1        yugabyte   d737095133e0405d8f23e51f1d08976b       72116947
+fe_n1_split  yugabyte   0194d94945c2417b8e59d62636f4cb68        8947940
+fe_n1_split  yugabyte   05442fc0cda04cb7b9fbeac4c8a61949        8918152
+fe_n1_split  yugabyte   1015c3ea9d704de0a2eca2e6d5d1de12        3363262
+fe_n1_split  yugabyte   25eda86181844f3eaace4e3b26cf3ad9        7804300
+fe_n1_split  yugabyte   356fe0afda8e4878854e97ddb9a00e91        8957489
+fe_n1_split  yugabyte   79eb19a84444498685d018d6467579e7       14586370
+fe_n1_split  yugabyte   af8398adcd494a819d4b2cc3de4064bb        7827379
+fe_n1_split  yugabyte   ba90149006de42b2b21fe3462214161b       11234627
+fe_spec      yugabyte   dbd997504bee4ceabc42c3758c7261c8       72147214
+split_tablet "dbd997504bee4ceabc42c3758c7261c8" was sent asynchronously. Check master logs for more details about the status of the task.
+split_tablet "d737095133e0405d8f23e51f1d08976b" was sent asynchronously. Check master logs for more details about the status of the task.
+== after one split of fe_spec and fe_n1 (folder hash code of the spec key: 41664)
+ relname | start_hash_code | end_hash_code |    leader     
+---------+-----------------+---------------+---------------
+ fe_n1   |               0 |         44122 | yugabyte:5433
+ fe_n1   |           44122 |         65536 | yugabyte:5433
+ fe_spec |               0 |         41664 | yugabyte:5433
+ fe_spec |           41664 |         65536 | yugabyte:5433
+(4 rows)
+
+== cluster nodes
+   host   | cloud  |   region    | zone  
+----------+--------+-------------+-------
+ yugabyte | cloud1 | datacenter1 | rack1
+
+== tablets per table, and tablet leaders per node
+   relname   | tablets | leader_nodes  | replicas_per_tablet 
+-------------+---------+---------------+---------------------
+ fe_n1       |       2 | yugabyte:5433 |                   1
+ fe_n1_split |       8 | yugabyte:5433 |                   1
+ fe_spec     |       2 | yugabyte:5433 |                   1
+
+SELECT 3000000
+SELECT 3000000
+== big folder: rows, distinct hash values, tablets and leader nodes it touches
+   relname   |  rows   | buckets | tablets_touched | leader_nodes_touched 
+-------------+---------+---------+-----------------+----------------------
+ fe_n1       | 1000000 |      64 |               2 |                    1
+ fe_n1_split | 1000000 |      64 |               8 |                    1
+ fe_spec     | 1000000 |      64 |               1 |                    1
+
+== big folder: rows per leader node
+   relname   |    leader     |  rows   |  pct  
+-------------+---------------+---------+-------
+ fe_n1       | yugabyte:5433 | 1000000 | 100.0
+ fe_n1_split | yugabyte:5433 | 1000000 | 100.0
+ fe_spec     | yugabyte:5433 | 1000000 | 100.0
+
+== big folder: rows per tablet (max/min/mean over tablets touched)
+   relname   | tablets_touched | max_rows | min_rows | mean_rows 
+-------------+-----------------+----------+----------+-----------
+ fe_n1       |               2 |   625149 |   374851 |    500000
+ fe_n1_split |               8 |   203082 |    47257 |    125000
+ fe_spec     |               1 |  1000000 |  1000000 |   1000000
+
+== big folder: buckets per tablet (max/min over tablets touched)
+   relname   | max_buckets_per_tablet | min_buckets_per_tablet 
+-------------+------------------------+------------------------
+ fe_n1       |                     40 |                     24
+ fe_n1_split |                     13 |                      3
+ fe_spec     |                     64 |                     64
+
+== analytic: tablets and leader nodes spanned by one folder for other B, over 1000 random folders (same tablet map)
+SELECT 1000
+   relname   |  b  | min_tablets | avg_tablets | max_tablets | min_leader_nodes | avg_leader_nodes 
+-------------+-----+-------------+-------------+-------------+------------------+------------------
+ fe_n1       |   1 |           1 |        1.00 |           1 |                1 |             1.00
+ fe_n1       |   4 |           1 |        1.77 |           2 |                1 |             1.00
+ fe_n1       |  16 |           1 |        2.00 |           2 |                1 |             1.00
+ fe_n1       |  64 |           2 |        2.00 |           2 |                1 |             1.00
+ fe_n1       | 256 |           2 |        2.00 |           2 |                1 |             1.00
+ fe_n1_split |   1 |           1 |        1.00 |           1 |                1 |             1.00
+ fe_n1_split |   4 |           2 |        3.33 |           4 |                1 |             1.00
+ fe_n1_split |  16 |           4 |        7.03 |           8 |                1 |             1.00
+ fe_n1_split |  64 |           7 |        8.00 |           8 |                1 |             1.00
+ fe_n1_split | 256 |           8 |        8.00 |           8 |                1 |             1.00
+
+DROP DATABASE
