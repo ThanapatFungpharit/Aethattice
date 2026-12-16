@@ -4,8 +4,8 @@
 //! so the method is self-tested on synthetic data in every CI run (`tests/timing_method.rs`) and
 //! reused unchanged by the M2 gate test (`tests/m2/existence_timing.rs`).
 //!
-//! Every number below is the PROPOSED value of the method doc §5. Changing one needs the owner's
-//! approval (OQ-M2-20); the self-tests pin them.
+//! Every number below is the value of the method doc §5, approved by the owner on 2026-12-16
+//! (OQ-M2-20). Changing one needs the owner's approval again; the self-tests pin them.
 
 #![allow(dead_code)] // shared by several test binaries; each uses a different part
 

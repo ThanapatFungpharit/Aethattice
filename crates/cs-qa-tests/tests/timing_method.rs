@@ -65,8 +65,9 @@ async fn run_synthetic(noise_us: i64, shifts: Vec<(usize, i64, u64)>) -> Report 
 }
 
 #[test]
-fn proposed_numbers_are_pinned() {
-    // Method §5. A change here needs the owner's approval (OQ-M2-20) and the doc changed with it.
+fn approved_numbers_are_pinned() {
+    // Method §5, approved by the owner on 2026-12-16 (OQ-M2-20). A change here needs the owner's
+    // approval again and the doc changed with it.
     assert_eq!(MEDIAN_BOUND_US, 2_000);
     assert_eq!(
         PERCENTILE_BOUNDS_US,

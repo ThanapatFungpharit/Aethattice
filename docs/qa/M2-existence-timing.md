@@ -2,7 +2,7 @@
 
 Owner: QA Engineer. Approval: project owner (OQ-M2-20, decided 2026-12-16: "QA proposes the method and the owner approves it before the gate"). Decision at the gate: Team Leader.
 
-**Status: PROPOSED (QA, 2026-12-16). Not approved.** Until the owner approves it, this method is not a gate criterion. When the M2 gate document (`docs/qa/M2-gate.md`) is written, it links this method from its existence-hiding item. Any change to a number in §5 after approval goes back to the owner.
+**Status: APPROVED by the owner on 2026-12-16 (OQ-M2-20); proposed by QA the same day.** This method is the gate criterion for the existence-hiding timing item of the M2 gate. When the M2 gate document (`docs/qa/M2-gate.md`) is written, it links this method from its existence-hiding item. Any change to a number in §5 after approval goes back to the owner.
 
 Sources: spec App. D.3 (existence hiding), App. L.5 (cross-tenant tests), App. F.1 (lifecycle); M2 contract draft (`docs/contracts/M2-resources-authz.md`, PR #1, rev 3) §8 (endpoint catalogue), §9.1 (enumeration timing), §13 (gate additions), §13.1 item 10, §15.3 OQ-M2-15 and OQ-M2-20; M1 precedent `qa:m1/enumeration::login_start_timing_distribution` (24 interleaved samples, medians within a factor of 3).
 
@@ -67,7 +67,7 @@ If the frozen contract adds or removes such an endpoint, this table follows it b
 - **Hot mode, every probe.** One fixed ID per class, repeated for every sample. This is the targeted attacker who probes one ID again and again; caches are warm on both sides.
 - **Cold mode, P1, P2 and P3.** Every sample uses an ID the probe has never used in this run (one pool per probe and class, of size warm-up + largest sample count). This is the enumerating attacker who tries new IDs; per-ID caches are cold on both sides. Cold mode is limited to the main read path, the listing path and one write path, because each pool needs about 820 existing resources per class.
 
-## 5. Numbers (the part the owner approves)
+## 5. Numbers (approved by the owner, 2026-12-16)
 
 | Parameter | Proposed value |
 |---|---|
@@ -129,6 +129,6 @@ CS_QA_BIN=$PWD/target/release/cs CS_REQUIRE_DB=1 \
   cargo test --release -p cs-qa-tests --features m2-contract --test m2 -- --ignored --test-threads=1 existence_hiding_timing
 ```
 
-## 11. Decision for the owner
+## 11. Owner decision
 
-Approve, or change, the numbers in §5: a 2 ms bound on the median difference (5 ms on the 90th percentile), shown with 99% confidence from 200 to 800 interleaved rounds per endpoint, on the release build on the dev host.
+2026-12-16: the owner approved the numbers in §5 as proposed: a 2 ms bound on the median difference (5 ms on the 90th percentile), shown with 99% confidence from 200 to 800 interleaved rounds per endpoint, on the release build on the dev host, never in GitHub CI. A later change to any of them needs the owner's approval again.
