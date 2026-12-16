@@ -1,7 +1,7 @@
-# M2 Contracts: Resources and authorization (DRAFT rev 3)
+# M2 Contracts: Resources and authorization (DRAFT rev 4)
 
-- Status: **draft for QA re-review**, revision 3 (2026-12-16). Not frozen. Rev 2 resolved the eight blocking findings of the QA review on PR #1 (M2-R1 … M2-R8); each resolution is tagged `[R<n>]`, as are the important and minor findings resolved along the way. The rest are listed in §16. Rev 3 records the owner's decisions on all 26 open points (§15).
-- Owner points are marked `OQ-M2-n` (from rev 1) and `N1`–`N5` (new from the QA review). On 2026-12-16 the owner accepted the recommended option for all 26 (§15). N1 still depends on a TL check on the dev cluster, and the OQ-M2-20 method still comes from QA (§15.4). A value still marked "proposed" is a design proposal for TL and QA review, not an owner point.
+- Status: **draft for QA re-review**, revision 4 (2026-12-16). Not frozen. Rev 2 resolved the eight blocking findings of the QA review on PR #1 (M2-R1 … M2-R8); each resolution is tagged `[R<n>]`, as are the important and minor findings resolved along the way. The rest are listed in §16. Rev 3 records the owner's decisions on all 26 open points (§15). Rev 4 adds the two findings of the N1 placement check (§1.3).
+- Owner points are marked `OQ-M2-n` (from rev 1) and `N1`–`N5` (new from the QA review). On 2026-12-16 the owner accepted the recommended option for all 26 (§15). The N1 placement check is done and confirms N1 (§1.3); the OQ-M2-20 method still comes from QA (§15.4). A value still marked "proposed" is a design proposal for TL and QA review, not an owner point.
 - Spec: §4 (all), §5.1, §5.5, §5.7, §6 (all), §14.1, §14.3, §15.2, §18.3, §18.4, §18.5, §19.1, §19.3, §26 R2 and R7, App. C (C.1–C.3), D, E, F.1, H.5, I.2–I.3, L.5, L.6. Errata: C8, C13 (spec v2.4.2).
 - Builds on `M0-foundations.md` (rev 6) and `M1-identity.md` (rev 16).
 - Picks up the rows moved to M2 by the M1 gate review: guests 5.1-1, directory 5.7-1, OpenAPI 3.4-1, the `av` claim 5.5-2, closure-generation invalidation 6.4-11, and the HTTP admin API (M1 §0).
@@ -61,7 +61,7 @@ All tables follow App. E: `tenant_id` first, CAS `version` columns, database-set
 | `tuples` | `((tenant_id, resource_id) HASH, relation, subject_kind, subject_id, subject_relation)` | relationship tuples on a resource (§6.1). Written in the same resources-domain transaction as the `acl_version` bump and the journal entry |
 | `shares` | `((tenant_id, resource_id) HASH, share_id)` | role, subject, shared_by, optional message, optional expiry, created_at, state CHECK (`active`,`revoked`,`expired`). Written with its tuples (§5) |
 | `link_shares` | `((tenant_id, token_hash) HASH)` | SHA-256 of the whole link token (§5.2), resource_id, share_id, role, audience CHECK (`tenant`,`anyone`), optional password verifier (`OQ-M2-12`), optional expiry, state, version. `link_shares_resource_idx ((tenant_id, resource_id) HASH, share_id)` lists a resource's links |
-| `folder_entries` | `((tenant_id, parent_id, bucket) HASH, sort_key ASC, entry_id ASC)` `[R8]` | one row per child, state copied for filtering, container flag. Key decided in `N1`, conditional on the §1.3 check. Secondary indexes for other sort orders (19.3-7) use the same leading columns: `((tenant_id, parent_id, bucket) HASH, <order key> ASC, entry_id ASC)`. See §1.3 and `N1` |
+| `folder_entries` | `((tenant_id, parent_id, bucket) HASH, sort_key ASC, entry_id ASC)` `[R8]` | one row per child, state copied for filtering, container flag. Key decided in `N1`, placement confirmed; presplit and bucket count per §1.3. Secondary indexes for other sort orders (19.3-7) use the same leading columns: `((tenant_id, parent_id, bucket) HASH, <order key> ASC, entry_id ASC)`. See §1.3 and `N1` |
 | `folder_layout` | `((tenant_id, parent_id) HASH)` | bucket count B (1 below the threshold), migration state during a rebucket (`B_old`, `B_new`, operation reference), version. Read on every listing; written only by the rebucket saga (§7.6), never by entry inserts |
 | `folder_size_counters` | `((tenant_id, parent_id, sub_row) HASH)` | size estimate split over K sub-rows; an insert increments one sub-row chosen at random (`OQ-M2-4`, decided 2026-12-16; the TL picks K) |
 | `journal_shard_counters` | `((tenant_id, shard) HASH)` | next sequence, low watermark, routing generation, version (§19.1). J = 64 default (§11) |
@@ -110,8 +110,11 @@ Tenant-scoped tables lead with `tenant_id`. `revocation_writer`, `revocation_par
 
 Spec §18.3 and §19.3 key folder entries as `(parent HASH, bucket ASC, sort key ASC, entry ID)`. In YugabyteDB every row with the same hash columns lands in the same tablet, so all B buckets of a hot folder stay in one tablet and bucketing does not spread writes (R7, row 26-3).
 
-- **Decided (`N1`, 2026-12-16), conditional:** hash on `(tenant_id, parent_id, bucket)`. Each bucket is then its own hash value and can sit on its own tablet. Listings already merge B sorted streams (§6), so they do not change. This changes spec text, so the TL first confirms tablet placement on the dev cluster and then files the erratum (§15.4).
-- **Fallback, if the TL check fails:** the TL reports to the owner before freeze. The fallback is to keep the spec layout and accept that one folder is one tablet. The 26-3 hot-spot test then measures that limit and the gate report records it.
+- **Decided (`N1`, 2026-12-16):** hash on `(tenant_id, parent_id, bucket)`. Each bucket is then its own hash value and can sit on its own tablet. Listings already merge B sorted streams (§6), so they do not change. This changes spec text, so the TL files the erratum at freeze (§15.4).
+- **Placement check (2026-12-16):** done on the repo's one-node dev cluster and on a throwaway three-node cluster from the same image; report `docs/design/M2-N1-tablet-placement.md` on draft PR #3, for the TL's review. With the N1 key, one folder of 1,000,000 entries was stored on all tablets of a presplit table and, on three nodes, led by all three nodes. With the spec key the folder stayed on one tablet, also after a split. Placement only: no throughput or latency was measured.
+- **Presplit (from the check):** the M2 migration creates `folder_entries` and each of its sort-order indexes presplit into several tablets (`SPLIT INTO n TABLETS`), with automatic tablet splitting left on. Without a presplit a new table starts as one tablet, so the N1 key spreads nothing until the table has split several times. This also serves spec row 18.3-4 (presplit hot tables) for `folder_entries`; the row's milestone is unchanged. The TL picks the tablet count (§11). `folder_entries` and its indexes are never colocated.
+- **Bucket count (from the check):** when a folder is bucketed, B is chosen as a few times the tablet count of `folder_entries`, because buckets land on tablets by hash and a B close to the tablet count leaves some tablets with several buckets and some with none. Measured on 12 tablets (average over 1,000 folders): with B = 64 the busiest tablet of a folder got 1.8 times an even share (worst folder 3.0 times); with B = 256, 1.4 times (worst 1.9 times). The value feeds the bucketing threshold and `B_new` (§6, §7.6.5, `OQ-M2-16`).
+- **Fallback (not needed):** had the check failed, the spec layout would have stayed and one folder would have been capped at one tablet.
 
 ## 2. Minimal control role: projection, sequencer, heartbeat
 
@@ -303,7 +306,7 @@ Any identity revocation committed before step 1 is therefore in the decision. A 
 - The folder itself: renamed or moved, the listing continues; trashed or purged, the next page returns `resource_trashed` or `not_found`; lost view: §19.3 says `permission_denied`, but App. D.3 says a caller without view gets `not_found`. `not_found` wins (`OQ-M2-15`, decided 2026-12-16); the erratum to §19.3 is filed at freeze (§15.4).
 - Cursor (HMAC, 6.4-15): tenant_id, principal, folder ID, sort order, last sort key, last entry ID, filters, snapshot ID (empty), authorization snapshot handle or context, schema version, expiry. No bucket layout. HMAC key `listing-cursor` from the KMS, versioned; how it is generated and rotated with the M0 KMS trait is a rev 3 item (`[R25]`, §16). Page size is 100 by default, range 1–1000; cursor expiry and the bucketing threshold range are set from measurement (`OQ-M2-16`, decided 2026-12-16).
 - Cursor rejection `[R4]`: an HMAC failure or a malformed cursor is `invalid_request` with `cursor_invalid`. A cursor that verifies but names another tenant, another principal or another folder than the request is `not_found`. An expired cursor of the same tenant, principal and folder is `invalid_request` with `cursor_invalid`; the client starts the listing again.
-- Bucketing (19.3-1): B = 1 below the threshold (default 100,000 entries). Above it the rebucket saga (§7.6) moves entries online in batches; listings merge B sorted streams, and during a rebucket they merge the streams of both layouts (each entry is in exactly one row at any time).
+- Bucketing (19.3-1): B = 1 below the threshold (default 100,000 entries). Above it the rebucket saga (§7.6) moves entries online in batches into B_new buckets, a few times the tablet count of `folder_entries` (§1.3); listings merge B sorted streams, and during a rebucket they merge the streams of both layouts (each entry is in exactly one row at any time).
 
 ## 7. Lifecycle and moves (App. F.1)
 
@@ -416,7 +419,7 @@ Imports (§19.3) create object-backed resources and arrive in M3 with the same p
 | Trigger | The folder size estimate (`folder_size_counters`) crosses the bucketing threshold; a background task in the control role starts it. Write-rate triggers (4.3-3) are a rev 3 item (`[R23]`, §16) |
 | Idempotency scope | `rebucket:<tenant_id>:<parent_id>:<B_new>` |
 | Domains | operations (record), resources |
-| Steps | **P switch** (resources, pivot): set `folder_layout` to dual layout (`B_old`, `B_new`). From then on, inserts go to the new layout and listings merge both. **M1…Mn** (resources): each batch moves up to 1,000 entries from old buckets to new buckets, deleting and inserting each entry in one transaction. **F finish** (resources): when no entry is left in the old layout, set `B = B_new` and clear the dual state |
+| Steps | **P switch** (resources, pivot): set `folder_layout` to dual layout (`B_old`, `B_new`), with `B_new` a few times the tablet count of `folder_entries` (§1.3). From then on, inserts go to the new layout and listings merge both. **M1…Mn** (resources): each batch moves up to 1,000 entries from old buckets to new buckets, deleting and inserting each entry in one transaction. **F finish** (resources): when no entry is left in the old layout, set `B = B_new` and clear the dual state |
 | Pivot | P |
 | Compensation | None after P; before P nothing is written |
 | Forward recovery | Continue moving batches from the old layout; F runs once it is empty |
@@ -608,6 +611,8 @@ The owner accepted these on 2026-12-16 (§15). Values marked "from measurement" 
 | Folder size sub-rows K | picked by the TL | picked by the TL | `OQ-M2-4` |
 | Journal shards J | 64 (§19.1) | from measurement | `OQ-M2-16` |
 | Folder bucketing threshold | 100,000 (§19.3) | from measurement | `OQ-M2-16` |
+| Bucket count B for a bucketed folder | a few times the `folder_entries` tablet count (§1.3) | from measurement | `OQ-M2-16` |
+| `folder_entries` presplit tablet count (table and each sort-order index) | picked by the TL | picked by the TL | `N1`, §1.3 |
 | Listing page size | 100 | 1–1000 | `OQ-M2-16` |
 | Listing scan budget per page | from measurement | from measurement | `OQ-M2-16` |
 | Cursor lifetime | from measurement | from measurement | `OQ-M2-16` |
@@ -695,7 +700,7 @@ The 6.6 rows not listed (6.6-9 … 6.6-11, 6.6-13 … 6.6-15, 6.6-17) are alread
 
 ## 15. Owner decisions (2026-12-16)
 
-26 points: the 21 from rev 1 and N1–N5 from the QA review. The owner accepted the recommended option for all of them on 2026-12-16 (in the project conversation, in three batches). The column "Decision" is the accepted option. Two decisions keep a condition, listed in §15.4.
+26 points: the 21 from rev 1 and N1–N5 from the QA review. The owner accepted the recommended option for all of them on 2026-12-16 (in the project conversation, in three batches). The column "Decision" is the accepted option. One decision keeps a condition (OQ-M2-20, §15.4); N1's condition is met.
 
 ### 15.1 Freeze and first slices
 
@@ -740,9 +745,9 @@ The 6.6 rows not listed (6.6-9 … 6.6-11, 6.6-13 … 6.6-15, 6.6-17) are alread
 
 ### 15.4 Follow-up the decisions need before or at freeze
 
-- **N1 condition:** the TL confirms on the dev cluster that `((tenant_id, parent_id, bucket) HASH, …)` places a folder's buckets on separate tablets. If not, the TL reports to the owner and §1.3's fallback applies.
+- **N1 condition (met 2026-12-16):** the placement check confirms that `((tenant_id, parent_id, bucket) HASH, …)` places a folder's buckets on separate tablets (§1.3, draft PR #3). The TL reviews the report and picks the presplit tablet count.
 - **OQ-M2-20 condition:** QA proposes the timing method for existence hiding; the owner approves it before the M2 gate.
-- **Errata the TL files in `docs/SPEC_ERRATA.md` at freeze** (spec process step 3): N1 (§18.3, §19.3 folder-entry key, after the check), N2 (App. E counter exemption), OQ-M2-15 (§19.3 lost view returns `not_found`), and the §11 rows added to the C13 table.
+- **Errata the TL files in `docs/SPEC_ERRATA.md` at freeze** (spec process step 3): N1 (§18.3, §19.3 folder-entry key), N2 (App. E counter exemption), OQ-M2-15 (§19.3 lost view returns `not_found`), and the §11 rows added to the C13 table.
 - **Other contracts:** an M0 rev 7 changelog entry for the partial `control` role and new signing keys (OQ-M2-1); a small M1 revision aligning the `av` wording (OQ-M2-19).
 - **Traceability:** row 26-6 (§3.1) is added in the freeze commit.
 - **Values from measurement:** the §11 entries marked "from measurement" are filled in and recorded at freeze; the TL picks K (OQ-M2-4).
@@ -785,3 +790,4 @@ Review items for the TL and QA that rev 2 introduces:
 - 2026-12-15: draft rev 1, from the owner decisions of 2026-12-15 (v1 one server M0–M5, v2 cluster in M8, minimal `control` role in M2). Committed as PR #1 for QA review.
 - 2026-12-16: draft rev 2, from the QA review of rev 1 on PR #1 (M2-R1 … M2-R28, 26 owner points). Resolves the eight blocking findings: write-path fencing and decision-time head wait (§4.5) `[R1]`; projection freshness per tenant and `updater_tick` in the heartbeat (§2.5) `[R2]`; one fenced writer per cluster (§2.3) `[R3]`; cross-tenant contexts, handles and cursors return `not_found` (§3.3, §6) `[R4]`; full endpoint catalogue and OpenAPI freeze step (§8) `[R5]`; saga specifications (§7.6) `[R6]`; move cycle and depth checks (§7.4) `[R7]`; folder-entry key proposal (§1.3, `N1`) `[R8]`. Also resolves R10, R12, R13, R16, R17, R20 (epoch pair), R21 (least privilege), R26, R27, and lists the rest in §16. Adds N1–N5 to the owner points.
 - 2026-12-16: draft rev 3. Records the owner's decisions on all 26 points (recommended option accepted for each, §15): §11 policy table, §15 decisions and follow-up list (§15.4), and the knock-on edits in §0.2, §0.4, §0.6, §1.1–§1.3, §2.2–§2.6, §3, §4.2, §4.5, §5, §6, §7.6, §8 (no `name_exists`; link-open returns a short-lived token; OpenAPI path; `av`), §9 and §13. No QA finding is newly resolved; §16 is unchanged apart from the decided points.
+- 2026-12-16: draft rev 4. Adds the two findings of the N1 placement check (report on draft PR #3), on the owner's request: presplit `folder_entries` and its sort-order indexes in the M2 migration, and choose the bucket count as a few times the tablet count (§1.3, §6, §7.6.5, §11). Marks N1's condition met (§15.4).
