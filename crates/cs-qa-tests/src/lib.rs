@@ -11,11 +11,15 @@
 //! match an implementation; a disagreement is a finding for the Team Leader.
 //!
 //! # Features
-//! * default: nothing compiles in `tests/` (every test file is `cfg`-gated), so
-//!   `cargo build`/`cargo test --workspace` pass before the M0 crates are merged.
+//! * default: nothing that calls engineer crates compiles in `tests/` (those test files are
+//!   `cfg`-gated), so `cargo build`/`cargo test --workspace` pass before the M0 crates are merged.
+//!   The one ungated file is `tests/timing_method.rs`: pure QA statistics (the M2
+//!   existence-hiding timing method, docs/qa/M2-existence-timing.md) self-tested on synthetic data.
 //! * `m0-contract`: binds the suite to the real M0 crates and the `cs` binary.
 //! * `qa-selfcheck`: compiles the suite against a stub adapter (type-checks the QA code
 //!   itself); tests needing the implementation panic with "QA stub".
+//! * `m2-contract`: the M2 suite (`tests/m2/`). Its adapter is unbound until the M2 endpoints
+//!   exist, and its gate test is `#[ignore]` until then.
 //!
 //! # Running (after M0 merge)
 //! ```text

@@ -22,6 +22,11 @@ qa-selfcheck = []
 # M1 identity suite (tests/m1/): binds to cs-identity public APIs and the `cs` binary. Implies the
 # M0 adapter (support/contract.rs), which it reuses for the binary harness.
 m1-contract = ["m0-contract"]
+# M2 suite (tests/m2/): the existence-hiding timing gate test (docs/qa/M2-existence-timing.md).
+# Its adapter (tests/m2/fixture.rs) is not bound until the M2 endpoints exist; the gate test is
+# #[ignore] until then. The method's statistics are self-tested without any feature
+# (tests/timing_method.rs).
+m2-contract = ["m1-contract"]
 
 [dependencies]
 
