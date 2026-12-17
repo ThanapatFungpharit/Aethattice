@@ -483,6 +483,30 @@ pub const POLICY_TABLE: &[PolicySpec] = &[
         unit: "days",
         source: "spec §4.4 default; M2 contract §11, erratum C13 provisional (N8): 30 d, 1–365 d",
     },
+    PolicySpec {
+        key: "tenant_sampling_interval_ms",
+        default: 100,
+        min: 50,
+        max: 1_000,
+        unit: "milliseconds",
+        source: "M2 contract §2.5, §11 H: default 100 ms; range 50 ms–1 s per owner decision D1 (2026-12-17, TL ruling), pending the C13 erratum row; check-config also enforces H + L_p <= S - q",
+    },
+    PolicySpec {
+        key: "projection_lag_bound_ms",
+        default: 1_000,
+        min: 200,
+        max: 29_000,
+        unit: "milliseconds",
+        source: "M2 contract §2.5, §11 L_p: default S/2 when unset; range 200 ms–29 s per owner decision D1 (2026-12-17, TL ruling), pending the C13 erratum row; check-config also enforces H + L_p <= S - q",
+    },
+    PolicySpec {
+        key: "takeover_delay_ms",
+        default: 650,
+        min: 250,
+        max: 29_000,
+        unit: "milliseconds",
+        source: "M2 contract §2.3, §11 T_t: default h + p + q + m when unset; range 250 ms–29 s per owner decision D1 (2026-12-17, TL ruling), pending the C13 erratum row; check-config also enforces T_t >= h + p + q + m and 3q + T_t + c + p < S",
+    },
 ];
 
 /// Typed handle on a policy key.
@@ -537,6 +561,9 @@ pub enum PolicyKey {
     ProjectionReconcilerFullPassHours,
     RevocationRecordRetentionHours,
     TrashRetentionDays,
+    TenantSamplingIntervalMs,
+    ProjectionLagBoundMs,
+    TakeoverDelayMs,
 }
 
 impl PolicyKey {
@@ -597,14 +624,12 @@ impl PolicyKey {
             PolicyKey::ProjectionReconcilerFullPassHours => "projection_reconciler_full_pass_hours",
             PolicyKey::RevocationRecordRetentionHours => "revocation_record_retention_hours",
             PolicyKey::TrashRetentionDays => "trash_retention_days",
+            PolicyKey::TenantSamplingIntervalMs => "tenant_sampling_interval_ms",
+            PolicyKey::ProjectionLagBoundMs => "projection_lag_bound_ms",
+            PolicyKey::TakeoverDelayMs => "takeover_delay_ms",
         }
     }
 }
-
-/// Tenant sampling interval H (M2 contract §2.5, §11): default 100 ms. The contract and erratum
-/// C13 give H no range of its own (only H + L_p <= S - q), so it is not configurable until the
-/// TL records one; `check-config` checks the inequality with this value.
-pub const TENANT_SAMPLING_INTERVAL_MS: i64 = 100;
 
 /// Fixed format constants of M2 contract §11. They are not policies: changing one changes stored
 /// layout, so configuration does not take them `[R46]`. Outbox activity shards A = 64 live with
@@ -619,7 +644,9 @@ pub const JOURNAL_SHARDS: u32 = 64;
 pub const FOLDER_ENTRIES_PRESPLIT_TABLETS: u32 = 12;
 
 /// Bucket count `B_new` for a folder that starts bucketing (M2 contract §1.3, §11): the next power
-/// of two at or above 4 × the tablet count, capped by the `bucket_count_cap` policy.
+/// of two at or above 4 × the tablet count, capped by the `bucket_count_cap` policy. The cap is
+/// itself a power of two (`check-config` refuses any other value, TL ruling 2026-12-17), so the
+/// result is always a power of two.
 pub fn new_bucket_count(tablet_count: u32, bucket_count_cap: i64) -> i64 {
     let four_per_tablet = i64::from(tablet_count.max(1)).saturating_mul(4);
     let mut power_of_two: i64 = 1;
@@ -627,6 +654,18 @@ pub fn new_bucket_count(tablet_count: u32, bucket_count_cap: i64) -> i64 {
         power_of_two = power_of_two.saturating_mul(2);
     }
     power_of_two.min(bucket_count_cap)
+}
+
+/// Checks on one policy value beyond its range: `bucket_count_cap` must be a power of two, so that
+/// `B_new` stays the next power of two (M2 contract §1.3, §6; TL ruling 2026-12-17).
+fn single_value_violation(key: &str, value: i64) -> Option<String> {
+    let is_power_of_two = value > 0 && (value & (value - 1)) == 0;
+    if key == PolicyKey::BucketCountCap.as_str() && !is_power_of_two {
+        return Some(format!(
+            "policy.{key}: {value} is not a power of two (2, 4, 8, 16, 32 or 64; M2 contract §1.3, §6)"
+        ));
+    }
+    None
 }
 
 /// Validated policy values (every key present, every value in range).
@@ -649,10 +688,27 @@ impl Default for Policy {
 
 impl Policy {
     pub fn get(&self, key: PolicyKey) -> i64 {
-        // D_w defaults to the smaller of 1 s and S/2 (M2 contract §4.5, §11 [R41]).
-        if key == PolicyKey::WriteDeadlineMs && !self.explicitly_set_keys.contains(key.as_str()) {
-            let half_of_revocation_staleness = self.get(PolicyKey::RevocationStalenessMs) / 2;
-            return half_of_revocation_staleness.min(1_000);
+        if !self.explicitly_set_keys.contains(key.as_str()) {
+            match key {
+                // D_w defaults to the smaller of 1 s and S/2 (M2 contract §4.5, §11 [R41]).
+                PolicyKey::WriteDeadlineMs => {
+                    let half_of_revocation_staleness =
+                        self.get(PolicyKey::RevocationStalenessMs) / 2;
+                    return half_of_revocation_staleness.min(1_000);
+                }
+                // L_p defaults to S/2 (M2 contract §2.5).
+                PolicyKey::ProjectionLagBoundMs => {
+                    return self.get(PolicyKey::RevocationStalenessMs) / 2;
+                }
+                // T_t defaults to h + p + q + m (M2 contract §2.3).
+                PolicyKey::TakeoverDelayMs => {
+                    return self.get(PolicyKey::HeartbeatIntervalMs)
+                        + self.get(PolicyKey::HeartbeatPublishBudgetMs)
+                        + self.get(PolicyKey::ConsumerPollIntervalMs)
+                        + self.get(PolicyKey::TakeoverJitterMarginMs);
+                }
+                _ => {}
+            }
         }
         self.values
             .get(key.as_str())
@@ -680,24 +736,29 @@ impl Policy {
                 spec.key, spec.min, spec.max, spec.unit
             )]));
         }
+        if let Some(message) = single_value_violation(spec.key, value) {
+            return Err(ConfigError::Invalid(vec![message]));
+        }
         self.values.insert(spec.key, value);
         self.explicitly_set_keys.insert(spec.key);
         Ok(self)
     }
 
-    /// Sequencer takeover delay T_t (M2 contract §2.3): derived, h + p + q + m. The contract
-    /// gives T_t no range of its own, so it is not configurable; with the derived value the
-    /// inequality T_t >= h + p + q + m always holds.
+    /// Sequencer takeover delay T_t (M2 contract §2.3): `takeover_delay_ms`, h + p + q + m when
+    /// unset. `check-config` refuses T_t < h + p + q + m.
     pub fn takeover_delay_ms(&self) -> i64 {
-        self.get(PolicyKey::HeartbeatIntervalMs)
-            + self.get(PolicyKey::HeartbeatPublishBudgetMs)
-            + self.get(PolicyKey::ConsumerPollIntervalMs)
-            + self.get(PolicyKey::TakeoverJitterMarginMs)
+        self.get(PolicyKey::TakeoverDelayMs)
     }
 
-    /// Projection lag bound L_p (M2 contract §2.5): S/2. Not configurable (no range of its own).
+    /// Projection lag bound L_p (M2 contract §2.5): `projection_lag_bound_ms`, S/2 when unset.
     pub fn projection_lag_bound_ms(&self) -> i64 {
-        self.get(PolicyKey::RevocationStalenessMs) / 2
+        self.get(PolicyKey::ProjectionLagBoundMs)
+    }
+
+    /// Tenant sampling interval H (M2 contract §2.5): `tenant_sampling_interval_ms`, 100 ms by
+    /// default.
+    pub fn tenant_sampling_interval_ms(&self) -> i64 {
+        self.get(PolicyKey::TenantSamplingIntervalMs)
     }
 
     /// Cross-policy constraints `check-config` enforces (M2 contract §2.3, §2.5, §4.5, §11).
@@ -712,8 +773,7 @@ impl Policy {
         let takeover_delay = self.takeover_delay_ms();
         let jitter_margin = self.get(PolicyKey::TakeoverJitterMarginMs);
         let mut violations = Vec::new();
-        // T_t >= h + p + q + m: holds by construction while T_t is derived; kept so the check
-        // stays when T_t becomes configurable.
+        // T_t >= h + p + q + m: always holds for the derived default; an explicit T_t can break it.
         let minimum_takeover_delay =
             heartbeat_interval + heartbeat_publish_budget + consumer_poll_interval + jitter_margin;
         if takeover_delay < minimum_takeover_delay {
@@ -736,11 +796,12 @@ impl Policy {
                 heartbeat_interval + heartbeat_publish_budget
             ));
         }
-        let sampling_and_lag = TENANT_SAMPLING_INTERVAL_MS + self.projection_lag_bound_ms();
+        let tenant_sampling_interval = self.tenant_sampling_interval_ms();
+        let projection_lag_bound = self.projection_lag_bound_ms();
+        let sampling_and_lag = tenant_sampling_interval + projection_lag_bound;
         if sampling_and_lag > revocation_staleness - consumer_poll_interval {
             violations.push(format!(
-                "policy: H + L_p <= S - q fails: {TENANT_SAMPLING_INTERVAL_MS} + {} = {sampling_and_lag} ms > {revocation_staleness} - {consumer_poll_interval} ms (M2 contract §2.5)",
-                self.projection_lag_bound_ms()
+                "policy: H + L_p <= S - q fails: {tenant_sampling_interval} + {projection_lag_bound} = {sampling_and_lag} ms > {revocation_staleness} - {consumer_poll_interval} ms (M2 contract §2.5)"
             ));
         }
         let write_deadline = self.get(PolicyKey::WriteDeadlineMs);
@@ -780,6 +841,10 @@ impl Policy {
                     "policy.{k}: {n} is outside the safe range {}..={} {}",
                     spec.min, spec.max, spec.unit
                 ));
+                continue;
+            }
+            if let Some(message) = single_value_violation(spec.key, n) {
+                errs.push(message);
                 continue;
             }
             p.values.insert(spec.key, n);
@@ -1526,6 +1591,9 @@ policy = ["idempotency_retention_hours"]
         (PolicyKey::ProjectionReconcilerFullPassHours, 24),
         (PolicyKey::RevocationRecordRetentionHours, 24),
         (PolicyKey::TrashRetentionDays, 30),
+        (PolicyKey::TenantSamplingIntervalMs, 100),
+        (PolicyKey::ProjectionLagBoundMs, 1_000),
+        (PolicyKey::TakeoverDelayMs, 650),
     ];
 
     #[test]
@@ -1589,6 +1657,9 @@ policy = ["idempotency_retention_hours"]
             (PolicyKey::ProjectionReconcilerFullPassHours, 1, 168),
             (PolicyKey::RevocationRecordRetentionHours, 24, 720),
             (PolicyKey::TrashRetentionDays, 1, 365),
+            (PolicyKey::TenantSamplingIntervalMs, 50, 1_000),
+            (PolicyKey::ProjectionLagBoundMs, 200, 29_000),
+            (PolicyKey::TakeoverDelayMs, 250, 29_000),
         ];
         assert_eq!(m2_ranges.len(), M2_POLICY_DEFAULTS.len());
         for (key, range_minimum, range_maximum) in m2_ranges {
@@ -1619,10 +1690,9 @@ policy = ["idempotency_retention_hours"]
     #[test]
     fn m2_unknown_policy_keys_are_refused() {
         for unknown_key in [
-            "takeover_delay_ms",
-            "tenant_sampling_interval_ms",
-            "projection_lag_bound_ms",
             "feed_partitions",
+            "journal_shards",
+            "outbox_activity_shards",
         ] {
             assert!(
                 invalid(&with_policy_lines(&format!("{unknown_key} = 1")))
@@ -1709,7 +1779,89 @@ policy = ["idempotency_retention_hours"]
         assert_eq!(new_bucket_count(3, default_cap), 16);
         assert_eq!(new_bucket_count(100, default_cap), 64);
         assert_eq!(new_bucket_count(12, 2), 2);
-        assert_eq!(new_bucket_count(12, 48), 48);
+        assert_eq!(new_bucket_count(12, 32), 32);
+    }
+
+    /// TL ruling 2026-12-17: `bucket_count_cap` must be a power of two, so B_new stays one.
+    #[test]
+    fn bucket_count_cap_must_be_a_power_of_two() {
+        for accepted_cap in [2, 4, 8, 16, 32, 64] {
+            let policy = Policy::default()
+                .with_value(PolicyKey::BucketCountCap, accepted_cap)
+                .unwrap();
+            assert_eq!(policy.get(PolicyKey::BucketCountCap), accepted_cap);
+            let accepted_text = with_policy_lines(&format!("bucket_count_cap = {accepted_cap}"));
+            assert!(
+                Config::from_toml_str(&accepted_text).is_ok(),
+                "{accepted_cap}"
+            );
+        }
+        for refused_cap in [3, 6, 24, 48, 63] {
+            assert!(
+                Policy::default()
+                    .with_value(PolicyKey::BucketCountCap, refused_cap)
+                    .is_err(),
+                "{refused_cap}"
+            );
+            let message = invalid(&with_policy_lines(&format!(
+                "bucket_count_cap = {refused_cap}"
+            )));
+            assert!(message.contains("is not a power of two"), "{message}");
+        }
+    }
+
+    /// Owner decision D1 (2026-12-17): H, L_p and T_t are settings with derived defaults, and
+    /// check-config enforces the §2.3 and §2.5 inequalities on explicit values.
+    #[test]
+    fn sampling_lag_and_takeover_settings_follow_their_defaults_and_inequalities() {
+        // Derived defaults follow the policies they come from while unset.
+        let faster_heartbeat = Policy::default()
+            .with_value(PolicyKey::HeartbeatIntervalMs, 100)
+            .unwrap()
+            .with_value(PolicyKey::RevocationStalenessMs, 3_000)
+            .unwrap();
+        assert_eq!(faster_heartbeat.takeover_delay_ms(), 500);
+        assert_eq!(faster_heartbeat.projection_lag_bound_ms(), 1_500);
+        assert_eq!(faster_heartbeat.tenant_sampling_interval_ms(), 100);
+        // Explicit values win over the derived defaults.
+        let explicit = Policy::default()
+            .with_value(PolicyKey::TakeoverDelayMs, 700)
+            .unwrap()
+            .with_value(PolicyKey::ProjectionLagBoundMs, 400)
+            .unwrap()
+            .with_value(PolicyKey::TenantSamplingIntervalMs, 250)
+            .unwrap();
+        assert_eq!(explicit.takeover_delay_ms(), 700);
+        assert_eq!(explicit.projection_lag_bound_ms(), 400);
+        assert_eq!(explicit.tenant_sampling_interval_ms(), 250);
+        assert!(explicit.timing_constraint_violations().is_empty());
+
+        // T_t below h + p + q + m (650 ms at the defaults) is refused.
+        let takeover_too_short = invalid(&with_policy_lines("takeover_delay_ms = 600"));
+        assert!(
+            takeover_too_short.contains("T_t >= h + p + q + m fails"),
+            "{takeover_too_short}"
+        );
+        // A long T_t breaks 3q + T_t + c + p < S.
+        let takeover_too_long = invalid(&with_policy_lines("takeover_delay_ms = 1500"));
+        assert!(
+            takeover_too_long.contains("3q + T_t + c + p < S fails"),
+            "{takeover_too_long}"
+        );
+        // H + L_p <= S - q: at S = 2000 and q = 100 the sum may reach 1900 ms.
+        let lag_at_limit = with_policy_lines(
+            "tenant_sampling_interval_ms = 400
+projection_lag_bound_ms = 1500",
+        );
+        assert!(Config::from_toml_str(&lag_at_limit).is_ok());
+        let lag_over_limit = invalid(&with_policy_lines(
+            "tenant_sampling_interval_ms = 401
+projection_lag_bound_ms = 1500",
+        ));
+        assert!(
+            lag_over_limit.contains("H + L_p <= S - q fails: 401 + 1500"),
+            "{lag_over_limit}"
+        );
     }
 
     #[test]
