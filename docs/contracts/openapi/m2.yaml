@@ -1454,7 +1454,7 @@ paths:
       x-cs-errors: [permission_denied, not_found]
     patch:
       operationId: adminUpdateUser
-      summary: Update a user. `state disabled` calls the identity function `disable_user` (M1 rev 17).
+      summary: Update a user. `state disabled` calls the identity function `disable_user` (M1 rev 17), which also ends every session of the user (M1 rev 18).
       parameters:
         - $ref: '#/components/parameters/IfMatch'
         - $ref: '#/components/parameters/IdempotencyKey'

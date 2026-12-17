@@ -83,8 +83,8 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 
 ## Next step: M2 implementation
 
-1. The M2 contract is frozen (rev 9). Start the slice agents on `milestone/m2-resources-authz` from it: spaces, resource registry, hierarchy and lifecycle, journal shards, tuples and the authz projection, ADS with signed consistency contexts, the revocation feed and heartbeat, sharing and link shares, trash and restore, HMAC cursors and listings, directory and admin API, frontend (shell, share dialog, pickers, listings, admin pages). During implementation, rulings become contract revisions as before.
-2. M0 code changes that M0 rev 7 lists come first, since M2 builds on them: migration `0004_outbox_activity` (key `((tenant_id, partition) HASH)`, poll index, SQL seeding with `yb_hash_code(tenant_id, partition) % 64`), the `Outbox::append` upsert, the partial `control` role and the new KMS keys.
+1. The M2 contract is frozen (rev 10). Start the slice agents on `milestone/m2-resources-authz` from it: spaces, resource registry, hierarchy and lifecycle, journal shards, tuples and the authz projection, ADS with signed consistency contexts, the revocation feed and heartbeat, sharing and link shares, trash and restore, HMAC cursors and listings, directory and admin API, frontend (shell, share dialog, pickers, listings, admin pages). During implementation, rulings become contract revisions as before.
+2. M0 code changes that M0 rev 7 and rev 8 list come first, since M2 builds on them: migrations `0004_outbox_activity` (`expand`) and `0005_outbox_activity_seed` (`migrate`) (key `((tenant_id, partition) HASH)`, poll index, SQL seeding with `yb_hash_code(tenant_id, partition) % 64`), the `Outbox::append` upsert, the partial `control` role and the new KMS keys.
 3. The first M2 backend change that adds a route also adds the CI check that generates the OpenAPI document from the routes and compares it with `docs/contracts/openapi/m2.yaml` (M2 §8.8).
 4. The M2 gate (plan §5, M2 contract §13) covers:
    - a cross-tenant suite (L.5 subset);
@@ -95,3 +95,5 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
    - confirming or changing the provisional C13 values by erratum (`N8`).
    QA writes `docs/qa/M2-gate.md` with an "M3 contracts reviewed" section.
 5. Optional follow-up: the TL's four small fixes to `docs/design/M2-N1-tablet-placement.md` (review on PR #3) can land in their own change.
+6. Follow-up before multi-node rolling upgrades (M4, M8): `cs migrate` applies `expand` and `migrate` steps in one run, which is safe on one server (stop, migrate, start). With several writers, `migrate`-class steps such as `0005_outbox_activity_seed` must run only after every writer runs the new binary (M2 rev 10, §2.1).
+7. Owner point D3 before M2-19 (reconcilers): the reconcilers need read access that the §0.4 restricted database user does not have (M2 §16).
