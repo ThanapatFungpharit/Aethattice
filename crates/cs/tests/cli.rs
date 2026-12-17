@@ -12,12 +12,27 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const BIN: &str = env!("CARGO_BIN_EXE_cs");
 
+/// A port that was free a moment ago. Only for a second port while the first is still held by a
+/// listener; for `api.listen` + `api.admin_listen` use [`distinct_free_ports`].
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port()
+}
+
+/// Two free ports that are guaranteed to differ: both listeners stay bound until both ports are
+/// read. Two separate `free_port()` calls can return the same port (the first listener is already
+/// dropped), and then config validation refuses "api.admin_listen: must differ from api.listen"
+/// before the check under test runs.
+fn distinct_free_ports() -> (u16, u16) {
+    let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let admin_port = admin_listener.local_addr().unwrap().port();
+    assert_ne!(api_port, admin_port, "two bound listeners share a port");
+    (api_port, admin_port)
 }
 
 fn config(roles: &str, domains: &str, port: u16, admin: u16, extra: &str) -> String {
@@ -46,13 +61,14 @@ fn run(args: &[&str]) -> (i32, String, String) {
 fn unimplemented_roles_are_refused_with_a_clear_message() {
     let d = tempfile::tempdir().unwrap();
     for role in ["storage", "edge", "realtime", "worker", "search", "control"] {
+        let (api_port, admin_port) = distinct_free_ports();
         let p = write(
             d.path(),
             &config(
                 &format!("\"api\", \"{role}\""),
                 "",
-                free_port(),
-                free_port(),
+                api_port,
+                admin_port,
                 "",
             ),
         );
@@ -70,9 +86,10 @@ fn invalid_configuration_is_rejected_before_anything_starts() {
     let d = tempfile::tempdir().unwrap();
     let secret_url =
         "[domains.identity]\nurl = \"postgres://u:hunter2@127.0.0.1:1/x\"\nbogus = 1\n";
+    let (api_port, admin_port) = distinct_free_ports();
     let p = write(
         d.path(),
-        &config("\"api\"", secret_url, free_port(), free_port(), ""),
+        &config("\"api\"", secret_url, api_port, admin_port, ""),
     );
     let (code, _, err) = run(&["serve", "--config", p.to_str().unwrap()]);
     assert_ne!(code, 0);
@@ -81,13 +98,14 @@ fn invalid_configuration_is_rejected_before_anything_starts() {
         !err.contains("hunter2"),
         "secrets must not be echoed: {err}"
     );
+    let (api_port, admin_port) = distinct_free_ports();
     let p = write(
         d.path(),
         &config(
             "\"api\"",
             "",
-            free_port(),
-            free_port(),
+            api_port,
+            admin_port,
             "\n[policy]\nrevocation_staleness_ms = 31000\n",
         ),
     );
@@ -105,10 +123,8 @@ fn invalid_configuration_is_rejected_before_anything_starts() {
 fn dev_log_notifier_needs_dev_and_smtp_config_is_validated() {
     let d = tempfile::tempdir().unwrap();
     let dev = "\n[notifier]\nkind = \"dev_log\"\n";
-    let p = write(
-        d.path(),
-        &config("\"api\"", "", free_port(), free_port(), dev),
-    );
+    let (api_port, admin_port) = distinct_free_ports();
+    let p = write(d.path(), &config("\"api\"", "", api_port, admin_port, dev));
     let path = p.to_str().unwrap();
     for cmd in ["check-config", "serve"] {
         let (code, _, err) = run(&[cmd, "--config", path]);
@@ -132,10 +148,8 @@ fn dev_log_notifier_needs_dev_and_smtp_config_is_validated() {
         "smtp.example.com",
         "Cloud System <no-reply@example.com>",
     );
-    let p = write(
-        d.path(),
-        &config("\"api\"", "", free_port(), free_port(), &ok),
-    );
+    let (api_port, admin_port) = distinct_free_ports();
+    let p = write(d.path(), &config("\"api\"", "", api_port, admin_port, &ok));
     let (code, _, err) = run(&["check-config", "--config", p.to_str().unwrap()]);
     assert_eq!(code, 0, "{err}");
     for (bad, what) in [
@@ -148,10 +162,8 @@ fn dev_log_notifier_needs_dev_and_smtp_config_is_validated() {
             "from",
         ),
     ] {
-        let p = write(
-            d.path(),
-            &config("\"api\"", "", free_port(), free_port(), &bad),
-        );
+        let (api_port, admin_port) = distinct_free_ports();
+        let p = write(d.path(), &config("\"api\"", "", api_port, admin_port, &bad));
         let (code, _, err) = run(&["check-config", "--config", p.to_str().unwrap()]);
         assert_ne!(code, 0, "{what}");
         assert!(err.contains(what), "{what}: {err}");
@@ -167,10 +179,8 @@ fn kms_root_key_must_be_initialised_explicitly() {
         "\n[kms]\nbackend = \"local_software\"\nroot_key_path = \"{}\"\n",
         key.display()
     );
-    let p = write(
-        d.path(),
-        &config("\"api\"", "", free_port(), free_port(), &kms),
-    );
+    let (api_port, admin_port) = distinct_free_ports();
+    let p = write(d.path(), &config("\"api\"", "", api_port, admin_port, &kms));
     let (code, _, err) = run(&["serve", "--config", p.to_str().unwrap()]);
     assert_ne!(code, 0);
     assert!(err.contains("init-kms"), "{err}");
@@ -208,7 +218,7 @@ async fn serve_never_migrates_and_readyz_tracks_migrate() {
         t.database_name(&DomainId::Identity),
         t.database_name(&DomainId::Operations)
     );
-    let (port, admin) = (free_port(), free_port());
+    let (port, admin) = distinct_free_ports();
     let d = tempfile::tempdir().unwrap();
     let p = write(d.path(), &config("\"api\"", &domains, port, admin, ""));
     let mut child = Command::new(BIN)

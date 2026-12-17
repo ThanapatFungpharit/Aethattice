@@ -16,6 +16,7 @@ use crate::admin::AdminResult as AuthResult;
 use cs_common::config::{Policy, PolicyKey};
 use cs_common::error::{Error, ErrorCode};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -173,11 +174,17 @@ impl Valkey {
     }
 }
 
+/// Source of "now" in milliseconds since the Unix epoch. The system clock by default; tests
+/// replace it with [`RateLimiter::with_clock`] so that a run of requests cannot straddle a
+/// window boundary.
+pub type UnixMsClock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
 /// The limiter (one per node).
 pub struct RateLimiter {
     limits: RateLimits,
     valkey: Option<Valkey>,
     local: StdMutex<HashMap<String, i64>>,
+    clock_unix_ms: UnixMsClock,
 }
 
 impl std::fmt::Debug for RateLimiter {
@@ -210,6 +217,7 @@ impl RateLimiter {
             limits,
             valkey,
             local: StdMutex::new(HashMap::new()),
+            clock_unix_ms: Arc::new(unix_ms),
         })
     }
 
@@ -219,7 +227,17 @@ impl RateLimiter {
             limits,
             valkey: None,
             local: StdMutex::new(HashMap::new()),
+            clock_unix_ms: Arc::new(unix_ms),
         }
+    }
+
+    /// Replace the clock that picks the 60 s window (default: the system clock). For tests: a
+    /// fixed clock keeps a run of requests inside one window, where the wall clock can cross a
+    /// window boundary mid-test and reset the counters. Limits, keys and the Valkey/local choice
+    /// are unchanged.
+    pub fn with_clock(mut self, clock_unix_ms: UnixMsClock) -> Self {
+        self.clock_unix_ms = clock_unix_ms;
+        self
     }
 
     pub fn limits(&self) -> RateLimits {
@@ -230,7 +248,7 @@ impl RateLimiter {
     /// Every key is counted even when an earlier one is over its limit, so the response does
     /// not depend on which dimension tripped first.
     pub async fn check(&self, keys: &[Key]) -> AuthResult<Backend> {
-        self.check_at(keys, unix_ms()).await
+        self.check_at(keys, (self.clock_unix_ms)()).await
     }
 
     async fn check_at(&self, keys: &[Key], now_ms: i64) -> AuthResult<Backend> {
