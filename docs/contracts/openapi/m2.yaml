@@ -3,7 +3,7 @@ info:
   title: Cloud System API (/api/v2), M1 and M2 surface
   version: "m2-frozen-2026-12-17"
   description: |
-    Frozen with `docs/contracts/M2-resources-authz.md` (rev 9, §8.8) and
+    Frozen with `docs/contracts/M2-resources-authz.md` (rev 9, §8.8; corrected in rev 11) and
     `docs/contracts/M1-identity.md` (rev 17). Written by hand at the M2 freeze from
     M2 §8.1–§8.7 and the M1 wire shapes (M1 §2–§4 and the implemented routes in
     `crates/cs-identity/src/http.rs`). M1 had no frozen OpenAPI document before this one.
@@ -51,7 +51,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWS (EdDSA, typ at+jwt)
-      description: 'M1 §3. Sent as `Authorization: Bearer` or, when DPoP-bound, `Authorization: DPoP`.'
+      description: 'M1 §3. A DPoP-bound token (one carrying `cnf.jkt`) is sent as `Authorization: DPoP` with a matching `DPoP` proof that includes `ath`; sent as `Bearer` or without its proof it is `unauthenticated`. An unbound token is sent as `Authorization: Bearer` with no proof; first-party clients only (spec 5.5-3), and only while the C13 policy `dpop_first_party_required` is 0. Hence the two `security` alternatives (rev 11).'
     dpopProof:
       type: apiKey
       in: header
@@ -462,6 +462,7 @@ components:
 security:
   - accessToken: []
     dpopProof: []
+  - accessToken: []
 paths:
   /openapi.json:
     get:
@@ -532,7 +533,7 @@ paths:
     post:
       operationId: opaqueRegisterStart
       summary: OPAQUE registration, step 1. Either `{grant, login}` (setup link, invitation or recovery grant) or `{purpose}` with a step-up session (M1 §2.1, rev 9).
-      security: [ {}, { accessToken: [], dpopProof: [] } ]
+      security: [ {}, { accessToken: [], dpopProof: [] }, { accessToken: [] } ]
       parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
       requestBody:
         required: true
@@ -567,7 +568,7 @@ paths:
     post:
       operationId: opaqueRegisterFinish
       summary: OPAQUE registration, step 2. With an access token it finishes a session re-registration (M1 rev 9).
-      security: [ {}, { accessToken: [], dpopProof: [] } ]
+      security: [ {}, { accessToken: [], dpopProof: [] }, { accessToken: [] } ]
       parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
       requestBody:
         required: true
@@ -695,11 +696,11 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [registration_txn, credential]
+              required: [registration_txn, credential, label]
               properties:
                 registration_txn: { type: string }
                 credential: { type: object }
-                label: { type: string }
+                label: { type: string, minLength: 1, maxLength: 100, description: 'M1 §2: 1–100 characters after trimming. Missing, empty or longer is `invalid_request` at `/label`, and the registration txn is not consumed.' }
       responses:
         '200':
           description: The new passkey (no `last_used_at`).
@@ -753,7 +754,7 @@ paths:
     post:
       operationId: webauthnAssertStart
       summary: Second factor after OPAQUE (`{auth_txn}`), or step-up with the access token (`{}`).
-      security: [ {}, { accessToken: [], dpopProof: [] } ]
+      security: [ {}, { accessToken: [], dpopProof: [] }, { accessToken: [] } ]
       parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
       requestBody:
         required: true
@@ -775,7 +776,7 @@ paths:
     post:
       operationId: webauthnAssertFinish
       summary: Finishes the second factor (M1 §2.4 result) or step-up (204, sets last strong authentication).
-      security: [ {}, { dpopProof: [] }, { accessToken: [], dpopProof: [] } ]
+      security: [ {}, { dpopProof: [] }, { accessToken: [], dpopProof: [] }, { accessToken: [] } ]
       parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
       requestBody:
         required: true
@@ -1324,7 +1325,7 @@ paths:
     post:
       operationId: openLinkShare
       summary: Open a link share. Public for `anyone` links; a member's access token for `tenant` links (M2 §5.2). Rate-limited per source. Returns a short-lived access token and no refresh token.
-      security: [ {}, { accessToken: [], dpopProof: [] } ]
+      security: [ {}, { accessToken: [], dpopProof: [] }, { accessToken: [] } ]
       parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
       requestBody:
         required: true
