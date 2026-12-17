@@ -61,10 +61,17 @@ pub fn routes(auth: Arc<AuthService>) -> axum::Router<ApiState> {
     openapi::router(route_table()).layer(Extension(auth))
 }
 
-/// Alternatives of the frozen document's `security` lists (M2 §8.8 `m2.yaml`).
+/// Alternatives of the frozen document's `security` lists (M2 §8.8 `m2.yaml`). A session is
+/// either a DPoP-bound access token with its proof or, since rev 11, an unbound first-party
+/// access token alone (M1 §3).
 const ANONYMOUS_OR_DPOP: &[&[&str]] = &[&[], &["dpopProof"]];
-const ANONYMOUS_OR_SESSION: &[&[&str]] = &[&[], &["accessToken", "dpopProof"]];
-const ANONYMOUS_DPOP_OR_SESSION: &[&[&str]] = &[&[], &["dpopProof"], &["accessToken", "dpopProof"]];
+const ANONYMOUS_OR_SESSION: &[&[&str]] = &[&[], &["accessToken", "dpopProof"], &["accessToken"]];
+const ANONYMOUS_DPOP_OR_SESSION: &[&[&str]] = &[
+    &[],
+    &["dpopProof"],
+    &["accessToken", "dpopProof"],
+    &["accessToken"],
+];
 const REFRESH_COOKIE_WITH_OPTIONAL_DPOP: &[&[&str]] =
     &[&["refreshCookie"], &["refreshCookie", "dpopProof"]];
 
@@ -910,10 +917,10 @@ struct WaRegisterFinishReq {
     registration_txn: String,
     #[schemars(with = "cs_api::openapi::JsonObject")]
     credential: serde_json::Value,
-    /// Missing, empty or > 100 characters (trimmed): `invalid_request` at `/label`, and the
-    /// registration txn is not consumed.
-    #[serde(default)]
-    #[schemars(with = "String")]
+    /// Required by the contract (M2 rev 11 `m2.yaml`, M1 §2), but kept optional in serde so that
+    /// a missing, empty or > 100 characters (trimmed) label is `invalid_request` at `/label`, and
+    /// the registration txn is not consumed. (serde reads a missing `Option` field as `None`.)
+    #[schemars(with = "String", required, length(min = 1, max = 100))]
     label: Option<String>,
 }
 

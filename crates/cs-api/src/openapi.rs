@@ -184,7 +184,8 @@ impl Method {
 /// Security requirement of an operation.
 #[derive(Debug, Clone, Copy)]
 pub enum Security {
-    /// The document's default (`accessToken` with `dpopProof`); the operation states none.
+    /// The document's default (a DPoP-bound `accessToken` with `dpopProof`, or an unbound
+    /// `accessToken` alone); the operation states none.
     Document,
     /// `security: []`: no authentication.
     Public,
@@ -757,7 +758,8 @@ pub fn api_document<'a>(operations: impl IntoIterator<Item = &'a Operation>) -> 
                 "refreshCookie": { "type": "apiKey", "in": "cookie", "name": "__Secure-cs_rt" }
             }
         },
-        "security": [ { "accessToken": [], "dpopProof": [] } ],
+        // A DPoP-bound token with its proof, or an unbound first-party token alone (M2 rev 11).
+        "security": [ { "accessToken": [], "dpopProof": [] }, { "accessToken": [] } ],
         "paths": paths
     })
 }
