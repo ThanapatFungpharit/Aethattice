@@ -1,7 +1,7 @@
-# M2 Contracts: Resources and authorization (DRAFT rev 5)
+# M2 Contracts: Resources and authorization (DRAFT rev 6)
 
-- Status: **draft for QA re-review**, revision 5 (2026-12-17). Not frozen. Rev 2 resolved the eight blocking findings of the QA review on PR #1 (M2-R1 … M2-R8); each resolution is tagged `[R<n>]`, as are the important and minor findings resolved along the way. The rest are listed in §16. Rev 3 records the owner's decisions on all 26 open points (§15). Rev 4 adds the two findings of the N1 placement check (§1.3). Rev 5 answers the QA re-review of revs 2–4 (M2-R29 … M2-R36, tagged the same way), writes up the open findings M2-R10, R11, R14, R15, R21, R23, R24 and R25, records owner points N6–N8 (2026-12-17), and applies the TL's wording note on the N1 check.
-- Owner points are marked `OQ-M2-n` (from rev 1) and `N1`–`N5` (new from the QA review). On 2026-12-16 the owner accepted the recommended option for all 26, and on 2026-12-17 the QA suggestion for N6–N8 (§15). The N1 placement check is done and the TL signed it off (§1.3); the OQ-M2-20 method is approved (§9.1). A value still marked "proposed" is a design proposal for TL and QA review, not an owner point.
+- Status: **draft for QA re-review**, revision 6 (2026-12-17). Not frozen. Rev 2 resolved the eight blocking findings of the QA review on PR #1 (M2-R1 … M2-R8); each resolution is tagged `[R<n>]`, as are the important and minor findings resolved along the way. The rest are listed in §16. Rev 3 records the owner's decisions on all 26 open points (§15). Rev 4 adds the two findings of the N1 placement check (§1.3). Rev 5 answers the QA re-review of revs 2–4 (M2-R29 … M2-R36, tagged the same way), writes up the open findings M2-R10, R11, R14, R15, R21, R23, R24 and R25, records owner points N6–N8 (2026-12-17), and applies the TL's wording note on the N1 check. Rev 6 answers the QA and TL check of rev 5 (M2-R37 … M2-R46) and records owner point N9 (2026-12-17).
+- Owner points are marked `OQ-M2-n` (from rev 1) and `N1`–`N5` (new from the QA review). On 2026-12-16 the owner accepted the recommended option for all 26, and on 2026-12-17 the QA suggestion for N6–N8 and N9 (§15). The N1 placement check is done and the TL signed it off (§1.3); the OQ-M2-20 method is approved (§9.1). A value still marked "proposed" is a design proposal for TL and QA review, not an owner point.
 - Spec: §4 (all), §5.1, §5.5, §5.7, §6 (all), §14.1, §14.3, §15.2, §18.3, §18.4, §18.5, §19.1, §19.3, §26 R2 and R7, App. C (C.1–C.3), D, E, F.1, H.5, I.2–I.3, L.5, L.6. Errata: C8, C13 (spec v2.4.2).
 - Builds on `M0-foundations.md` (rev 6) and `M1-identity.md` (rev 16).
 - Picks up the rows moved to M2 by the M1 gate review: guests 5.1-1, directory 5.7-1, OpenAPI 3.4-1, the `av` claim 5.5-2, closure-generation invalidation 6.4-11, and the HTTP admin API (M1 §0).
@@ -31,7 +31,7 @@ Spec §20.2 leases and epochs are planned for M4. M2 still needs exactly one act
 
 ### 0.4 Outbox relay arrives in M4
 
-The relay from domain outboxes to the events domain is M4 work. Until then the projection updater reads the identity and resources outboxes directly over a read-only connection to each source domain, and writes only to the authz domain. No transaction spans two domains (App. C rule C1). Each applied event is deduplicated by the M0 key `(cluster_id, domain_id, tenant_id, partition, sequence)`. When M4 lands, the updater switches to the events stream without changing the projection schema. The read-only connection uses a database user limited to `SELECT` on `outbox` and `outbox_counters`, plus `SELECT` and `DELETE` on `outbox_activity` (§2.1) (`[R21]`, `OQ-M2-2`, decided 2026-12-16).
+The relay from domain outboxes to the events domain is M4 work. Until then the projection updater reads the identity and resources outboxes directly over a read-only connection to each source domain, and writes only to the authz domain. No transaction spans two domains (App. C rule C1). Each applied event is deduplicated by the M0 key `(cluster_id, domain_id, tenant_id, partition, sequence)`. When M4 lands, the updater switches to the events stream without changing the projection schema. The read-only connection uses a database user limited to `SELECT` on `outbox` and `outbox_counters`, plus `SELECT` and `DELETE` on `outbox_activity` (§2.1) and nothing else (`[R21]`, `OQ-M2-2`, decided 2026-12-16; the `DELETE` on that one table decided in `N9`, 2026-12-17). Each such delete is its own source-domain transaction, never part of an authz transaction (App. C rule C1).
 
 ### 0.5 The HTTP admin API ships now
 
@@ -68,7 +68,7 @@ All tables follow App. E: `tenant_id` first, CAS `version` columns, database-set
 | `journal_entries` | `((tenant_id, shard) HASH, sequence ASC)` | resource_id, operation, before image, after image (CBOR, bounded so the row stays ≤ 64 KiB), created_at |
 | `bulk_operations` | `((tenant_id, operation_id) HASH)` | per-item plan and per-batch progress of a bulk move or a rebucket (§7.6). The saga record itself lives in the operations domain (M0 §5.4) |
 | `outbox`, `outbox_counters`, `idempotency_records`, `saga_step_receipts` | per M0 | |
-| `outbox_activity` | `((activity_shard) HASH, tenant_id, partition)` | one row per outbox source partition with events the projection updater has not yet taken; `version`. Written by `Outbox::append` in the same transaction as the outbox row (§2.1). Also added to the identity domain. Changes the M0 outbox write path, so it is part of the M0 rev 7 entry (§15.4) `[R21]` |
+| `outbox_activity` | `((activity_shard) HASH, tenant_id, partition)` | one row per outbox source partition with events its consumer has not yet taken; `last_sequence` (the partition's latest appended outbox sequence). Written by `Outbox::append` in the same transaction as the outbox row (§2.1). It comes from a common migration, so every domain has it. Changes the M0 outbox write path, so it is part of the M0 rev 7 entry (§15.4) `[R21]` `[R38]` |
 
 Rev 2 removes `space_id` from `resources` (`[R7]`). A cross-space move would otherwise have to rewrite every descendant's `space_id`, which §4.3 forbids ("descendant rows are not rewritten merely because an ancestor moves"). A resource's space is its root ancestor, found by the bounded ancestor walk every write already does (§4.5). Responses still return `space_id`, computed from that walk.
 
@@ -90,7 +90,7 @@ Journal retention and removal (19.1-6, E-7):
 | Table | Key | Purpose |
 |---|---|---|
 | `schemas` | `((type_name, schema_version) HASH)` | relations, permission expressions (CBOR), share-role mapping (Viewer, Commenter, Editor, Manager, Owner), exported permissions, declaring owner. Global, not tenant-scoped |
-| `proj_resources` | `((tenant_id, resource_id) HASH)` | parent_id, type, schema_version, state, `inherit`, `acl_version`, `generation`, applied source position |
+| `proj_resources` | `((tenant_id, resource_id) HASH)` | parent_id, type, schema_version, state, `inherit`, `acl_version`, `generation`, `source_version` (the source `resources` row's `version` that was applied, §2.7) `[R45]`, applied source position |
 | `proj_tuples` | `((tenant_id, resource_id) HASH, relation, subject_kind, subject_id, subject_relation)` | projected resource tuples, with `expires_at` from the share or link (§5.1) |
 | `proj_group_closure` | `((tenant_id, group_id) HASH, member_id)` | expanded membership, `membership_version`, `closure_generation` (6.4-11) |
 | `proj_principals` | `((tenant_id, principal_id) HASH)` | user status and kind (member/guest), session generations needed for revocation |
@@ -124,9 +124,12 @@ Spec §18.3 and §19.3 key folder entries as `(parent HASH, bucket ASC, sort key
 
 - Runs only in the active writer process (§2.3), so there is one updater per cluster in M2. Several control processes may run; the standbys run no updater.
 - Reads the identity and resources outboxes in `(tenant, partition, sequence)` order per source partition (§0.4). New work is found through `outbox_activity` `[R21]`:
-  - Every `Outbox::append` also upserts the activity row of its `(tenant_id, partition)`: `INSERT … ON CONFLICT DO UPDATE SET version = version + 1`, in the same transaction. `activity_shard` = hash(tenant_id, partition) mod A, A = 64. The upsert contends only with transactions that already contend on the same `outbox_counters` row, so it adds no new hot spot.
-  - Each poll, the updater range-reads the A shards (A bounded reads, cheap when empty). For each row it notes `version`, reads the partition's head from `outbox_counters`, applies events up to that head, then deletes the row with `DELETE … WHERE version = <noted>`. A writer that committed after the version was noted changed it, so the delete removes nothing and the row is taken again next poll; a writer that committed before is covered by the head read after it. No event is left without an activity row.
+  - Every `Outbox::append` also upserts the activity row of its `(tenant_id, partition)` in the same transaction: `INSERT … ON CONFLICT DO UPDATE SET last_sequence = GREATEST(last_sequence, <appended sequence>)`. `activity_shard` is computed like `Outbox::partition_for`: BLAKE3 over the tenant ID and partition bytes, the first 8 bytes read big-endian, mod A, A = 64 (a fixed constant, §11), so every node computes the same shard. The upsert runs after `Outbox::append` has taken the partition's `outbox_counters` row lock, so it adds no new hot spot, and `last_sequence` only grows because that lock orders appends `[R38]`.
+  - Each poll, the updater range-reads the A shards (A bounded reads, cheap when empty). For each row it reads the partition's head from `outbox_counters` and applies events up to that head. Only after the authz transactions that applied up to applied position a have committed does it delete the row, in its own source-domain transaction, with `DELETE … WHERE tenant_id = … AND partition = … AND last_sequence <= a`. An append that committed later raised `last_sequence` above a, so the delete removes nothing and the row is taken again next poll. A late delete from a writer that has since lost a takeover can likewise only remove a row whose events are already applied, so it is harmless although the §2.3 fence cannot reach the source domain `[R38]`. No event is left without an activity row.
+  - A partition stopped by a gap (below) keeps its row.
   - Rows survive a writer takeover, so the new writer resumes from them and from `applied_positions`.
+  - **Seeding** `[R39]`: the migration that adds the table (a `migrate`-class step) inserts one row for every existing `outbox_counters` row, with `last_sequence = next_sequence − 1`, `ON CONFLICT DO NOTHING`, so partitions holding M1 events are found at first start. Re-running it is harmless.
+  - **One consumer per domain.** A row removed on take serves exactly one consumer. In M2 that is the projection updater; in M4 the outbox relay takes the rows over and the updater moves to the events stream (§0.4). No second consumer reads the same rows.
   - Spec §6.4 measures staleness against applied source positions, and §2.5's per-tenant sampling is the independent check: if the updater misses a partition, consumers fail closed for that tenant.
 - Applies each event in one authz transaction that checks the writer fence (§2.3), writes the projection rows, advances `applied_positions` for that source partition, and, when the event narrows access, inserts the revocation record (§2.2). Applying the same event twice is a no-op (dedup key from M0 §5).
 - After each poll cycle, whether or not it applied anything, the updater advances `updater_tick` in its writer state; the heartbeat carries it (§2.4) `[R2]`.
@@ -146,12 +149,13 @@ Spec §18.3 and §19.3 key folder entries as `(parent HASH, bucket ASC, sort key
 - `revocation_writer` holds the cluster's single `writer_generation`. The process that holds it is the **active writer**: it runs the projection updater, the sequencer and the heartbeat publisher. Every other control process is a standby.
 - **Fence.** Every authz transaction the writer commits (projection change, revocation record, heartbeat) first reads `revocation_writer` with `SELECT … FOR SHARE` and checks that `writer_generation` is still its own. A takeover updates that row, so it conflicts with every in-flight writer transaction: either the old writer's transaction commits first, or it sees the new generation and aborts. A writer whose check fails stops all three functions at once and becomes a standby. Heartbeat writes are fenced exactly like record writes.
 - Partitions only shard sequences. `revocation_partitions` rows have no owner; the fence above covers them.
-- **Takeover.** A standby polls the `heartbeat` row every consumer poll interval q. If the heartbeat's `(writer_generation, sequence)` has not advanced for the takeover delay T_t, measured on the standby's own monotonic clock, it bumps `writer_generation` by CAS on `revocation_writer`. Two standbys racing produce one winner. Because the heartbeat advances even when no revocation happens, an idle cluster never triggers a takeover, and there is no per-partition progress rule.
+- **Takeover.** A standby polls the `heartbeat` row every consumer poll interval q. If the heartbeat's `(writer_generation, sequence)` has not advanced for the takeover delay T_t, measured on the standby's own monotonic clock, it bumps `writer_generation` by CAS on `revocation_writer`. Two standbys racing produce one winner. A standby whose CAS loses starts its T_t wait again from the generation it then reads, so losers do not take over from a slow winner `[R46]`. Because the heartbeat advances even when no revocation happens, an idle cluster never triggers a takeover, and there is no per-partition progress rule.
 - **New writer start.** The winner reads the partition heads, resumes the updater from `applied_positions`, and publishes its first heartbeat before applying anything else.
-- **Timing constraint** `[R10]` `[R29]`: with heartbeat interval h, consumer poll interval q, takeover delay T_t, publish budget p (the longest a fenced heartbeat transaction may take before the writer treats itself as failed and stops), takeover start budget c (the longest the winning standby may take for the CAS and the start steps above before its first heartbeat commits, else it gives up the generation) and jitter margin m, `check-config` refuses any configuration that breaks either of:
+- **Timing constraint** `[R10]` `[R29]`: with heartbeat interval h, consumer poll interval q, takeover delay T_t, publish budget p (the longest a fenced heartbeat transaction may take before the writer treats itself as failed and stops), takeover start budget c (the longest the winning standby may take for the CAS and the start steps above before its first heartbeat commits, else it gives up the generation) and jitter margin m, `check-config` refuses any configuration that breaks any of:
   - T_t ≥ h + p + q + m. A publish starts every h and may take up to p, so committed heartbeats of a live writer can be h + p apart, and a standby sees them up to q late; with this bound a live writer is never taken over.
-  - 2q + T_t + c + p < S. The last heartbeat of a failed writer may reach a consumer q late, the standby notices up to q late and waits T_t, the new writer needs up to c to start and p to publish; with this bound a takeover finishes before any consumer turns stale under rule (a) of §2.5.
-  Together they also give h + p + q < S, so a live writer never makes a consumer stale. The takeover delay is derived (default T_t = h + p + q + m), not set to S/2 (`OQ-M2-7`, decided 2026-12-16). Provisional defaults (§11): h = 250 ms, p = 200 ms, q = 100 ms, m = 100 ms, c = 100 ms, so T_t = 650 ms and 2q + T_t + c + p = 1,150 ms, which passes at the default S = 2 s and fails at S = 1 s. Near S = 1 s, h and p must be lowered: for example h = 100 ms and p = 100 ms give T_t = 400 ms and 800 ms < 1 s. `check-config` names the failing inequality.
+  - 3q + T_t + c + p < S `[R37]`. The last heartbeat of a failed writer commits at t0, and a consumer may read it at once (stale at t0 + S). The standby reads it up to q later, checks T_t only when it polls, so it notices up to q after t0 + q + T_t; the new writer needs up to c to start and p to publish, and the consumer reads the new heartbeat up to q later. With this bound a takeover finishes before any consumer turns stale under rule (a) of §2.5.
+  - h + p ≤ 500 ms `[R40]`. Committed heartbeats of a live writer can be h + p apart, and spec 6.6-7 requires a heartbeat at least every 500 ms.
+  The first two together also give h + p + q < S, so a live writer never makes a consumer stale. The takeover delay is derived (default T_t = h + p + q + m), not set to S/2 (`OQ-M2-7`, decided 2026-12-16). Provisional defaults (§11): h = 250 ms, p = 200 ms, q = 100 ms, m = 100 ms, c = 100 ms, so T_t = 650 ms, 3q + T_t + c + p = 1,250 ms and h + p = 450 ms, which pass at the default S = 2 s; the first fails at S = 1 s. Near S = 1 s, h and p must be lowered: for example h = 100 ms and p = 100 ms give T_t = 400 ms and 900 ms < 1 s. `check-config` names the failing inequality.
 - Consumers accept heartbeats and records only from a `writer_generation` at least as high as the last one they accepted, and within one generation only higher heartbeat sequences. A lower one is treated as an epoch regression (stale, 6.6-5).
 - M8 may split the writer by partition group. The heartbeat payload carries `writer_scope` (M2 always `all`) so that change does not need a new payload version.
 - M4 replaces the takeover delay with the §20.2 lease (§0.3).
@@ -194,7 +198,7 @@ The continuous reconcilers of M2 `[R11]`:
 - Tenant resource reconciler: every active tenant has a `core.tenant` resource (§7.6 tenant bootstrap).
 - Personal space reconciler: every active member user has a personal space (§7.6 personal-space provisioning).
 - Saga reconciler: every M2 saga is completed, compensated or `blocked_for_operator` (M0 §5.4).
-- **Projection reconciler** (App. C rule C9, C.3-5). For one tenant at a time, in batches of at most 1,000 resources, it reads the authoritative rows in the resources domain (resource state, parent, `inherit`, `acl_version`, `generation`, tuples) together with the resources heads, then reads the projected rows and `applied_positions` in the authz domain. It compares only rows whose source position is at or below the applied position (anything newer is still in flight). It does the same for group membership and principals against the identity domain. A difference is divergence: it raises `authz.projection.divergence` with tenant, resource or group and the differing fields, and repairs by re-applying the authoritative state as a synthetic projection event in one fenced authz transaction, which bumps the tenant epoch for that tenant if the projected state allowed more than the source. It never repairs by deleting the source. A full pass over every tenant completes within the reconcile period (provisional 24 h, §11).
+- **Projection reconciler** (App. C rule C9, C.3-5). For one tenant at a time, in batches of at most 1,000 resources, it reads the authoritative rows in the resources domain (resource state, parent, `inherit`, `acl_version`, `generation`, tuples) together with the resources heads, then reads the projected rows and `applied_positions` in the authz domain. For each resource it compares the source row's `version` with the projected `source_version` `[R45]`: equal versions must match field by field; a lower projected version is still in flight, unless the resource's outbox partition has an applied position at or past the head read after the source row, in which case it is divergence; a higher projected version is divergence. Tuples are compared at the resource's version, since every tuple change bumps `acl_version` and the row's `version`. It does the same for group membership and principals against the identity domain. A difference is divergence: it raises `authz.projection.divergence` with tenant, resource or group and the differing fields, and repairs by re-applying the authoritative state as a synthetic projection event in one fenced authz transaction, which bumps the tenant epoch for that tenant if the projected state allowed more than the source. It never repairs by deleting the source. A full pass over every tenant completes within the reconcile period (provisional 24 h, §11).
 - **Journal contiguity checker** (C.3-7, 19.1). Per tenant and journal shard it reads `journal_shard_counters` and checks that sequences from the low watermark to the head are contiguous. A gap raises `resources.journal.gap` with tenant, shard and range, and stops sync and listing paths that need that range from serving it, as the outbox gap rule does in §2.1. Repair is an operator action (restore from backup, M9); the checker never fills a gap.
 
 Each runs in the active writer process, is idempotent, records the source positions it has applied, and exposes age, attempts and unresolved divergence (18.4-9). Their reads of the source domains use the same read-only connections as the updater.
@@ -212,7 +216,7 @@ Research decision R2 asks for signed vectors, server-side handles, or a hybrid. 
 - A write that affects authorization returns a signed consistency context (`consistency-context/v1`) carrying the vector inline when its encoded size is at most the inline limit.
 - Above the limit it returns a snapshot handle (`snapshot-handle/v1`): a signed reference to a `snapshot_handles` row that stores the bounded vector and dependency set.
 - Contexts and handles are signed through the KMS `sign` operation with the Ed25519 key `authz-context`, with signing context `consistency-context/v1` or `snapshot-handle/v1` (M0 §4) `[R25]`. The key name goes into the M0 rev 7 entry (§15.4).
-- The inline limit and the maximum context size are provisional values (§11, `N8`), confirmed by erratum at the M2 gate (`OQ-M2-10`). They must stay within the M0 envelope cap (16 KiB) and the M0 vector cap (64 components).
+- The inline limit and the maximum context size are provisional values (§11, `N8`), confirmed by erratum at the M2 gate (`OQ-M2-10`). The inline limit's range stops at 4 KiB, so a base64url context stays under the 8 KiB request-header limit of common proxies; anything larger is sent as a handle `[R43]`. They must stay within the M0 envelope cap (16 KiB) and the M0 vector cap (64 components).
 
 R2 invariant (no stale allow, no comparison of independent cluster timestamps) holds in both forms: the ADS waits for or refuses any context it cannot satisfy (§4.2), and vectors hold only `(cluster, domain, partition, position)` components (M0 §4).
 
@@ -245,7 +249,7 @@ Contexts and handles are never truncated or partly honoured (§6.4).
 ### 3.4 Transport
 
 - Write responses carry the context in the `Cs-Consistency-Token` response header and in the JSON body's `consistency_token` field; problem bodies carry it as App. D `consistency_token` (D.1-11).
-- Dependent reads send it back in the same header. Clients may omit it only for reads marked eventual in §8, which make no authorization decision and expose no protected data (6.4-16).
+- The `Cs-Consistency-Token` request header is optional on every read `[R42]`. A read without it is decided at the current projection, so a first page load needs no token. A client must send the context of a write its read depends on (6.4-16), and a read with a context is decided at or after that context (§4.2). The OpenAPI file marks the header optional (§8.8).
 
 ## 4. Authorization Decision Service
 
@@ -285,7 +289,7 @@ Every resource-sourced revocation updates one of those rows (it bumps `acl_versi
 2. waits until the projection has applied those heads (up to the wait budget), else returns `unavailable` with `projection_behind`;
 3. then decides, and carries the heads it waited for in its dependency set.
 
-Any identity revocation committed before step 1 is therefore in the decision. A revocation that commits after step 1 but before the write commits is the remaining cross-domain window. It is bounded because a write transaction must commit within the write deadline D_w of its decision, or abort and decide again. D_w defaults to 1 s and is always < S (§11).
+Any identity revocation committed before step 1 is therefore in the decision. A revocation that commits after step 1 but before the write commits is the remaining cross-domain window. It is bounded because a write transaction must commit within the write deadline D_w of its decision, or abort and decide again. D_w defaults to the smaller of 1 s and S/2, so it passes at every allowed S, and `check-config` refuses D_w ≥ S (§11) `[R41]`.
 
 **Writes that land in identity** (the admin API, §8.6) are authorized by tuples on `core.tenant` in the resources domain, so they use the same head wait against the resources heads of the `core.tenant` resource's outbox partition, with the same D_w bound. They also do the identity head wait above for the actor's own membership, status and sessions `[R33]`. And because the write's transaction is in identity, it reads the actor's user row and current session row with `SELECT … FOR SHARE` and compares status and session generation with the decision, aborting on a difference; so a disable or session revoke of the actor cannot commit after the write on a stale decision, and the bound for those two is literal zero.
 
@@ -319,12 +323,13 @@ Any identity revocation committed before step 1 is therefore in the decision. A 
 - Every entry is permission-filtered through the ADS before it is returned. Entries the caller cannot view are skipped silently; the page may then be short, and `next_cursor` is still returned. Each page stops at the scan budget even if it holds no entries, and returns a cursor (`[R19]`).
 - The folder itself: renamed or moved, the listing continues; trashed or purged, the next page returns `resource_trashed` or `not_found`; lost view: §19.3 says `permission_denied`, but App. D.3 says a caller without view gets `not_found`. `not_found` wins (`OQ-M2-15`, decided 2026-12-16); the erratum to §19.3 is filed at freeze (§15.4).
 - Cursor (HMAC, 6.4-15): tenant_id, principal, folder ID, sort order, last sort key, last entry ID, filters, snapshot ID (empty), authorization snapshot handle or context, schema version, expiry. No bucket layout. Page size is 100 by default, range 1–1000; cursor lifetime, scan budget and the bucketing thresholds are provisional (§11, `N8`) (`OQ-M2-16`, decided 2026-12-16).
-- Cursor key `[R25]`: HMAC-SHA-256 with the key `listing-cursor` over the cursor's canonical CBOR, with the domain prefix `listing-cursor/v1`. The M0 KMS trait has no HMAC operation, so the active writer creates each key version with `generate_key` (256 bits), stores it only wrapped (`wrap`) in `hmac_keys`, and `api` processes `unwrap` it into memory; the plaintext key is never logged or written. Every cursor carries its key version. A new version is created every rotation period (provisional 30 days, §11) and used for new cursors at once; an old version still verifies until the longest cursor lifetime has passed since it stopped signing, then it is deleted. An unknown or deleted version is `cursor_invalid`. The key name goes into the M0 rev 7 entry (§15.4).
+- Cursor key `[R25]`: HMAC-SHA-256 with the key `listing-cursor` over the cursor's canonical CBOR, with the domain prefix `listing-cursor/v1`. The M0 KMS trait has no HMAC operation, so the active writer creates each key version with `generate_key` (256 bits), stores it only wrapped (`wrap`, under the KMS key-encryption key `hmac-kek`, named in the M0 rev 7 entry `[R46]`) in `hmac_keys`, and `api` processes `unwrap` it into memory; the plaintext key is never logged or written. Every cursor carries its key version. A new version is created every rotation period (provisional 30 days, §11) and used for new cursors at once; an old version still verifies until the longest cursor lifetime has passed since it stopped signing, then it is deleted. An unknown or deleted version is `cursor_invalid`. The key name goes into the M0 rev 7 entry (§15.4).
 - Cursor rejection `[R4]`: an HMAC failure or a malformed cursor is `invalid_request` with `cursor_invalid`. A cursor that verifies but names another tenant, another principal or another folder than the request is `not_found`. An expired cursor of the same tenant, principal and folder is `invalid_request` with `cursor_invalid`; the client starts the listing again.
 - Bucketing (19.3-1, 4.3-3): B = 1 until either trigger fires, then the rebucket saga (§7.6.5) moves entries online in batches into `B_new` buckets, `B_new` = the next power of two at or above 4 × the `folder_entries` tablet count, capped at 64 until the M2 listing tests show more is affordable (§1.3, §11). Listings merge B sorted streams, and during a rebucket they merge the streams of both layouts (each entry is in exactly one row at any time). The listing implementation bounds the rows fetched per stream per page, so a page reads at most B × (page size + 1) rows plus the scan budget.
 - Triggers, both read from `folder_size_counters`:
   - **Size**: the summed estimate reaches the bucketing threshold (provisional 100,000 entries, §11).
   - **Write rate** `[R23]`: inserts into the folder over the rate window reach the write-rate threshold (provisional 1,000 inserts per second over a 10 s window, §11). Each insert's sub-row increment also counts `window_inserts` and restarts the count when `window_start` is older than the window, in the same statement; no extra row is written.
+  - At the default tenant write limit (6,000 per minute, 100 per second, §11) only a bulk move or a tenant with a raised limit reaches the write-rate threshold. That is intended: one tablet takes 100 inserts per second easily.
   - Detection: when an insert's sub-row crosses 1/K of either threshold, that insert's transaction adds one `resources.folder.bucketing_candidate` outbox event (at most once per sub-row and window). The control role's background task sums the K sub-rows and starts the saga if the folder's total crosses the threshold. The saga's idempotency scope makes duplicate starts harmless. A folder already at the B cap only raises a metric.
 
 ## 7. Lifecycle and moves (App. F.1)
@@ -454,7 +459,7 @@ Imports (§19.3) create object-backed resources and arrive in M3 with the same p
 - Base path `/api/v2` (M0 §7). The tenant always comes from the access token (M1 §3); no path carries a tenant ID. A resource ID of another tenant is simply not found.
 - Every endpoint below is authorized by the ADS (6.1-7 for API calls), except the ones marked public. Every error is App. D problem+json.
 - Every write accepts `Idempotency-Key` (M0 §5.3). Writes marked **saga** need it (App. C rule C4) and reject a request without one with `invalid_request`.
-- Writes that change authorization return the consistency context (§3.4). Reads marked **ctx** accept `Cs-Consistency-Token` and honour it (§4.2); reads marked **eventual** ignore it.
+- Writes that change authorization return the consistency context (§3.4). Reads marked **ctx** accept an optional `Cs-Consistency-Token` and honour it when present (§3.4, §4.2); reads marked **eventual** would ignore it, and M2 has none.
 - Writes that change a resource take `If-Match: <version>` and return `precondition_failed` (412) on a mismatch.
 - **Step-up** marks endpoints that need authentication within the step-up window (§5.5, M1 §2.3). Without it they return `unauthenticated` with `step_up_required`.
 - Saga responses follow §18.4: `201` when the saga completed within the request deadline, `202` with `{operation_id, state: "accepted" | "committed"}` otherwise. `GET /api/v2/operations/{id}` reports the outcome.
@@ -526,7 +531,7 @@ Profile fields come from M1. Presence is reserved for M6 realtime.
 
 ### 8.6 Admin API (M1 §0, §6.8) `[R13]`
 
-All admin endpoints are authorized by tuples on the tenant's `core.tenant` resource. Reads need `admin_read` (granted to the `admin` and `auditor` relations); writes need `admin_write` (the `admin` relation) and **step-up**. A member without the needed permission gets `permission_denied` on every row below; a guest gets `not_found` `[R33]`. The handlers call the same identity-domain functions as the `cs admin` CLI, one identity transaction each, with the same outbox events, behind the §4.5 head wait.
+All admin endpoints are authorized by tuples on the tenant's `core.tenant` resource. Reads need `admin_read` (granted to the `admin` and `auditor` relations); writes need `admin_write` (the `admin` relation) and **step-up**. A member without the needed permission gets `permission_denied` on every row below; a guest gets `not_found` `[R33]`. The user and group handlers call the same identity-domain functions as the `cs admin` CLI, one identity transaction each, with the same outbox events, behind the §4.5 head wait. The role endpoints (`/admin/roles`) instead write `admin` and `auditor` tuples on `core.tenant` in the resources domain, so they use the §4.5 same-domain fence like any other tuple write `[R46]`.
 
 | Method and path | Request | Success | Specific errors |
 |---|---|---|---|
@@ -543,9 +548,11 @@ All admin endpoints are authorized by tuples on the tenant's `core.tenant` resou
 | `DELETE /admin/groups/{id}/members/{member_id}` | — | `200 {consistency_token}` | `not_found` |
 | `GET /admin/roles` | — | `200 {items: [{role: admin \| auditor, subject}]}` | — |
 | `PUT /admin/roles/{role}/members/{subject_id}` | `{kind: user \| group}` | `204`; ctx out | `not_found` |
-| `DELETE /admin/roles/{role}/members/{subject_id}` | — | `200 {consistency_token}` | `not_found`, `conflict` (would remove the last admin) |
+| `DELETE /admin/roles/{role}/members/{subject_id}` | — | `200 {consistency_token}` | `not_found`, `conflict` (would remove the last direct admin) |
 | `GET /admin/policy` | — | `200 {external_sharing, link_sharing, …}` | — |
 | `PATCH /admin/policy` | changed policy fields, `If-Match` | `200` policy | `invalid_request` (outside the C13 range), `precondition_failed` |
+
+The last-admin check covers only direct removal of the last `admin` tuple in M2. Removing the last admin from a group that holds `admin`, or disabling that user, is not checked in M2; `cs admin tenant grant-admin` restores an admin (`[R46]`).
 
 Disabling a user (`PATCH … state: disabled`) needs a new identity function, `disable_user`, which writes the `identity.user.disabled` event M1 already lists; M1 has no such function yet (review item for the TL, §16).
 
@@ -621,29 +628,25 @@ Shell navigation (§14.1 `/r/{urn}` and `/s/{token}`), spaces and folder listing
 
 ## 11. Policy ranges (erratum C13)
 
-The owner accepted the decided values on 2026-12-16. On 2026-12-17 the owner decided `N8`: the contract freezes with the provisional defaults and safe ranges below, recorded in the erratum C13 table as provisional at freeze, and the M2 gate confirms or changes each one by erratum after measurement on the dev host. Values marked "proposed" are this revision's proposal for the TL and QA to confirm in the rev 5 check `[R36]`. M0 config rejects any policy value without a range, so every row has one.
+The owner accepted the decided values on 2026-12-16. On 2026-12-17 the owner decided `N8`: the contract freezes with the provisional defaults and safe ranges below, recorded in the erratum C13 table as provisional at freeze, and the M2 gate confirms or changes each one by erratum after measurement on the dev host. Values marked "proposed" were proposed in rev 5; the QA and TL check of rev 5 found them fine as provisional defaults, with the fixes rev 6 makes `[R36]`. M0 config rejects any policy value without a range, so every row has one.
 
 | Policy | Default | Range | Status |
 |---|---|---|---|
 | Revocation staleness S | 2 s | 1–30 s | approved earlier (C13) |
 | Group nesting depth / closure size | 32 / 10,000 | 4–64 / 1,000–100,000 | approved earlier (C13) |
-| Heartbeat interval h | 250 ms | 100–500 ms | `OQ-M2-8` |
+| Heartbeat interval h | 250 ms | 100–500 ms, and h + p ≤ 500 ms (§2.3) | `OQ-M2-8`, `[R40]` |
 | Consumer poll interval q | 100 ms | 50–500 ms | `OQ-M2-8` |
 | Tenant sampling interval H / projection lag bound L_p | 100 ms / S/2 | H + L_p ≤ S − q (§2.5) | `OQ-M2-8` |
 | Heartbeat publish budget p | 200 ms | 50–500 ms, constrained by §2.3 | `OQ-M2-7` |
 | Takeover jitter margin m | 100 ms | 50–500 ms | `OQ-M2-7`, proposed |
 | Takeover start budget c | 100 ms | 50–500 ms, constrained by §2.3 | proposed (`[R29]`) |
 | Sequencer takeover delay T_t | derived: h + p + q + m (650 ms at the defaults) | constrained by §2.3 | `OQ-M2-7`, formula corrected (`[R29]`) |
-| §2.3 at S near 1 s | the defaults fail at S = 1 s; lower h and p (for example h = 100 ms, p = 100 ms) | `check-config` enforces both inequalities | `[R29]` |
-| Write deadline D_w | 1 s | 100 ms – S, always < S | `N3` |
-| Feed partitions P | 64 | fixed in M2; changing it is an epoch-fenced operation | `OQ-M2-6` |
-| Outbox activity shards A | 64 | fixed in M2 | proposed (`[R21]`) |
+| §2.3 at S near 1 s | the defaults fail at S = 1 s; lower h and p (for example h = 100 ms, p = 100 ms gives 900 ms) | `check-config` enforces all three inequalities | `[R29]`, `[R37]` |
+| Write deadline D_w | the smaller of 1 s and S/2 | from 100 ms up to below S; `check-config` refuses D_w ≥ S | `N3`, `[R41]` |
 | Folder size sub-rows K | 16 | 4–64 | `OQ-M2-4`, proposed for the TL's pick |
-| Journal shards J | 64 (§19.1) | fixed per tenant in M2 (shard splitting is later work, §1.1) | `OQ-M2-16` |
 | Folder bucketing threshold (size) | 100,000 entries (§19.3) | 10,000–1,000,000 | `OQ-M2-16` |
 | Write-rate bucketing threshold / window | 1,000 inserts/s / 10 s | 100–10,000 inserts/s / 5–60 s | proposed (`[R23]`) |
 | Bucket count `B_new` | next power of two ≥ 4 × tablet count, capped at 64 (64 at 12 tablets) | 2–64 until M2 listing tests allow more | TL pick 2026-12-16 (`OQ-M2-16`, §1.3) |
-| `folder_entries` presplit tablet count (table and each sort-order index) | 12 | fixed by the M2 migration; revisited at M8 (row 18.3-4) | TL pick 2026-12-16 (`N1`, §1.3) |
 | Listing page size | 100 | 1–1000 | `OQ-M2-16` |
 | Listing scan budget per page | 1,000 entries | 100–10,000 | `OQ-M2-16`, proposed |
 | Cursor lifetime | 1 h | 5 min – 24 h | `OQ-M2-16`, proposed |
@@ -652,7 +655,7 @@ The owner accepted the decided values on 2026-12-16. On 2026-12-17 the owner dec
 | Rate limit: listings | 1,200 per minute per caller; 12,000 per minute per tenant | 120–12,000; 1,200–120,000 | `OQ-M2-16`, proposed |
 | Rate limit: link open | 30 per minute per source | 5–1,000 | `OQ-M2-16`, proposed |
 | Consistency-context and handle lifetime | 10 min | 1–60 min | `OQ-M2-11`, proposed |
-| Context inline limit | 2 KiB | 512 B – 8 KiB, within the M0 16 KiB envelope and 64-component vector caps | `OQ-M2-10`, proposed |
+| Context inline limit | 2 KiB | 512 B – 4 KiB (§3.1), within the M0 16 KiB envelope and 64-component vector caps | `OQ-M2-10`, proposed, range top lowered (`[R43]`) |
 | Projection wait budget | 1 s | 100 ms – S | `OQ-M2-11`, proposed |
 | Link-share access-token lifetime | 15 min | 1–60 min | `OQ-M2-12`, proposed |
 | Link password attempts | 10 per 15 min per link and per source | 3–100 | `OQ-M2-12`, proposed |
@@ -661,6 +664,15 @@ The owner accepted the decided values on 2026-12-16. On 2026-12-17 the owner dec
 | Revocation record retention | 24 h and at least the recovery window | 24 h – 30 days | proposed (`[R24]`) |
 | Trash retention | 30 days (§4.4) | 1–365 days | `OQ-M2-16` |
 | External sharing / link sharing (tenant) | per tenant | `allow`, `deny` (`require_admin_approval` in M4) | `OQ-M2-14` |
+
+**Fixed format constants.** These are not policies: changing one changes stored layout, so they are not configurable, M0 config does not take them, and they are not C13 policy rows `[R46]`. Each is recorded in the contract and in the M0 rev 7 entry where it touches M0.
+
+| Constant | Value | Notes | Decision |
+|---|---|---|---|
+| Feed partitions P | 64 | changing it is an epoch-fenced operation | `OQ-M2-6` |
+| Outbox activity shards A | 64 | shard function as in §2.1 | `[R21]` |
+| Journal shards J | 64 (§19.1) | per tenant; shard splitting is later work (§1.1) | `OQ-M2-16` |
+| `folder_entries` presplit tablet count (table and each sort-order index) | 12 | set by the M2 migration; revisited at M8 (row 18.3-4) | TL pick 2026-12-16 (`N1`, §1.3) |
 
 ## 12. What M2 cannot satisfy on one server or in M2
 
@@ -694,6 +706,7 @@ From plan §5, made concrete:
 - Sequencer takeover: run two `control` processes, kill the writer; no sequence gap or duplicate, the old writer's late writes are refused by the fence, and no consumer turns stale for any configuration `check-config` accepts.
 - Listing guarantees: the §19.3 property test (concurrent creates, renames, moves, trashes during pagination) with every stable entry exactly once, including during a rebucket.
 - Freshness-sampling load (§2.5) `[R32]`: at a realistic number of active tenants per `api` process (the TL sets it with the budget), the sampling reads stay within the TL's budget.
+- Outbox activity churn (§2.1) `[R38]`: the A-shard poll latency under sustained writes, next to the sampling load, against a budget the TL sets.
 - Provisional policy values (§11, `N8`): each is confirmed or changed by erratum with the measurement behind it.
 - Hot-spot test for row 26-3: concurrent inserts into one folder and many folders, with fence and height writes active, show no single-row lock wait dominating p99.
 - Saga fault injection (L.6-3) for every saga in §7.6: crash or lost acknowledgement after every step and the pivot.
@@ -722,6 +735,12 @@ From the QA review, each must fail closed:
 17. With many active tenants per `api` process, the freshness-sampling read load stays within the stated budget (§2.5) `[R32]`.
 18. Two concurrent `If-Match` edits on a folder while a child container is created below it: neither gets 412 from the height raise (§7.4) `[R34]`.
 19. A `tenant` link opened without a member's token, by a guest, or by a user of another tenant: `not_found`; after the opener's session is revoked, the link token is refused within S (§5.2) `[R31]`.
+20. A writer that has lost a takeover deletes an activity row late, after a new append to that partition: the row survives and the new event is applied (§2.1) `[R38]`.
+21. Start the M2 control role against an identity domain that already holds M1 events: every partition is found and applied, and no tenant stays stale (§2.1) `[R39]`.
+22. `check-config` refuses h + p > 500 ms, D_w ≥ S, and a configuration that breaks 3q + T_t + c + p < S (§2.3, §4.5) `[R37]` `[R40]` `[R41]`.
+23. A read with no consistency token is answered at the current projection; the same read with the token of a just-committed revoke is denied (§3.4) `[R42]`.
+
+The M0 outbox tests in `cs-qa-tests` gain, with the M0 rev 7 entry: the activity row commits with its event or not at all; a concurrent append and delete never leave an event without a row; a late delete with a lower applied position removes nothing new `[R38]`.
 
 ## 14. Row coverage
 
@@ -747,14 +766,14 @@ Every M2 row in `docs/traceability.md` maps to a section here. QA checks this ta
 
 ## 15. Owner decisions (2026-12-16 and 2026-12-17)
 
-29 points: the 21 from rev 1, N1–N5 from the QA review and N6–N8 from the QA re-review. The owner accepted the recommended option for the first 26 on 2026-12-16 (in the project conversation, in three batches) and the QA suggestion for N6–N8 on 2026-12-17. The column "Decision" is the accepted option. Both conditions are met: N1's placement check is done and the TL signed it off on PR #3 (2026-12-16), and the OQ-M2-20 method is approved (2026-12-16).
+30 points: the 21 from rev 1, N1–N5 from the QA review, N6–N8 from the QA re-review and N9 from the QA and TL check of rev 5. The owner accepted the recommended option for the first 26 on 2026-12-16 (in the project conversation, in three batches) and the QA suggestion for N6–N8 and N9 on 2026-12-17. The column "Decision" is the accepted option. Both conditions are met: N1's placement check is done and the TL signed it off on PR #3 (2026-12-16), and the OQ-M2-20 method is approved (2026-12-16).
 
 ### 15.1 Freeze and first slices
 
 | ID | Question | Decision |
 |---|---|---|
 | OQ-M2-1 | How M2 amends the frozen M0 contract (partial `control` role, new signing keys, KMS use) | An M0 rev 7 changelog entry approved by owner and TL |
-| OQ-M2-2 | May the projection updater read the identity and resources outboxes directly before the M4 relay? | Yes, read-only, with a database user limited to `SELECT` on `outbox` and `outbox_counters` |
+| OQ-M2-2 | May the projection updater read the identity and resources outboxes directly before the M4 relay? | Yes, read-only, with a database user limited to `SELECT` on `outbox` and `outbox_counters`; extended by `N9` |
 | OQ-M2-3 | Container types before plugins (§0.6) | A: seed Drive's types as `core-preview` |
 | OQ-M2-4 | Folder size estimate without a hot counter | K sub-rows summed on read; TL picks K |
 | OQ-M2-5 | Per-tenant revocation sequence (§6.6) | Allow, off the user write path, with the `N2` exemption |
@@ -770,6 +789,7 @@ Every M2 row in `docs/traceability.md` maps to a section here. QA checks this ta
 | N4 | Must sibling names be unique? | No: duplicates allowed, as the spec permits, so `name_exists` and an extra cross-bucket index are not needed |
 | N5 | Per-tenant or global authz epoch | Both, as the spec names both (§2.6): restore of one tenant bumps only its epoch |
 | N6 | Tenant rows of `authz_epochs` are keyed by tenant alone (§1.2) | Extend the N2 exemption to them (decided 2026-12-17) |
+| N9 | May the projection updater delete its own `outbox_activity` rows in the source domains (§0.4, §2.1)? | Yes, `DELETE` on that one table only, each delete its own source-domain transaction, never part of an authz transaction (decided 2026-12-17) |
 | N8 | Policy values that need measurement (§11) | Freeze with provisional defaults and safe ranges proposed now, recorded in C13 as provisional, confirmed or changed by erratum at the M2 gate (decided 2026-12-17) |
 
 ### 15.2 Sharing and guests
@@ -796,11 +816,11 @@ Every M2 row in `docs/traceability.md` maps to a section here. QA checks this ta
 ### 15.4 Follow-up the decisions need before or at freeze
 
 - **N1 condition (met 2026-12-16):** the placement check confirms that `((tenant_id, parent_id, bucket) HASH, …)` places a folder's buckets on separate tablets (§1.3, draft PR #3), and the TL signed off the report on PR #3, picking 12 tablets and B = 64.
-- **OQ-M2-20 (approved 2026-12-16):** the method is `docs/qa/M2-existence-timing.md` on PR #2. PR #2 merges before the freeze commit so §9.1 can link it.
-- **Before the freeze commit:** a short QA check of rev 5, including the "proposed" values in §11.
+- **OQ-M2-20 (approved 2026-12-16):** the method is `docs/qa/M2-existence-timing.md` on PR #2, which merges before the freeze commit so §9.1 can link it.
+- **Before the freeze commit:** QA checks rev 6 against the list of the rev 5 check only (M2-R37 … R46). The owner merges PR #2 (approved timing method) and PR #3 (N1 placement report, which §1.3 cites, with or noting the TL's four small fixes) `[R44]`.
 - **The freeze commit carries:**
   - Errata the TL files in `docs/SPEC_ERRATA.md` (spec process step 3): N1 (§18.3, §19.3 folder-entry key), N2 extended by N6 (App. E counter and tenant-alone exemption), OQ-M2-15 (§19.3 lost view returns `not_found`), and the §11 rows added to the C13 table as provisional (`N8`).
-  - An M0 rev 7 changelog entry (OQ-M2-1): the partial `control` role; the keys `authz-revocation`, `authz-heartbeat`, `authz-context` and the `listing-cursor` HMAC key with the `hmac_keys` table (§3.1, §6); and the `outbox_activity` table written by `Outbox::append` (§2.1, `[R21]`, the TL confirms the mechanism).
+  - An M0 rev 7 changelog entry (OQ-M2-1): the partial `control` role; the keys `authz-revocation`, `authz-heartbeat`, `authz-context`, the `listing-cursor` HMAC key with the `hmac_keys` table and the key-encryption key `hmac-kek` that wraps it (§3.1, §6); and `outbox_activity` (§2.1), signed off by the TL in the rev 5 check: a common migration `0004_outbox_activity` with its seeding step for every domain, an unconditional upsert in `Outbox::append`, `last_sequence` and the shard function, one consumer per domain, and the outbox tests listed under §13.1.
   - An M1 revision: the `av` wording (OQ-M2-19), the `disable_user` function (§8.6) and the `identity.setup_link.completed` event (§7.6.2).
   - `docs/contracts/openapi/m2.yaml` with the M1 surface (§8.8).
   - Traceability: new row 26-6 (§3.1); the row splits of §12 plus 6.8-1 (§8.7) and 15.2-3 (`N7`) (`[R22]`); §14 without 6.6-6.
@@ -809,16 +829,16 @@ Every M2 row in `docs/traceability.md` maps to a section here. QA checks this ta
 
 ## 16. QA findings not yet resolved
 
-All blocking and must-fix findings (M2-R1 … R8, R29 … R31) are addressed above, and so are the findings the re-review listed for rev 5. What is left is done in the freeze commit or at the gate, or is a TL review item:
+All blocking and must-fix findings (M2-R1 … R8, R29 … R31, R37 … R42) are addressed above, and so are the findings the re-review listed for rev 5 and the rest of the rev 5 check (R43 … R46). What is left is done in the freeze commit or at the gate, or is a TL review item:
 
-| Finding | State in rev 5 |
+| Finding | State in rev 6 |
 |---|---|
 | M2-R9 tenant-alone key and tenant-wide sequence | Exemption decided (`N2`, extended by `N6`); erratum in the freeze commit |
 | M2-R10, R29 takeover timing | Resolved: corrected inequalities, `check-config`, §11 note for S near 1 s (§2.3); test 16 |
 | M2-R11 projection and journal reconcilers | Resolved (§2.7); test 8 |
 | M2-R14 core schemas | Resolved (§8.7); row 6.8-1 split in the freeze commit |
 | M2-R15 guest invitation flow | Resolved by `N7` (§5.1, §8.6); row 15.2-3 split in the freeze commit |
-| M2-R21 partition discovery | Resolved in shape: `outbox_activity` (§1.1, §2.1). It changes the M0 outbox write path, so the TL confirms it in the M0 rev 7 entry |
+| M2-R21, R38, R39 partition discovery | Resolved: `outbox_activity` with `last_sequence` and seeding (§1.1, §2.1); TL signed off; written into M0 rev 7 at freeze; tests 20, 21 |
 | M2-R22 row splits | Freeze commit (§15.4); 6.6-6 dropped from §14 now |
 | M2-R23 write-rate bucketing | Resolved (§6, §7.6.5) |
 | M2-R24 stale-consumer recovery | Resolved (§2.5); RTO measured against S at the gate |
@@ -831,10 +851,17 @@ All blocking and must-fix findings (M2-R1 … R8, R29 … R31) are addressed abo
 | M2-R34 lifecycle gaps | Resolved (§7.2, §7.4, §7.6.5); test 18 |
 | M2-R35 stale wording | Resolved |
 | M2-R36 values from measurement | Resolved by `N8` (§11) |
+| M2-R37 standby poll step | Resolved: 3q in §2.3; test 22 |
+| M2-R40 heartbeat every 500 ms | Resolved: h + p ≤ 500 ms (§2.3, §11); test 22 |
+| M2-R41 D_w at S = 1 s | Resolved (§4.5, §11); test 22 |
+| M2-R42 cold reads | Resolved: the token header is optional (§3.4, §8.1); test 23 |
+| M2-R43 inline context in a header | Resolved: range top 4 KiB (§3.1, §11) |
+| M2-R44 PR #3 before freeze | In §15.4 |
+| M2-R45 reconciler in-flight rule | Resolved: `source_version` (§1.2, §2.7) |
+| M2-R46 wording | Resolved (§2.3, §6, §8.6, §11) |
 
 Review items for the TL and QA:
-- `outbox_activity` as the partition discovery mechanism (§2.1), and the per-tick batching of freshness sampling (§2.5).
-- The "proposed" values in §11.
+- The per-tick batching of freshness sampling (§2.5) and the gate budgets for sampling load and activity churn (§13).
 - Earlier items QA has already accepted: `container_height`, removing `space_id` from `resources`, one active writer per cluster, the ADS reading `outbox_counters`. `disable_user` and `identity.setup_link.completed` go in the M1 revision (§15.4).
 
 ## Changelog
@@ -843,3 +870,4 @@ Review items for the TL and QA:
 - 2026-12-16: draft rev 3. Records the owner's decisions on all 26 points (recommended option accepted for each, §15): §11 policy table, §15 decisions and follow-up list (§15.4), and the knock-on edits in §0.2, §0.4, §0.6, §1.1–§1.3, §2.2–§2.6, §3, §4.2, §4.5, §5, §6, §7.6, §8 (no `name_exists`; link-open returns a short-lived token; OpenAPI path; `av`), §9 and §13. No QA finding is newly resolved; §16 is unchanged apart from the decided points.
 - 2026-12-16: draft rev 4. Adds the two findings of the N1 placement check (report on draft PR #3), on the owner's request: presplit `folder_entries` and its sort-order indexes in the M2 migration, and choose the bucket count as a few times the tablet count (§1.3, §6, §7.6.5, §11). Marks N1's condition met (§15.4).
 - 2026-12-17: draft rev 5, from the QA re-review of revs 2–4 (M2-R29 … R36), the TL's review of PR #3, and the owner's decisions on N6–N8. Fixes the three must-fix findings: corrected takeover timing (§2.3) `[R29]`; the four eventual reads now honour contexts (§8.3, §8.5) `[R30]`; link-share grant, evaluation, revoke, expiry and `tenant` audience (§5.2) `[R31]`. Writes up R11 (reconcilers, §2.7), R14 (core schemas, §8.7), R15 (`N7`), R21 (`outbox_activity`, §2.1), R23 (write-rate trigger, §6), R24 (recovery, §2.5), R25 (keys, §3.1, §6), and R32 … R36. Records N6–N8 (§15), provisional policy values (§11), TL picks of 12 tablets and B = 64 with the listing-cost wording (§1.3, §6), and new tests 14–19 (§13.1).
+- 2026-12-17: draft rev 6, from the QA and TL check of rev 5 (M2-R37 … R46) and the owner's decision on N9. `outbox_activity` tracks `last_sequence` and is seeded from `outbox_counters` (§2.1) `[R38]` `[R39]`; takeover bound uses 3q and `check-config` also enforces h + p ≤ 500 ms (§2.3) `[R37]` `[R40]`; D_w defaults to the smaller of 1 s and S/2 (§4.5) `[R41]`; the consistency-token header is optional on reads (§3.4) `[R42]`; inline-limit range up to 4 KiB `[R43]`; reconciler compares `source_version` (§2.7) `[R45]`; wording items `[R46]`; fixed constants split from the C13 policy rows (§11); tests 20–23 (§13.1); N9 recorded (§0.4, §15).
