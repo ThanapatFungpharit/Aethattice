@@ -18,4 +18,5 @@ Self-hosted modular workspace platform in Rust, implemented from
 docker compose -f dev/docker-compose.yml up -d
 scripts/ci.sh            # fmt, clippy, unit tests, web, traceability lint
 scripts/ci.sh --with-db  # plus DB integration tests
+scripts/ci.sh --stage db # only the named stages (fmt clippy unit db e2e wasm web trace), as the CI jobs run them
 ```
