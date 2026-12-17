@@ -1,9 +1,9 @@
-# M2 Contracts: Resources and authorization (DRAFT rev 6)
+# M2 Contracts: Resources and authorization (FROZEN rev 7)
 
-- Status: **draft for QA re-review**, revision 6 (2026-12-17). Not frozen. Rev 2 resolved the eight blocking findings of the QA review on PR #1 (M2-R1 … M2-R8); each resolution is tagged `[R<n>]`, as are the important and minor findings resolved along the way. The rest are listed in §16. Rev 3 records the owner's decisions on all 26 open points (§15). Rev 4 adds the two findings of the N1 placement check (§1.3). Rev 5 answers the QA re-review of revs 2–4 (M2-R29 … M2-R36, tagged the same way), writes up the open findings M2-R10, R11, R14, R15, R21, R23, R24 and R25, records owner points N6–N8 (2026-12-17), and applies the TL's wording note on the N1 check. Rev 6 answers the QA and TL check of rev 5 (M2-R37 … M2-R46) and records owner point N9 (2026-12-17).
+- Status: **frozen**, revision 7 (2026-12-17). Changes now go through the TL as a new revision (CLAUDE.md). Rev 7 is the freeze commit: it carries the errata, the M0 and M1 revisions, the OpenAPI document and the traceability rows listed in §15.4, and changes no design. Rev 2 resolved the eight blocking findings of the QA review on PR #1 (M2-R1 … M2-R8); each resolution is tagged `[R<n>]`, as are the important and minor findings resolved along the way. The rest are listed in §16. Rev 3 records the owner's decisions on all 26 open points (§15). Rev 4 adds the two findings of the N1 placement check (§1.3). Rev 5 answers the QA re-review of revs 2–4 (M2-R29 … M2-R36, tagged the same way), writes up the open findings M2-R10, R11, R14, R15, R21, R23, R24 and R25, records owner points N6–N8 (2026-12-17), and applies the TL's wording note on the N1 check. Rev 6 answers the QA and TL check of rev 5 (M2-R37 … M2-R46) and records owner point N9 (2026-12-17).
 - Owner points are marked `OQ-M2-n` (from rev 1) and `N1`–`N5` (new from the QA review). On 2026-12-16 the owner accepted the recommended option for all 26, and on 2026-12-17 the QA suggestion for N6–N8 and N9 (§15). The N1 placement check is done and the TL signed it off (§1.3); the OQ-M2-20 method is approved (§9.1). A value still marked "proposed" is a design proposal for TL and QA review, not an owner point.
-- Spec: §4 (all), §5.1, §5.5, §5.7, §6 (all), §14.1, §14.3, §15.2, §18.3, §18.4, §18.5, §19.1, §19.3, §26 R2 and R7, App. C (C.1–C.3), D, E, F.1, H.5, I.2–I.3, L.5, L.6. Errata: C8, C13 (spec v2.4.2).
-- Builds on `M0-foundations.md` (rev 6) and `M1-identity.md` (rev 16).
+- Spec: §4 (all), §5.1, §5.5, §5.7, §6 (all), §14.1, §14.3, §15.2, §18.3, §18.4, §18.5, §19.1, §19.3, §26 R2 and R7, App. C (C.1–C.3), D, E, F.1, H.5, I.2–I.3, L.5, L.6. Errata: C8, C13, C14–C16 (spec v2.4.3).
+- Builds on `M0-foundations.md` (rev 7) and `M1-identity.md` (rev 17). HTTP surface: `openapi/m2.yaml` (§8.8).
 - Picks up the rows moved to M2 by the M1 gate review: guests 5.1-1, directory 5.7-1, OpenAPI 3.4-1, the `av` claim 5.5-2, closure-generation invalidation 6.4-11, and the HTTP admin API (M1 §0).
 - Contains no single-node assumption (CLAUDE.md). Where a guarantee can only be measured on several machines, §12 says so and names the milestone that closes it.
 
@@ -106,14 +106,14 @@ Journal retention and removal (19.1-6, E-7):
 | `consumers` | `((node_id, role) HASH)` | consumer reports (§2.5): last heartbeat `(writer_generation, sequence)`, applied feed positions, epochs, stale flag and reason, reported_at |
 | `outbox`, `outbox_counters`, `idempotency_records` | per M0 | |
 
-Tenant-scoped tables lead with `tenant_id`. `revocation_writer`, `revocation_partitions`, `revocation_records`, `heartbeat` and the global row of `authz_epochs` are cluster-scoped by design (§2.2). `revocation_tenant_counters`, `folder_size_counters` and `revocation_partitions` are counters besides the journal counters App. E names; they are covered by the written exemption decided in `N2` (App. E erratum, filed at freeze, §15.4). The tenant rows of `authz_epochs` are keyed by tenant alone too; they are written only on a tenant restore and read through caches, and the N2 exemption covers them as well (`N6`, decided 2026-12-17).
+Tenant-scoped tables lead with `tenant_id`. `revocation_writer`, `revocation_partitions`, `revocation_records`, `heartbeat` and the global row of `authz_epochs` are cluster-scoped by design (§2.2). `revocation_tenant_counters`, `folder_size_counters` and `revocation_partitions` are counters besides the journal counters App. E names; they are covered by the written exemption decided in `N2` (App. E erratum C15). The tenant rows of `authz_epochs` are keyed by tenant alone too; they are written only on a tenant restore and read through caches, and the N2 exemption covers them as well (`N6`, decided 2026-12-17).
 
 ### 1.3 Folder-entry key and the spec layout `[R8]`
 
 Spec §18.3 and §19.3 key folder entries as `(parent HASH, bucket ASC, sort key ASC, entry ID)`. In YugabyteDB every row with the same hash columns lands in the same tablet, so all B buckets of a hot folder stay in one tablet and bucketing does not spread writes (R7, row 26-3).
 
-- **Decided (`N1`, 2026-12-16):** hash on `(tenant_id, parent_id, bucket)`. Each bucket is then its own hash value and can sit on its own tablet. Listing semantics do not change; a page now reads up to min(B, tablet count) tablets instead of one, which the M2 listing tests measure (§6). This changes spec text, so the TL files the erratum at freeze (§15.4).
-- **Placement check (2026-12-16):** done on the repo's one-node dev cluster and on a throwaway three-node cluster from the same image; report `docs/design/M2-N1-tablet-placement.md` on draft PR #3, signed off by the TL on 2026-12-16 (review on PR #3). With the N1 key, one folder of 1,000,000 entries was stored on all tablets of a presplit table and, on three nodes, led by all three nodes. With the spec key the folder stayed on one tablet, also after a split. With RF 3 on three nodes every node stores every tablet, so what spreads is leadership, and with it where writes are led; spreading the stored data itself needs more nodes than RF. Placement only: no throughput or latency was measured.
+- **Decided (`N1`, 2026-12-16):** hash on `(tenant_id, parent_id, bucket)`. Each bucket is then its own hash value and can sit on its own tablet. Listing semantics do not change; a page now reads up to min(B, tablet count) tablets instead of one, which the M2 listing tests measure (§6). This changes spec text; the erratum is C14 (§15.4).
+- **Placement check (2026-12-16):** done on the repo's one-node dev cluster and on a throwaway three-node cluster from the same image; report `docs/design/M2-N1-tablet-placement.md`, signed off by the TL on 2026-12-16 (review on PR #3) and merged into main through PR #3. With the N1 key, one folder of 1,000,000 entries was stored on all tablets of a presplit table and, on three nodes, led by all three nodes. With the spec key the folder stayed on one tablet, also after a split. With RF 3 on three nodes every node stores every tablet, so what spreads is leadership, and with it where writes are led; spreading the stored data itself needs more nodes than RF. Placement only: no throughput or latency was measured.
 - **Presplit (from the check):** the M2 migration creates `folder_entries` and each of its sort-order indexes presplit into several tablets (`SPLIT INTO n TABLETS`), with automatic tablet splitting left on. Without a presplit a new table starts as one tablet, so the N1 key spreads nothing until the table has split several times. This also serves spec row 18.3-4 (presplit hot tables) for `folder_entries`; the row's milestone is unchanged. TL pick: `SPLIT INTO 12 TABLETS` for `folder_entries` and for each sort-order index, revisited at M8 with the balanced-leader load test (row 18.3-4). 12 divides evenly over 1, 2, 3, 4 and 6 nodes. `folder_entries` and its indexes are never colocated.
 - **Bucket count (from the check):** when a folder is bucketed, B is chosen as a few times the tablet count of `folder_entries`, because buckets land on tablets by hash and a B close to the tablet count leaves some tablets with several buckets and some with none. Measured on 12 tablets (average over 1,000 folders): with B = 64 the busiest tablet of a folder got 1.8 times an even share (worst folder 3.0 times); with B = 256, 1.4 times (worst 1.9 times). Listing cost sets the upper bound, because every page merges B streams. TL pick: `B_new` = the next power of two at or above 4 × the `folder_entries` tablet count, capped at 64 until the M2 listing tests show a larger B is affordable; so B = 64 at 12 tablets (§6, §7.6.5, §11). A power of two lets a later rebucket from B to 2B move only half the entries, with the bucket function kept as hash(entry_id) mod B. The listing implementation bounds the rows it fetches per stream per page rather than relying on the planner to push the page limit into every stream, or the M2 listing tests record the plan on the pinned image.
 - **Fallback (not needed):** had the check failed, the spec layout would have stayed and one folder would have been capped at one tablet.
@@ -222,11 +222,13 @@ R2 invariant (no stale allow, no comparison of independent cluster timestamps) h
 
 R2's required evidence that M2 can produce: token size, cache hit rate, p99 check latency (on the dev host, not the H.1 reference cluster), large nested groups, revocation churn. Evidence M2 cannot produce: cross-cluster placement (M8) and recovery (M9). So the choice is provisional until M8 and M9 add that evidence.
 
-**New traceability row (`OQ-M2-10` is decided; the row is added to the matrix in the freeze commit, as M1's new rows were):**
+**New traceability rows (`OQ-M2-10` is decided; added to the matrix in the freeze commit, as M1's new rows were). The evidence M2 cannot produce is split off as 26-7 (cross-cluster placement, M8) and 26-8 (recovery, M9):**
 
 | ID | Source | Requirement | Milestone | Status |
 |---|---|---|---|---|
-| 26-6 | §26 R2 | Authorization snapshot representation: hybrid signed vector context with server-side snapshot handles above a size limit; no stale allow; no comparison of independent cluster timestamps; evidence for cross-cluster placement and recovery recorded in M8/M9 | M2 | deferred(M2) |
+| 26-6 | §26 R2 | Authorization snapshot representation: hybrid signed vector context with server-side snapshot handles above a size limit; no stale allow; no comparison of independent cluster timestamps | M2 | deferred(M2) |
+| 26-7 | §26 R2 | Evidence for the R2 choice under cross-cluster placement | M8 | deferred(M8) |
+| 26-8 | §26 R2 | Evidence for the R2 choice under recovery | M9 | deferred(M9) |
 
 ### 3.2 Context payload
 
@@ -302,7 +304,7 @@ Any identity revocation committed before step 1 is therefore in the decision. A 
 - One sharing service, used by every type through the share-role mapping in its schema (§6.2).
 - A share grants Viewer, Commenter, Editor, Manager or Owner on a resource to a user, group or existing guest user. It writes the `shares` row, the tuples and the `acl_version` bump in one resources-domain transaction with a journal entry and an outbox event, behind the §4.5 fence.
 - Inheritance: sharing a container shares its subtree. Breaking inheritance sets `inherit = false` on the resource, bumps `acl_version` and is shown in the UI.
-- Guests (5.1-1): users with `kind = guest` from M1. Guests cannot create spaces or link shares, get no personal space, and see in the directory only people they share resources with (`OQ-M2-13`, decided 2026-12-16). In M2 a guest is created by a tenant admin (`POST /admin/users` with `kind: guest`, then a setup link, §8.6), and the share endpoint accepts only existing principals. Sharing to an address that has no account, with an invitation sent to it, arrives in M4 with the notification service that delivers it; row 15.2-3 is split accordingly at freeze (`N7`, decided 2026-12-17) `[R15]`.
+- Guests (5.1-1): users with `kind = guest` from M1. Guests cannot create spaces or link shares, get no personal space, and see in the directory only people they share resources with (`OQ-M2-13`, decided 2026-12-16). In M2 a guest is created by a tenant admin (`POST /admin/users` with `kind: guest`, then a setup link, §8.6), and the share endpoint accepts only existing principals. Sharing to an address that has no account, with an invitation sent to it, arrives in M4 with the notification service that delivers it; row 15.2-3 is split accordingly into 15.2-3 (M2 portion), 15.2-4 (chunks, M3) and 15.2-5 (invitation to an address with no account, M4) (`N7`, decided 2026-12-17) `[R15]`.
 - Sharing outside the tenant obeys tenant policy and requires fresh authentication within the step-up window (§5.5, M1 §2.3). Policy values in M2 are `allow` and `deny`; `require_admin_approval` arrives in M4 with its approval queue and audit (`OQ-M2-14`, decided 2026-12-16).
 - Share notifications (§9.7) are emitted as outbox events; delivery arrives with the notification service.
 - Expiry of shares and links runs as a reconciler in the active writer process. Within one reconciler period (provisional 1 s, §11) after `expires_at` it does exactly what a manual revoke does, in one resources-domain transaction: sets state `expired`, deletes the tuples, bumps `acl_version`, writes the journal entry and the `revoked` event with reason `expired`. Expiry is therefore a resource-sourced revocation under the §4.5 fence, and the S bound counts from that commit. Until the reconciler commits, the ADS also refuses a share or link whose `expires_at` has passed on the projected row, so a late reconciler never extends access `[R31]`.
@@ -321,7 +323,7 @@ Any identity revocation committed before step 1 is therefore in the decision. A 
 - Live listings only. Snapshot listings (19.3-6) are M3; the cursor keeps a snapshot-ID field that M2 always leaves empty.
 - Each page reads at its own read time (READ COMMITTED) and continues strictly after the cursor's `(sort_key, entry_id)`. Guarantees are those of §19.3 exactly (19.3-4).
 - Every entry is permission-filtered through the ADS before it is returned. Entries the caller cannot view are skipped silently; the page may then be short, and `next_cursor` is still returned. Each page stops at the scan budget even if it holds no entries, and returns a cursor (`[R19]`).
-- The folder itself: renamed or moved, the listing continues; trashed or purged, the next page returns `resource_trashed` or `not_found`; lost view: §19.3 says `permission_denied`, but App. D.3 says a caller without view gets `not_found`. `not_found` wins (`OQ-M2-15`, decided 2026-12-16); the erratum to §19.3 is filed at freeze (§15.4).
+- The folder itself: renamed or moved, the listing continues; trashed or purged, the next page returns `resource_trashed` or `not_found`; lost view: §19.3 says `permission_denied`, but App. D.3 says a caller without view gets `not_found`. `not_found` wins (`OQ-M2-15`, decided 2026-12-16); the erratum to §19.3 is C16 (§15.4).
 - Cursor (HMAC, 6.4-15): tenant_id, principal, folder ID, sort order, last sort key, last entry ID, filters, snapshot ID (empty), authorization snapshot handle or context, schema version, expiry. No bucket layout. Page size is 100 by default, range 1–1000; cursor lifetime, scan budget and the bucketing thresholds are provisional (§11, `N8`) (`OQ-M2-16`, decided 2026-12-16).
 - Cursor key `[R25]`: HMAC-SHA-256 with the key `listing-cursor` over the cursor's canonical CBOR, with the domain prefix `listing-cursor/v1`. The M0 KMS trait has no HMAC operation, so the active writer creates each key version with `generate_key` (256 bits), stores it only wrapped (`wrap`, under the KMS key-encryption key `hmac-kek`, named in the M0 rev 7 entry `[R46]`) in `hmac_keys`, and `api` processes `unwrap` it into memory; the plaintext key is never logged or written. Every cursor carries its key version. A new version is created every rotation period (provisional 30 days, §11) and used for new cursors at once; an old version still verifies until the longest cursor lifetime has passed since it stopped signing, then it is deleted. An unknown or deleted version is `cursor_invalid`. The key name goes into the M0 rev 7 entry (§15.4).
 - Cursor rejection `[R4]`: an HMAC failure or a malformed cursor is `invalid_request` with `cursor_invalid`. A cursor that verifies but names another tenant, another principal or another folder than the request is `not_found`. An expired cursor of the same tenant, principal and folder is `invalid_request` with `cursor_invalid`; the client starts the listing again.
@@ -401,7 +403,7 @@ Spec §18.4 requires each saga's trigger, idempotency scope, participating domai
 | User-visible states | Until P commits, admin endpoints of that tenant return `unavailable` (retryable) and `create_space` checks deny |
 | Fault injection | Crash before and after P; duplicate event delivery; reconciler and event consumer racing |
 
-First administrator: for new tenants, completing a first-admin setup link (M1, J.4 step 4) writes the `admin` tuple on `core.tenant` through the same pattern (trigger: a new additive identity event, `identity.setup_link.completed`, review item for the TL, §16; pivot: the resources tuple write). For M1 tenants, `cs admin tenant grant-admin <user>` writes the tuple (`OQ-M2-18`, decided 2026-12-16).
+First administrator: for new tenants, completing a first-admin setup link (M1, J.4 step 4) writes the `admin` tuple on `core.tenant` through the same pattern (trigger: the additive identity event `identity.setup_link.completed`, added in M1 rev 17; pivot: the resources tuple write). For M1 tenants, `cs admin tenant grant-admin <user>` writes the tuple (`OQ-M2-18`, decided 2026-12-16).
 
 #### 7.6.3 Personal-space provisioning (`user.personal_space`)
 
@@ -554,7 +556,7 @@ All admin endpoints are authorized by tuples on the tenant's `core.tenant` resou
 
 The last-admin check covers only direct removal of the last `admin` tuple in M2. Removing the last admin from a group that holds `admin`, or disabling that user, is not checked in M2; `cs admin tenant grant-admin` restores an admin (`[R46]`).
 
-Disabling a user (`PATCH … state: disabled`) needs a new identity function, `disable_user`, which writes the `identity.user.disabled` event M1 already lists; M1 has no such function yet (review item for the TL, §16).
+Disabling a user (`PATCH … state: disabled`) calls the identity function `disable_user`, added in M1 rev 17, which writes the `identity.user.disabled` event in the same identity transaction.
 
 ### 8.7 Permissions used by the endpoints
 
@@ -574,12 +576,12 @@ The endpoints use these permission names. Each type's schema maps the standard r
 - `core.space`: relations `owner`, `manager`, `editor`, `commenter`, `viewer`. Subjects: `user` and `group` for all five; `link` only for `editor`, `commenter` and `viewer`. Each permission is the union of the relations the table above gives it (for example `edit = editor | manager | owner`). A space is a root, so it has no `parent->` term. Share-role mapping: Viewer → `viewer`, Commenter → `commenter`, Editor → `editor`, Manager → `manager`, Owner → `owner`. Personal spaces get one `owner` tuple for their user (§7.6.3); shared spaces get one for their creator.
 - `drive.folder`, `drive.file` (`core-preview`, `OQ-M2-3`): the same relations, subjects and mapping, and each permission also includes `parent->` the same permission when `inherit` is true.
 - `core.tenant`: relations `admin` and `auditor` (subjects `user` and `group`), and `member`, which is computed, not stored: an active principal of the tenant with kind `member` in `proj_principals`. Permissions: `admin_read = admin | auditor`, `admin_write = admin`, `create_space = member`. No share-role mapping: the sharing API refuses `core.tenant` with `not_found`, and its tuples are written only by the admin roles endpoints (§8.6), first-admin setup (§7.6.2) and `cs admin tenant grant-admin`. Not trashable, never listed.
-- Row 6.8-1 covers more roles than M2 builds (cluster admin, application admin, support roles); it is split at freeze into the M2 part (tenant admin, auditor) and the rest (`[R22]`).
+- Row 6.8-1 covers more roles than M2 builds (cluster admin, application admin, support roles); it is split into 6.8-1, the M2 part (tenant admin, auditor), and 6.8-4, the rest (`[R22]`).
 
 ### 8.8 OpenAPI (3.4-1) `[R5]`
 
-- At freeze the TL writes `docs/contracts/openapi/m2.yaml` (OpenAPI 3.1) from §8.2–§8.7, together with the M1 surface (M1 has no frozen document yet). It is frozen with this contract (M0 §7, plan §1.2).
-- CI generates the document from the route definitions and fails on any difference from the frozen file: routes, methods, schemas, flags and the per-endpoint error codes.
+- `docs/contracts/openapi/m2.yaml` (OpenAPI 3.1), written at freeze from §8.1–§8.7 together with the M1 surface (M1 had no frozen document). It is frozen with this contract (M0 §7, plan §1.2). Flags and per-endpoint errors are the `x-cs-*` extensions described in its header.
+- CI generates the document from the route definitions and fails on any difference from the frozen file: routes, methods, schemas, flags and the per-endpoint error codes. The check arrives with the M2 route code; until then the frozen file is checked by review.
 - The document is served at `GET /api/v2/openapi.json`, without authentication and with no tenant data (`OQ-M2-17`, decided 2026-12-16).
 
 ### 8.9 The `av` claim (5.5-2)
@@ -598,7 +600,7 @@ M1 reserved `av`. M2 defines it as the authorization epoch pair `(global, tenant
 
 - If the caller lacks view on a resource, every error about it is `not_found`, including errors about its descendants and its shares.
 - `permission_denied` only when the caller can view but not perform the operation.
-- Enumeration timing: `not_found` for a hidden resource must not be measurably slower or faster than for a missing one. The gate measures this with the method the owner approved on 2026-12-16 (`OQ-M2-20`): `docs/qa/M2-existence-timing.md` on PR #2, which merges before freeze `[R35]`.
+- Enumeration timing: `not_found` for a hidden resource must not be measurably slower or faster than for a missing one. The gate measures this with the method the owner approved on 2026-12-16 (`OQ-M2-20`): `docs/qa/M2-existence-timing.md`, merged into main through PR #2 `[R35]`.
 
 ### 9.2 Error catalogue
 
@@ -628,7 +630,7 @@ Shell navigation (§14.1 `/r/{urn}` and `/s/{token}`), spaces and folder listing
 
 ## 11. Policy ranges (erratum C13)
 
-The owner accepted the decided values on 2026-12-16. On 2026-12-17 the owner decided `N8`: the contract freezes with the provisional defaults and safe ranges below, recorded in the erratum C13 table as provisional at freeze, and the M2 gate confirms or changes each one by erratum after measurement on the dev host. Values marked "proposed" were proposed in rev 5; the QA and TL check of rev 5 found them fine as provisional defaults, with the fixes rev 6 makes `[R36]`. M0 config rejects any policy value without a range, so every row has one.
+The owner accepted the decided values on 2026-12-16. On 2026-12-17 the owner decided `N8`: the contract freezes with the provisional defaults and safe ranges below, recorded in the erratum C13 table as provisional (rows added in the freeze commit), and the M2 gate confirms or changes each one by erratum after measurement on the dev host. Values marked "proposed" were proposed in rev 5; the QA and TL check of rev 5 found them fine as provisional defaults, with the fixes rev 6 makes `[R36]`. M0 config rejects any policy value without a range, so every row has one.
 
 | Policy | Default | Range | Status |
 |---|---|---|---|
@@ -688,11 +690,11 @@ These rows stay open after M2, or close only partly. The gate report records eac
 | 6.1-7 | Checks for host calls, data-plane tokens, realtime joins, search and sync | M3–M7 |
 | I.2-6 | Realtime SLO; the write part is measured in M2 under the `N3` definition | M6 |
 | L.6-4 | Unbounded clock uncertainty and large transfers; M2 tests the API part only | M3, M8 |
-| 2.2-2 | All roles on one node; M2 adds only partial `control` | M8 |
+| 2.2-2 | All roles on one node; M2 adds only partial `control` (its own row 2.2-3) | M8 |
 | 6.6-18 | The propagation SLO can be measured on one server; the multi-node bound (network between control and api) only on a cluster | M8 re-measure |
-| 26-6 (new) | R2 evidence for cross-cluster placement and recovery | M8 / M9 |
+| 26-6 | R2 evidence for cross-cluster placement and recovery | M8 / M9 |
 
-Splitting these rows in the matrix, as the matrix convention asks, happens at freeze (`[R22]`, §16).
+The freeze commit split these rows in the matrix, as the matrix convention asks (`[R22]`): each keeps its M2 portion and the rest gets new rows. H.2-1 … 4 and H.2-10 → H.2-11 … 15 (M8); L.5-1 → L.5-6 (M3), L.5-7 (M5), L.5-8 (M6), L.5-9 (M7); L.5-2 → L.5-10 (M3), L.5-11 (M6), L.5-12 (M7); A.3-4 → A.3-11 (M5); 6.4-10 (tickets have no M2 portion, so the row moves to M3) → 6.4-17 (M6); 6.1-7 → 6.1-8 (M3), 6.1-9 (M5), 6.1-10 (M6), 6.1-11 (M7); I.2-6 → I.2-12 (M6); L.6-4 → L.6-18 (M3), L.6-19 (M6, realtime frames), L.6-20 (M8); 2.2-2 stays M8 and gets the M2 row 2.2-3; 6.6-18 → 6.6-19 (M8); 26-6 → 26-7 (M8), 26-8 (M9).
 
 Single-server facts that do not change any requirement: the dev host runs R=1 under `--dev` (OQ-11), and `control` and `api` share a process there. Neither is assumed by the protocol. The single active writer (§2.3) is a throughput limit of M2, not a placement assumption: it can run on any control machine, and M8 may split it by partition group.
 
@@ -744,25 +746,25 @@ The M0 outbox tests in `cs-qa-tests` gain, with the M0 rev 7 entry: the activity
 
 ## 14. Row coverage
 
-Every M2 row in `docs/traceability.md` maps to a section here. QA checks this table against the matrix before freeze.
+Every M2 row in `docs/traceability.md` maps to a section here. QA checked this table against the matrix before freeze; the rows the freeze commit added or split are listed in §12 and §15.4.
 
 | Rows | Section |
 |---|---|
 | 4.1-1, 4.1-3, 4.1-5, 4.3-1, 4.3-2, 4.3-3, 4.3-5, 18.3-3, 19.1-1, 19.1-2, 19.1-4, 19.1-5, 19.1-6, E-7, 26-3 | §1.1, §1.3 |
 | 6.1-4, 6.1-5, 6.1-6, 6.4-2, C.3-5, C.3-7 | §1.2, §2.1, §2.7 |
 | 6.6-1 … 6.6-5, 6.6-7, 6.6-8, 6.6-12, 6.6-16, 6.4-5, 6.4-6, C.3-6, B-12, I.2-5, I.3-2, 2.6-12 | §2 |
-| 2.6-8, 6.4-3, 6.4-8, 6.4-9, 6.4-16, C.2-7, D.1-11, 26-6 (new) | §3 |
-| 2.4-2, 6.1-1, 6.1-2, 6.1-7, 6.2-1, 6.2-2, 6.3-1, 6.3-2, 6.3-3, 6.4-1, 6.4-4, 6.4-7, 6.4-10, 6.4-11, 8.2-2, 18.5-1, I.2-6 | §4 |
+| 2.6-8, 6.4-3, 6.4-8, 6.4-9, 6.4-16, C.2-7, D.1-11, 26-6 | §3 |
+| 2.4-2, 6.1-1, 6.1-2, 6.1-7, 6.2-1, 6.2-2, 6.3-1, 6.3-2, 6.3-3, 6.4-1, 6.4-4, 6.4-7, 6.4-11, 8.2-2, 18.5-1, I.2-6 | §4 |
 | 6.5-1 … 6.5-5, 5.1-1, 15.2-3 | §5 |
 | 4.3-4, 4.3-6, 6.4-15, 19.3-1 … 19.3-5, 19.3-7 | §6 |
 | 4.3-8, 4.4-1, F.1-1 … F.1-4, F.1-7, F.1-8, 19.3-3, 18.4-14 | §7 |
-| 3.4-1, 5.5-2, 5.7-1, 6.8-1, 6.8-2, 15.2-1, 25.2-4, A.3-3 | §8 |
+| 3.4-1, 5.5-2, 5.7-1, 6.8-1, 6.8-2, 2.2-3, 15.2-1, 25.2-4, A.3-3 | §8 |
 | D.3-1, A.3-3 | §9 |
 | 3.5-1, 14.1-1, 14.1-2, 14.3-2, WEB.14.1-1 | §10 |
 | 4.6-1 | §1.1 (outbox events) |
 | H.2-1 … H.2-4, H.2-10, L.5-1, L.5-2, L.6-4, A.3-4, 2.2-2, 6.6-18, I.2-6 | §12, §13 |
 
-6.6-6 (S range) is an M0 row already tested; M2 only enforces S (`[R22]`). The 6.6 rows not listed (6.6-9 … 6.6-11, 6.6-13 … 6.6-15, 6.6-17) are already assigned to M3, M6 and M7 in the matrix; they cover storage, realtime, search and sync enforcement, which reuse the §2 protocol. 18.4-14 is an M0 row (tested for the framework); §7.6 adds the per-saga specifications it requires for M2's sagas.
+6.4-10 (decision tickets) has no M2 portion and moved to M3 at freeze (§12). 6.6-6 (S range) is an M0 row already tested; M2 only enforces S (`[R22]`). The 6.6 rows not listed (6.6-9 … 6.6-11, 6.6-13 … 6.6-15, 6.6-17) are already assigned to M3, M6 and M7 in the matrix; they cover storage, realtime, search and sync enforcement, which reuse the §2 protocol. 18.4-14 is an M0 row (tested for the framework); §7.6 adds the per-saga specifications it requires for M2's sagas.
 
 ## 15. Owner decisions (2026-12-16 and 2026-12-17)
 
@@ -789,8 +791,8 @@ Every M2 row in `docs/traceability.md` maps to a section here. QA checks this ta
 | N4 | Must sibling names be unique? | No: duplicates allowed, as the spec permits, so `name_exists` and an extra cross-bucket index are not needed |
 | N5 | Per-tenant or global authz epoch | Both, as the spec names both (§2.6): restore of one tenant bumps only its epoch |
 | N6 | Tenant rows of `authz_epochs` are keyed by tenant alone (§1.2) | Extend the N2 exemption to them (decided 2026-12-17) |
-| N9 | May the projection updater delete its own `outbox_activity` rows in the source domains (§0.4, §2.1)? | Yes, `DELETE` on that one table only, each delete its own source-domain transaction, never part of an authz transaction (decided 2026-12-17) |
 | N8 | Policy values that need measurement (§11) | Freeze with provisional defaults and safe ranges proposed now, recorded in C13 as provisional, confirmed or changed by erratum at the M2 gate (decided 2026-12-17) |
+| N9 | May the projection updater delete its own `outbox_activity` rows in the source domains (§0.4, §2.1)? | Yes, `DELETE` on that one table only, each delete its own source-domain transaction, never part of an authz transaction (decided 2026-12-17) |
 
 ### 15.2 Sharing and guests
 
@@ -815,31 +817,31 @@ Every M2 row in `docs/traceability.md` maps to a section here. QA checks this ta
 
 ### 15.4 Follow-up the decisions need before or at freeze
 
-- **N1 condition (met 2026-12-16):** the placement check confirms that `((tenant_id, parent_id, bucket) HASH, …)` places a folder's buckets on separate tablets (§1.3, draft PR #3), and the TL signed off the report on PR #3, picking 12 tablets and B = 64.
-- **OQ-M2-20 (approved 2026-12-16):** the method is `docs/qa/M2-existence-timing.md` on PR #2, which merges before the freeze commit so §9.1 can link it.
-- **Before the freeze commit:** QA checks rev 6 against the list of the rev 5 check only (M2-R37 … R46). The owner merges PR #2 (approved timing method) and PR #3 (N1 placement report, which §1.3 cites, with or noting the TL's four small fixes) `[R44]`.
-- **The freeze commit carries:**
-  - Errata the TL files in `docs/SPEC_ERRATA.md` (spec process step 3): N1 (§18.3, §19.3 folder-entry key), N2 extended by N6 (App. E counter and tenant-alone exemption), OQ-M2-15 (§19.3 lost view returns `not_found`), and the §11 rows added to the C13 table as provisional (`N8`).
-  - An M0 rev 7 changelog entry (OQ-M2-1): the partial `control` role; the keys `authz-revocation`, `authz-heartbeat`, `authz-context`, the `listing-cursor` HMAC key with the `hmac_keys` table and the key-encryption key `hmac-kek` that wraps it (§3.1, §6); and `outbox_activity` (§2.1), signed off by the TL in the rev 5 check: a common migration `0004_outbox_activity` with its seeding step for every domain, an unconditional upsert in `Outbox::append`, `last_sequence` and the shard function, one consumer per domain, and the outbox tests listed under §13.1.
+- **N1 condition (met 2026-12-16):** the placement check confirms that `((tenant_id, parent_id, bucket) HASH, …)` places a folder's buckets on separate tablets (§1.3, report merged through PR #3), and the TL signed off the report on PR #3, picking 12 tablets and B = 64.
+- **OQ-M2-20 (approved 2026-12-16):** the method is `docs/qa/M2-existence-timing.md`, merged into main through PR #2 before the freeze commit, so §9.1 links it.
+- **Before the freeze commit (done 2026-12-17):** QA checked rev 6 against the list of the rev 5 check (M2-R37 … R46) and found it ready for freeze. The owner merged PR #2 (approved timing method) and PR #3 (N1 placement report, which §1.3 cites; the TL's four optional small fixes to the report are not in it and can follow in their own change) `[R44]`.
+- **The freeze commit carries (done 2026-12-17, rev 7):**
+  - Errata in `docs/SPEC_ERRATA.md` (spec process step 3), applied to the spec as v2.4.3 in their own commit just before the freeze commit: C14 = N1 (§18.3, §19.3 folder-entry key), C15 = N2 extended by N6 (App. E counter and tenant-alone exemption), C16 = OQ-M2-15 (§19.3 lost view returns `not_found`), and the §11 rows added to the C13 table as provisional (`N8`).
+  - An M0 rev 7 changelog entry (OQ-M2-1): the partial `control` role; the keys `authz-revocation`, `authz-heartbeat`, `authz-context`, the `listing-cursor` HMAC key with the `hmac_keys` table and the key-encryption key `hmac-kek` that wraps it (§3.1, §6); and `outbox_activity` (§2.1), signed off by the TL in the rev 5 check: a common migration `0004_outbox_activity` with its seeding step for every domain, an unconditional upsert in `Outbox::append`, `last_sequence` and the shard function, one consumer per domain, and the outbox tests listed under §13.1. The entry also records QA's note from the rev 6 recheck: a domain with no consumer keeps at most one tracking row per tenant and outbox partition, which is bounded, not a leak.
   - An M1 revision: the `av` wording (OQ-M2-19), the `disable_user` function (§8.6) and the `identity.setup_link.completed` event (§7.6.2).
   - `docs/contracts/openapi/m2.yaml` with the M1 surface (§8.8).
-  - Traceability: new row 26-6 (§3.1); the row splits of §12 plus 6.8-1 (§8.7) and 15.2-3 (`N7`) (`[R22]`); §14 without 6.6-6.
+  - Traceability: new rows 26-6, 26-7, 26-8 (§3.1); the row splits of §12 plus 6.8-1 → 6.8-4 (§8.7) and 15.2-3 → 15.2-4, 15.2-5 (`N7`) (`[R22]`); §14 without 6.6-6 and 6.4-10; errata links on 18.3-1, 18.3-3, 19.3-5, 19.3-7 and E-1.
   - The contract's status line and changelog marked frozen.
 - **At the M2 gate:** QA writes `docs/qa/M2-gate.md` with an "M3 contracts reviewed" section and the approved timing method (`[R28]`); the provisional §11 values are confirmed or changed by erratum (`N8`).
 
 ## 16. QA findings not yet resolved
 
-All blocking and must-fix findings (M2-R1 … R8, R29 … R31, R37 … R42) are addressed above, and so are the findings the re-review listed for rev 5 and the rest of the rev 5 check (R43 … R46). What is left is done in the freeze commit or at the gate, or is a TL review item:
+All blocking and must-fix findings (M2-R1 … R8, R29 … R31, R37 … R42) are addressed above, and so are the findings the re-review listed for rev 5 and the rest of the rev 5 check (R43 … R46). The freeze commit (rev 7) did the freeze items; what is left is at the gate or a TL review item:
 
-| Finding | State in rev 6 |
+| Finding | State in rev 7 |
 |---|---|
-| M2-R9 tenant-alone key and tenant-wide sequence | Exemption decided (`N2`, extended by `N6`); erratum in the freeze commit |
+| M2-R9 tenant-alone key and tenant-wide sequence | Resolved: exemption decided (`N2`, extended by `N6`); erratum C15 |
 | M2-R10, R29 takeover timing | Resolved: corrected inequalities, `check-config`, §11 note for S near 1 s (§2.3); test 16 |
 | M2-R11 projection and journal reconcilers | Resolved (§2.7); test 8 |
-| M2-R14 core schemas | Resolved (§8.7); row 6.8-1 split in the freeze commit |
-| M2-R15 guest invitation flow | Resolved by `N7` (§5.1, §8.6); row 15.2-3 split in the freeze commit |
-| M2-R21, R38, R39 partition discovery | Resolved: `outbox_activity` with `last_sequence` and seeding (§1.1, §2.1); TL signed off; written into M0 rev 7 at freeze; tests 20, 21 |
-| M2-R22 row splits | Freeze commit (§15.4); 6.6-6 dropped from §14 now |
+| M2-R14 core schemas | Resolved (§8.7); row 6.8-1 split (6.8-4) |
+| M2-R15 guest invitation flow | Resolved by `N7` (§5.1, §8.6); row 15.2-3 split (15.2-4, 15.2-5) |
+| M2-R21, R38, R39 partition discovery | Resolved: `outbox_activity` with `last_sequence` and seeding (§1.1, §2.1); TL signed off; written into M0 rev 7; tests 20, 21 |
+| M2-R22 row splits | Resolved in the freeze commit (§12, §15.4); 6.6-6 and 6.4-10 dropped from §14 |
 | M2-R23 write-rate bucketing | Resolved (§6, §7.6.5) |
 | M2-R24 stale-consumer recovery | Resolved (§2.5); RTO measured against S at the gate |
 | M2-R25 HMAC and signing keys | Resolved (§3.1, §6); key names in the M0 rev 7 entry |
@@ -856,13 +858,13 @@ All blocking and must-fix findings (M2-R1 … R8, R29 … R31, R37 … R42) are 
 | M2-R41 D_w at S = 1 s | Resolved (§4.5, §11); test 22 |
 | M2-R42 cold reads | Resolved: the token header is optional (§3.4, §8.1); test 23 |
 | M2-R43 inline context in a header | Resolved: range top 4 KiB (§3.1, §11) |
-| M2-R44 PR #3 before freeze | In §15.4 |
+| M2-R44 PR #3 before freeze | Resolved: PR #3 merged 2026-12-17 (§15.4) |
 | M2-R45 reconciler in-flight rule | Resolved: `source_version` (§1.2, §2.7) |
 | M2-R46 wording | Resolved (§2.3, §6, §8.6, §11) |
 
 Review items for the TL and QA:
 - The per-tick batching of freshness sampling (§2.5) and the gate budgets for sampling load and activity churn (§13).
-- Earlier items QA has already accepted: `container_height`, removing `space_id` from `resources`, one active writer per cluster, the ADS reading `outbox_counters`. `disable_user` and `identity.setup_link.completed` go in the M1 revision (§15.4).
+- Earlier items QA has already accepted: `container_height`, removing `space_id` from `resources`, one active writer per cluster, the ADS reading `outbox_counters`. `disable_user` and `identity.setup_link.completed` are in M1 rev 17.
 
 ## Changelog
 - 2026-12-15: draft rev 1, from the owner decisions of 2026-12-15 (v1 one server M0–M5, v2 cluster in M8, minimal `control` role in M2). Committed as PR #1 for QA review.
@@ -871,3 +873,4 @@ Review items for the TL and QA:
 - 2026-12-16: draft rev 4. Adds the two findings of the N1 placement check (report on draft PR #3), on the owner's request: presplit `folder_entries` and its sort-order indexes in the M2 migration, and choose the bucket count as a few times the tablet count (§1.3, §6, §7.6.5, §11). Marks N1's condition met (§15.4).
 - 2026-12-17: draft rev 5, from the QA re-review of revs 2–4 (M2-R29 … R36), the TL's review of PR #3, and the owner's decisions on N6–N8. Fixes the three must-fix findings: corrected takeover timing (§2.3) `[R29]`; the four eventual reads now honour contexts (§8.3, §8.5) `[R30]`; link-share grant, evaluation, revoke, expiry and `tenant` audience (§5.2) `[R31]`. Writes up R11 (reconcilers, §2.7), R14 (core schemas, §8.7), R15 (`N7`), R21 (`outbox_activity`, §2.1), R23 (write-rate trigger, §6), R24 (recovery, §2.5), R25 (keys, §3.1, §6), and R32 … R36. Records N6–N8 (§15), provisional policy values (§11), TL picks of 12 tablets and B = 64 with the listing-cost wording (§1.3, §6), and new tests 14–19 (§13.1).
 - 2026-12-17: draft rev 6, from the QA and TL check of rev 5 (M2-R37 … R46) and the owner's decision on N9. `outbox_activity` tracks `last_sequence` and is seeded from `outbox_counters` (§2.1) `[R38]` `[R39]`; takeover bound uses 3q and `check-config` also enforces h + p ≤ 500 ms (§2.3) `[R37]` `[R40]`; D_w defaults to the smaller of 1 s and S/2 (§4.5) `[R41]`; the consistency-token header is optional on reads (§3.4) `[R42]`; inline-limit range up to 4 KiB `[R43]`; reconciler compares `source_version` (§2.7) `[R45]`; wording items `[R46]`; fixed constants split from the C13 policy rows (§11); tests 20–23 (§13.1); N9 recorded (§0.4, §15).
+- 2026-12-17: **frozen rev 7**, the freeze commit, after QA's recheck of rev 6 and the owner's merge of PR #2 and PR #3. Merges main into the branch so the contract cites the merged timing method (§9.1) and placement report (§1.3). Errata C14–C16 and the provisional C13 rows (spec v2.4.3, own commit); M0 rev 7 (partial `control`, keys, `outbox_activity`, QA's bounded-rows note); M1 rev 17 (`av` wording, `disable_user`, `identity.setup_link.completed`); `openapi/m2.yaml` with the M1 surface (§8.8); traceability rows 26-6 … 26-8 and the splits of §12, 6.8-1 and 15.2-3; N8 listed before N9 (§15.1); status frozen. No design change.
