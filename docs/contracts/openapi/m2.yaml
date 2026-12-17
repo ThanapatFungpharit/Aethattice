@@ -3,7 +3,7 @@ info:
   title: Cloud System API (/api/v2), M1 and M2 surface
   version: "m2-frozen-2026-12-17"
   description: |
-    Frozen with `docs/contracts/M2-resources-authz.md` (rev 7, §8.8) and
+    Frozen with `docs/contracts/M2-resources-authz.md` (rev 8, §8.8) and
     `docs/contracts/M1-identity.md` (rev 17). Written by hand at the M2 freeze from
     M2 §8.1–§8.7 and the M1 wire shapes (M1 §2–§4 and the implemented routes in
     `crates/cs-identity/src/http.rs`). M1 had no frozen OpenAPI document before this one.
@@ -34,7 +34,8 @@ info:
     - Operations with `x-cs-step-up` need authentication within the step-up window;
       without it they return `unauthenticated` with `errors[].code` `step_up_required`.
     - Saga responses: `201` when the saga completed within the request deadline,
-      otherwise `202 Operation` (§18.4); `GET /operations/{id}` reports the outcome.
+      otherwise `202 {operation_id, state}` (`OperationAccepted`, §18.4); `GET /operations/{id}`
+      returns the full `Operation` with the outcome.
     - `x-cs-errors` lists the operation-specific codes: D.2 codes, and
       `<D.2 code>/<errors[].code>` for typed sub-codes.
     - `x-cs-permission` names the permission checked by the decision service (M2 §8.7).

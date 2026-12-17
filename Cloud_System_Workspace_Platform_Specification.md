@@ -1,6 +1,6 @@
 # Cloud System — Workspace Platform Specification
 
-- Version: 2.4.3 (v2.4 plus approved errata C1–C16, recorded in docs/SPEC_ERRATA.md)
+- Version: 2.4.3 (v2.4 plus approved errata C1–C17, recorded in docs/SPEC_ERRATA.md)
 - Status: Normative architecture specification and source of truth for implementation
 - Part 1 of 4: sections 1–9 (platform, resources, identity, authorization, applications, data, integration).
 - Part 2: sections 10–16 (collaboration, events, search, sync, UI, security, reference applications).
@@ -2111,7 +2111,7 @@ outcome_unknown            504   yes        a write may have committed; retry wi
 
 These conventions apply to every core domain and every application database.
 
-- Identifiers: UUIDv7 stored as uuid. Tenant-scoped tables have tenant_id as the first primary-key column. No database sequences for identifiers. The only counters are the journal shard counters (section 19.1) and, by erratum C15, the per-tenant revocation sequence counter and the revocation feed partition counters (section 6.6), which are written only by the revocation projection, never on a user write path, and the folder size estimate, which is split over sub-rows so one insert updates one random sub-row (section 19.3). The per-tenant revocation sequence counter and the per-tenant authorization epoch rows are keyed by tenant alone (section 18.3, erratum C15).
+- Identifiers: UUIDv7 stored as uuid. Tenant-scoped tables have tenant_id as the first primary-key column. No database sequences for identifiers. The only counters are the journal shard counters (section 19.1), by erratum C17 the outbox partition sequence counters (one row per tenant and outbox partition, hashed on both, locked by the appending transaction so each partition's sequence is contiguous, section 18.4), and, by erratum C15, the per-tenant revocation sequence counter and the revocation feed partition counters (section 6.6), which are written only by the revocation projection, never on a user write path, and the folder size estimate, which is split over sub-rows so one insert updates one random sub-row (section 19.3). The per-tenant revocation sequence counter and the per-tenant authorization epoch rows are keyed by tenant alone (section 18.3, erratum C15).
 - Sharding: HASH on the leading key columns by default; range sharding only for ordered scans that need it (listings, journals), always prefixed by a hash-sharded column to avoid hotspots.
 - Concurrency: every mutable row has a version column (bigint) or a state column used for compare-and-set. Updates are conditional on the expected value.
 - Time: timestamps are timestamptz set by the database (now() inside the transaction). Application-supplied times are stored separately and labelled as such.

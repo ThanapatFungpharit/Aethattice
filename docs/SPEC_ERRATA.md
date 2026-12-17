@@ -20,6 +20,7 @@ Approved by the project owner on 2026-11-19. Applied to `Cloud_System_Workspace_
 | C14 | §18.3 and §19.3 key folder entries as (parent HASH, bucket ASC, sort key ASC, entry ID). In the YugabyteDB layout every row with the same hash columns lands in one tablet, so all buckets of a hot folder stay in one tablet and bucketing does not spread writes (R7, M2 contract `N1`) | Folder entries and their sort-order indexes are keyed ((tenant ID, parent, bucket) HASH, sort key ASC, entry ID ASC). Listing semantics are unchanged; a page reads up to min(B, tablet count) tablets. Placement checked on the dev cluster and a three-node test cluster (`docs/design/M2-N1-tablet-placement.md`, TL sign-off 2026-12-16) | §18.3, §19.3 (key, partitioning, secondary indexes) |
 | C15 | App. E names journal shard counters as the only counters and §18.3 forbids tables keyed by tenant alone, but §6.6 requires a single authoritative revocation sequence per tenant and per-tenant epochs, and bounded folder sizes need a counter (M2 contract `N2`, `N6`) | Written exemption: the per-tenant revocation sequence counter and the revocation feed partition counters (written only by the revocation projection, never on a user write path), the folder size estimate split over sub-rows, and the per-tenant authorization epoch rows (written only on a tenant restore, read through caches). Only the revocation sequence counter and the epoch rows are keyed by tenant alone | §18.3, App. E |
 | C16 | §19.3 says a listing whose caller loses view permission on the folder returns `permission_denied`, but App. D.3 (existence hiding) says a caller without view permission gets `not_found` (M2 contract `OQ-M2-15`) | `not_found` wins, as App. D.3 says. Cross-tenant cursors and contexts were already `not_found` | §19.3 |
+| C17 | App. E says the only counters are the journal shard counters (and, by C15, the revocation and folder-size counters), but App. E's own outbox and §18.4 need a contiguous sequence per outbox partition, which M0 allocates from a counter row per (tenant, partition) under a row lock (`outbox_counters`); database sequences are forbidden and not gap-free (M2 TL freeze check) | The outbox partition sequence counters are on App. E's list of allowed counters. They are hashed on (tenant, partition), so not keyed by tenant alone, and §18.3 is unaffected | App. E |
 
 ## C11–C13 approval
 
@@ -52,9 +53,11 @@ Approved by the project owner on 2026-11-24 (M0 gate follow-up, owner form). C11
 | Sign-in rate limit per account | 10 / min | 3–100 / min | M1 contract rev 11 (owner 2026-11-26) |
 | Sign-in rate limit per tenant | 600 / min | 60–100,000 / min | M1 contract rev 11 (owner 2026-11-26) |
 
-## C14–C16 approval
+## C14–C17 approval
 
 Approved by the project owner on 2026-12-16 (C14 `N1`, C15 `N2`, C16 `OQ-M2-15`) and 2026-12-17 (C15 extended by `N6`), as owner points of the M2 contract (`docs/contracts/M2-resources-authz.md` §15). C14–C16 are applied to the spec, which is now v2.4.3.
+
+C17 was approved by the project owner on 2026-12-17, from the TL's check of the M2 freeze commit, and is applied to the spec in v2.4.3 before that version reaches `main`, so the version number does not change.
 
 ### C13 policy rows added at the M2 freeze (provisional)
 
