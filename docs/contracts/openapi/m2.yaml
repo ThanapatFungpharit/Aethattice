@@ -1,0 +1,1648 @@
+openapi: 3.1.0
+info:
+  title: Cloud System API (/api/v2), M1 and M2 surface
+  version: "m2-frozen-2026-12-17"
+  description: |
+    Frozen with `docs/contracts/M2-resources-authz.md` (rev 9, §8.8) and
+    `docs/contracts/M1-identity.md` (rev 17). Written by hand at the M2 freeze from
+    M2 §8.1–§8.7 and the M1 wire shapes (M1 §2–§4 and the implemented routes in
+    `crates/cs-identity/src/http.rs`). M1 had no frozen OpenAPI document before this one.
+
+    Conventions (M2 §8.1, M0 §2, §7):
+    - The tenant always comes from the access token; no path carries a tenant ID.
+      A resource ID of another tenant is `not_found`.
+    - Every error is App. D `application/problem+json` (`Problem`). `status` and
+      `retryable` are derived from `code` (D.2).
+    - On every operation with `x-cs-ctx`, a bad `Cs-Consistency-Token` is `invalid_request`
+      with `errors[].code` `consistency_context_invalid` or `consistency_context_expired`; a
+      context or cursor naming another tenant, audience, principal or folder is `not_found`
+      with no `errors[]` entry (M2 §9.2).
+    - Common errors on every authenticated endpoint, not repeated per operation:
+      `unauthenticated`, `rate_limited`, `unavailable` (with `errors[].code`
+      `revocation_stale` or `projection_behind` on M2 routes), `internal`, `timeout`.
+      On every write: `idempotency_mismatch`, `outcome_unknown`. On every endpoint
+      taking a body or query: `invalid_request`.
+    - Existence hiding (M2 §9.1): where an operation lists `permission_denied`, a caller
+      who cannot view the resource gets `not_found` instead.
+    - Every write accepts `Idempotency-Key`. Operations with `x-cs-saga: true` require it
+      and reject a request without one with `invalid_request` (App. C rule C4).
+    - Operations with `x-cs-ctx: true` accept the optional `Cs-Consistency-Token` request
+      header and decide at or after it (M2 §3.4, §4.2). Operations with
+      `x-cs-ctx-out: true` return the consistency context in the `Cs-Consistency-Token`
+      response header and in the body's `consistency_token` field (problem bodies carry
+      it too, D.1-11).
+    - Operations with `x-cs-step-up` need authentication within the step-up window;
+      without it they return `unauthenticated` with `errors[].code` `step_up_required`.
+    - Saga responses: `201` when the saga completed within the request deadline,
+      otherwise `202 {operation_id, state}` (`OperationAccepted`, §18.4); `GET /operations/{id}`
+      returns the full `Operation` with the outcome.
+    - `x-cs-errors` lists the operation-specific codes: D.2 codes, and
+      `<D.2 code>/<errors[].code>` for typed sub-codes.
+    - `x-cs-permission` names the permission checked by the decision service (M2 §8.7).
+
+    CI check (M2 §8.8): once route code exists, CI generates this document from the route
+    definitions and fails on any difference. Until the M2 routes are written, this file
+    is the reference and is checked by review only.
+servers:
+  - url: /api/v2
+components:
+  securitySchemes:
+    accessToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWS (EdDSA, typ at+jwt)
+      description: 'M1 §3. Sent as `Authorization: Bearer` or, when DPoP-bound, `Authorization: DPoP`.'
+    dpopProof:
+      type: apiKey
+      in: header
+      name: DPoP
+      description: RFC 9449 proof (M1 §3). Required with a DPoP-bound token; optional for first-party clients by policy.
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: __Secure-cs_rt
+      description: Refresh token cookie, Path=/api/v2/auth/token, Secure, HttpOnly, SameSite=Strict (M1 §3).
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema: { type: string }
+      description: M0 §5.3. Required on saga writes and on token refresh.
+    IdempotencyKeyRequired:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string }
+    ConsistencyToken:
+      name: Cs-Consistency-Token
+      in: header
+      required: false
+      schema: { type: string }
+      description: Signed consistency context or snapshot handle (base64url, M2 §3.4). Optional on every read.
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      schema: { type: string }
+      description: Expected resource version; a mismatch is `precondition_failed` (412).
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      schema: { type: string }
+    PageSize:
+      name: page_size
+      in: query
+      required: false
+      schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+      description: Listing page size (C13 provisional, default 100, range 1–1000).
+    Query:
+      name: q
+      in: query
+      required: false
+      schema: { type: string }
+    ResourceId:
+      name: id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Uuid' }
+  headers:
+    ConsistencyToken:
+      description: The consistency context of this write (M2 §3.4).
+      schema: { type: string }
+    SetRefreshCookie:
+      description: Sets or clears the `__Secure-cs_rt` refresh cookie.
+      schema: { type: string }
+  responses:
+    Problem:
+      description: App. D problem (M0 §2).
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NoContent:
+      description: No content.
+    NoContentClearsCookie:
+      description: No content. Clears the refresh cookie.
+      headers:
+        Set-Cookie: { $ref: '#/components/headers/SetRefreshCookie' }
+    SignInResult:
+      description: Sign-in result (M1 §2.4). `authenticated` sets the refresh cookie; `mfa_required` carries an `auth_txn`.
+      headers:
+        Set-Cookie: { $ref: '#/components/headers/SetRefreshCookie' }
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/Authenticated'
+              - $ref: '#/components/schemas/MfaRequired'
+    Authenticated:
+      description: Signed in (M1 §2.4). Sets the refresh cookie.
+      headers:
+        Set-Cookie: { $ref: '#/components/headers/SetRefreshCookie' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Authenticated' }
+    ResourceCtx:
+      description: The resource after the write; carries the consistency context.
+      headers:
+        Cs-Consistency-Token: { $ref: '#/components/headers/ConsistencyToken' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ResourceWithContext' }
+    ConsistencyOnly:
+      description: Done; carries the consistency context.
+      headers:
+        Cs-Consistency-Token: { $ref: '#/components/headers/ConsistencyToken' }
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [consistency_token]
+            properties:
+              consistency_token: { type: string }
+    NoContentCtx:
+      description: Done; the consistency context is in the response header.
+      headers:
+        Cs-Consistency-Token: { $ref: '#/components/headers/ConsistencyToken' }
+    OperationAccepted:
+      description: 'The saga did not complete within the request deadline (§18.4); `GET /operations/{id}` reports the outcome.'
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [operation_id, state]
+            properties:
+              operation_id: { $ref: '#/components/schemas/Uuid' }
+              state: { enum: [accepted, committed] }
+  schemas:
+    Uuid: { type: string, format: uuid }
+    Timestamp: { type: string, format: date-time, description: 'RFC 3339 UTC, set by the server' }
+    Base64Url: { type: string, pattern: '^[A-Za-z0-9_-]*$', description: base64url without padding }
+    ErrorCode:
+      description: App. D.2 code, or `app.<application id>.<code>` (D.3).
+      type: string
+    Problem:
+      type: object
+      required: [type, title, status, code, instance, request_id, retryable]
+      properties:
+        type: { type: string, description: 'https://errors.{deployment_domain}/v1/{code}' }
+        title: { type: string }
+        status: { type: integer }
+        code: { $ref: '#/components/schemas/ErrorCode' }
+        detail: { type: string }
+        instance: { type: string, description: request path without the query string }
+        request_id: { type: string }
+        retryable: { type: boolean }
+        retry_after_ms: { type: integer, minimum: 0 }
+        errors:
+          type: array
+          items:
+            type: object
+            required: [pointer, code]
+            properties:
+              pointer: { type: string }
+              code: { type: string }
+              detail: { type: string }
+        consistency_token: { type: string }
+    KsfParams:
+      type: object
+      additionalProperties: false
+      required: [algorithm, m_kib, t, p]
+      properties:
+        algorithm: { type: string, description: Argon2id identifier from cs-identity-wire (M1 §2.1) }
+        m_kib: { type: integer }
+        t: { type: integer }
+        p: { type: integer }
+    Authenticated:
+      type: object
+      additionalProperties: false
+      required: [state, access_token, expires_in, session_id]
+      properties:
+        state: { const: authenticated }
+        access_token: { type: string }
+        expires_in: { type: integer, description: seconds }
+        session_id: { $ref: '#/components/schemas/Uuid' }
+        reregister: { type: boolean, description: 'present and true when the client must re-register (M1 rev 9, rev 11)' }
+    MfaRequired:
+      type: object
+      additionalProperties: false
+      required: [state, auth_txn, methods]
+      properties:
+        state: { const: mfa_required }
+        auth_txn: { type: string }
+        methods: { type: array, items: { type: string } }
+    CeremonyStart:
+      type: object
+      description: WebAuthn ceremony start; `public_key` is the L3 JSON options object, binary as base64url.
+      properties:
+        public_key: { type: object }
+    Passkey:
+      type: object
+      additionalProperties: false
+      required: [id, label, created_at, prf]
+      properties:
+        id: { type: string }
+        label: { type: [string, 'null'] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        last_used_at: { oneOf: [ { $ref: '#/components/schemas/Timestamp' }, { type: 'null' } ], description: omitted in the registration response }
+        prf: { type: boolean }
+    SessionItem:
+      type: object
+      additionalProperties: false
+      required: [sid, created_at, last_seen_at, amr, user_agent, current]
+      properties:
+        sid: { $ref: '#/components/schemas/Uuid' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        last_seen_at: { oneOf: [ { $ref: '#/components/schemas/Timestamp' }, { type: 'null' } ] }
+        amr: { type: array, items: { type: string } }
+        user_agent: { type: [string, 'null'] }
+        current: { type: boolean }
+    RecoveryRequestItem:
+      type: object
+      additionalProperties: false
+      required: [id, method, state, created_at, available_at, requester_user_agent]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        method: { enum: [email, device_approval] }
+        state: { enum: [pending, granted] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        available_at: { oneOf: [ { $ref: '#/components/schemas/Timestamp' }, { type: 'null' } ] }
+        requester_user_agent: { type: [string, 'null'] }
+    RecoveryState:
+      type: object
+      additionalProperties: false
+      required: [state]
+      properties:
+        state: { enum: [pending, granted, completed, cancelled, expired] }
+        recovery_txn: { type: string, description: only in the `device_approval` start response }
+        available_at: { $ref: '#/components/schemas/Timestamp' }
+        grant: { type: string, description: 'registration grant, 15 min, single use' }
+        grant_expires_in: { type: integer, description: seconds }
+    Me:
+      type: object
+      additionalProperties: false
+      required: [user_id, tenant_id, login, display_name, state, amr, auth_time, sid]
+      properties:
+        user_id: { $ref: '#/components/schemas/Uuid' }
+        tenant_id: { $ref: '#/components/schemas/Uuid' }
+        login: { type: string }
+        display_name: { type: [string, 'null'] }
+        state: { type: string }
+        amr: { type: array, items: { type: string } }
+        auth_time: { type: integer, description: 'Unix seconds, as in the token' }
+        sid: { $ref: '#/components/schemas/Uuid' }
+    Name:
+      type: string
+      minLength: 1
+      maxLength: 255
+      description: 1–255 Unicode scalar values after NFC, no control characters, no leading or trailing white space (M2 §8.2). Duplicates among siblings are allowed (N4).
+    Permission:
+      enum: [view, view_shares, comment, edit, create_child, move, trash, share, manage_inheritance, own, admin_read, admin_write, create_space]
+    Role:
+      enum: [viewer, commenter, editor, manager, owner]
+    Resource:
+      type: object
+      required: [id, urn, type, name, parent_id, space_id, state, owner_id, created_at, modified_at, version, inherit, trashed_at, capabilities]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        urn: { type: string }
+        type: { type: string, description: 'e.g. core.space, drive.folder, drive.file' }
+        name: { $ref: '#/components/schemas/Name' }
+        parent_id: { oneOf: [ { $ref: '#/components/schemas/Uuid' }, { type: 'null' } ], description: null for spaces }
+        space_id: { $ref: '#/components/schemas/Uuid' }
+        state: { type: string, description: App. F.1 state }
+        owner_id: { $ref: '#/components/schemas/Uuid' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        modified_at: { $ref: '#/components/schemas/Timestamp' }
+        version: { type: integer }
+        inherit: { type: boolean }
+        trashed_at: { oneOf: [ { $ref: '#/components/schemas/Timestamp' }, { type: 'null' } ] }
+        capabilities: { type: array, items: { $ref: '#/components/schemas/Permission' } }
+    ResourceWithContext:
+      allOf:
+        - $ref: '#/components/schemas/Resource'
+        - type: object
+          properties:
+            consistency_token: { type: string }
+    Space:
+      allOf:
+        - $ref: '#/components/schemas/Resource'
+        - type: object
+          required: [kind]
+          properties:
+            kind: { enum: [personal, shared] }
+            consistency_token: { type: string, description: present on the create response }
+    PageOfSpace:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Space' } }
+        next_cursor: { type: [string, 'null'] }
+    PageOfResource:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Resource' } }
+        next_cursor: { type: [string, 'null'] }
+    Subject:
+      type: object
+      required: [kind, id]
+      properties:
+        kind: { enum: [user, group] }
+        id: { $ref: '#/components/schemas/Uuid' }
+    PageOfSubject:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Subject' } }
+        next_cursor: { type: [string, 'null'] }
+    Share:
+      type: object
+      required: [id, resource_id, subject, role, shared_by, message, expires_at, created_at, state]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        resource_id: { $ref: '#/components/schemas/Uuid' }
+        subject: { $ref: '#/components/schemas/Subject' }
+        role: { $ref: '#/components/schemas/Role' }
+        shared_by: { $ref: '#/components/schemas/Uuid' }
+        message: { type: [string, 'null'] }
+        expires_at: { oneOf: [ { $ref: '#/components/schemas/Timestamp' }, { type: 'null' } ] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        state: { enum: [active, revoked, expired] }
+        consistency_token: { type: string, description: present on write responses }
+    PageOfShare:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Share' } }
+        next_cursor: { type: [string, 'null'] }
+    LinkShare:
+      type: object
+      required: [id, resource_id, role, audience, has_password, expires_at, created_at, state]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        resource_id: { $ref: '#/components/schemas/Uuid' }
+        role: { enum: [viewer, commenter, editor] }
+        audience: { enum: [tenant, anyone] }
+        has_password: { type: boolean }
+        expires_at: { oneOf: [ { $ref: '#/components/schemas/Timestamp' }, { type: 'null' } ] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        state: { enum: [active, revoked, expired] }
+    Operation:
+      type: object
+      required: [id, type, state]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        type: { type: string }
+        state: { enum: [accepted, committed, completed, failed] }
+        result: { description: the endpoint's success body, or a Problem }
+        progress:
+          type: object
+          properties:
+            done: { type: integer }
+            total: { type: integer }
+    DirectoryUser:
+      type: object
+      required: [id, login, display_name, kind]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        login: { type: string }
+        display_name: { type: [string, 'null'] }
+        kind: { enum: [member, guest] }
+    PageOfDirectoryUser:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/DirectoryUser' } }
+        next_cursor: { type: [string, 'null'] }
+    DirectoryGroup:
+      type: object
+      required: [id, name]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        name: { type: string }
+    PageOfDirectoryGroup:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/DirectoryGroup' } }
+        next_cursor: { type: [string, 'null'] }
+    AdminUser:
+      allOf:
+        - $ref: '#/components/schemas/DirectoryUser'
+        - type: object
+          required: [state, email, email_verified]
+          properties:
+            state: { enum: [invited, active, disabled] }
+            email: { type: [string, 'null'] }
+            email_verified: { type: boolean }
+    PageOfAdminUser:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/AdminUser' } }
+        next_cursor: { type: [string, 'null'] }
+    CheckItem:
+      type: object
+      required: [resource_id, permission]
+      properties:
+        resource_id: { $ref: '#/components/schemas/Uuid' }
+        permission: { $ref: '#/components/schemas/Permission' }
+        allowed: { type: boolean, description: in results only }
+    TenantPolicy:
+      type: object
+      description: Tenant policy fields the admin may change, each within its C13 range.
+      properties:
+        external_sharing: { enum: [allow, deny] }
+        link_sharing: { enum: [allow, deny] }
+      additionalProperties: true
+security:
+  - accessToken: []
+    dpopProof: []
+paths:
+  /openapi.json:
+    get:
+      operationId: getOpenApi
+      summary: This document (OQ-M2-17). Public, no tenant data.
+      security: []
+      responses:
+        '200':
+          description: OpenAPI 3.1 document as JSON.
+          content: { application/json: { schema: { type: object } } }
+
+  # ---------------------------------------------------------------- M1: authentication
+  /auth/opaque/login/start:
+    post:
+      operationId: opaqueLoginStart
+      summary: OPAQUE sign-in, step 1 (M1 §2.1).
+      security: []
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [tenant, login, credential_request]
+              properties:
+                tenant: { type: string }
+                login: { type: string }
+                credential_request: { $ref: '#/components/schemas/Base64Url' }
+      responses:
+        '200':
+          description: OPAQUE credential response.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [login_txn, credential_response, ksf_params]
+                properties:
+                  login_txn: { type: string }
+                  credential_response: { $ref: '#/components/schemas/Base64Url' }
+                  ksf_params: { $ref: '#/components/schemas/KsfParams' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated, rate_limited]
+  /auth/opaque/login/finish:
+    post:
+      operationId: opaqueLoginFinish
+      summary: OPAQUE sign-in, step 2 (M1 §2.1, §2.4). Optional DPoP proof binds the session.
+      security: [ {}, { dpopProof: [] } ]
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [login_txn, credential_finalization]
+              properties:
+                login_txn: { type: string }
+                credential_finalization: { $ref: '#/components/schemas/Base64Url' }
+      responses:
+        '200': { $ref: '#/components/responses/SignInResult' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated, rate_limited]
+  /auth/opaque/register/start:
+    post:
+      operationId: opaqueRegisterStart
+      summary: OPAQUE registration, step 1. Either `{grant, login}` (setup link, invitation or recovery grant) or `{purpose}` with a step-up session (M1 §2.1, rev 9).
+      security: [ {}, { accessToken: [], dpopProof: [] } ]
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [registration_request]
+              properties:
+                grant: { type: string }
+                login: { type: string }
+                purpose: { enum: [password_change, ksf_upgrade] }
+                registration_request: { $ref: '#/components/schemas/Base64Url' }
+      responses:
+        '200':
+          description: OPAQUE registration response.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [registration_txn, registration_response, ksf_params]
+                properties:
+                  registration_txn: { type: string }
+                  registration_response: { $ref: '#/components/schemas/Base64Url' }
+                  ksf_params: { $ref: '#/components/schemas/KsfParams' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-step-up: with `purpose`
+      x-cs-errors: [unauthenticated, unauthenticated/step_up_required, invalid_request]
+  /auth/opaque/register/finish:
+    post:
+      operationId: opaqueRegisterFinish
+      summary: OPAQUE registration, step 2. With an access token it finishes a session re-registration (M1 rev 9).
+      security: [ {}, { accessToken: [], dpopProof: [] } ]
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [registration_txn, registration_upload]
+              properties:
+                registration_txn: { type: string }
+                registration_upload: { $ref: '#/components/schemas/Base64Url' }
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated]
+  /auth/opaque/reauth/start:
+    post:
+      operationId: opaqueReauthStart
+      summary: Password step-up on the current session, step 1 (M1 rev 7).
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [credential_request]
+              properties:
+                credential_request: { $ref: '#/components/schemas/Base64Url' }
+      responses:
+        '200':
+          description: OPAQUE credential response.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [reauth_txn, credential_response, ksf_params]
+                properties:
+                  reauth_txn: { type: string }
+                  credential_response: { $ref: '#/components/schemas/Base64Url' }
+                  ksf_params: { $ref: '#/components/schemas/KsfParams' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated]
+  /auth/opaque/reauth/finish:
+    post:
+      operationId: opaqueReauthFinish
+      summary: Password step-up, step 2; sets the session's last strong authentication.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reauth_txn, credential_finalization]
+              properties:
+                reauth_txn: { type: string }
+                credential_finalization: { $ref: '#/components/schemas/Base64Url' }
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated]
+  /auth/token/refresh:
+    post:
+      operationId: tokenRefresh
+      summary: Rotate the refresh token and issue an access token (M1 §3). Reuse of a rotated token revokes the session.
+      security: [ { refreshCookie: [] }, { refreshCookie: [], dpopProof: [] } ]
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      responses:
+        '200': { $ref: '#/components/responses/Authenticated' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated, invalid_request]
+  /auth/logout:
+    post:
+      operationId: logout
+      summary: Revoke the current session and clear the refresh cookie. No body. A repeat with the same Idempotency-Key replays 204 (M1 rev 16).
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '204': { $ref: '#/components/responses/NoContentClearsCookie' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated]
+  /auth/jwks:
+    get:
+      operationId: jwks
+      summary: Public keys for access-token verification. Public.
+      security: []
+      responses:
+        '200':
+          description: JWK set.
+          content: { application/json: { schema: { type: object, required: [keys], properties: { keys: { type: array, items: { type: object } } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /auth/webauthn/register/start:
+    post:
+      operationId: webauthnRegisterStart
+      summary: Passkey registration, step 1 (M1 rev 10). Body `{}`.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false } } }
+      responses:
+        '200':
+          description: Creation options.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/CeremonyStart'
+                  - { type: object, required: [registration_txn, public_key], properties: { registration_txn: { type: string } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-step-up: true
+      x-cs-errors: [unauthenticated/step_up_required]
+  /auth/webauthn/register/finish:
+    post:
+      operationId: webauthnRegisterFinish
+      summary: Passkey registration, step 2.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [registration_txn, credential]
+              properties:
+                registration_txn: { type: string }
+                credential: { type: object }
+                label: { type: string }
+      responses:
+        '200':
+          description: The new passkey (no `last_used_at`).
+          content: { application/json: { schema: { $ref: '#/components/schemas/Passkey' } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated, invalid_request]
+  /auth/webauthn/login/start:
+    post:
+      operationId: webauthnLoginStart
+      summary: Passwordless sign-in, step 1 (discoverable credentials).
+      security: []
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [tenant], properties: { tenant: { type: string } } }
+      responses:
+        '200':
+          description: Request options.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/CeremonyStart'
+                  - { type: object, required: [login_txn, public_key], properties: { login_txn: { type: string } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [rate_limited]
+  /auth/webauthn/login/finish:
+    post:
+      operationId: webauthnLoginFinish
+      summary: Passwordless sign-in, step 2 (M1 §2.4 result).
+      security: [ {}, { dpopProof: [] } ]
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [login_txn, credential]
+              properties:
+                login_txn: { type: string }
+                credential: { type: object }
+      responses:
+        '200': { $ref: '#/components/responses/Authenticated' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated]
+  /auth/webauthn/assert/start:
+    post:
+      operationId: webauthnAssertStart
+      summary: Second factor after OPAQUE (`{auth_txn}`), or step-up with the access token (`{}`).
+      security: [ {}, { accessToken: [], dpopProof: [] } ]
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, properties: { auth_txn: { type: string } } }
+      responses:
+        '200':
+          description: Request options.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/CeremonyStart'
+                  - { type: object, required: [assert_txn, public_key], properties: { assert_txn: { type: string } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated]
+  /auth/webauthn/assert/finish:
+    post:
+      operationId: webauthnAssertFinish
+      summary: Finishes the second factor (M1 §2.4 result) or step-up (204, sets last strong authentication).
+      security: [ {}, { dpopProof: [] }, { accessToken: [], dpopProof: [] } ]
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [assert_txn, credential]
+              properties:
+                assert_txn: { type: string }
+                credential: { type: object }
+      responses:
+        '200': { $ref: '#/components/responses/Authenticated' }
+        '204': { $ref: '#/components/responses/NoContent' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated]
+  /auth/mfa/recovery-code:
+    post:
+      operationId: mfaRecoveryCode
+      summary: Second factor with a recovery code instead of a passkey (M1 rev 10).
+      security: [ {}, { dpopProof: [] } ]
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [auth_txn, code]
+              properties:
+                auth_txn: { type: string }
+                code: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Authenticated' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated, rate_limited]
+  /auth/recovery/start:
+    post:
+      operationId: recoveryStart
+      summary: Start account recovery (M1 §4, rev 10). Unknown accounts get the same shape.
+      security: []
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [tenant, login, method]
+              properties:
+                tenant: { type: string }
+                login: { type: string }
+                method: { enum: [recovery_code, email, device_approval] }
+                code: { type: string, description: required with `recovery_code` }
+      responses:
+        '200':
+          description: '`recovery_code`: `{state: granted, grant, grant_expires_in}`.'
+          content: { application/json: { schema: { $ref: '#/components/schemas/RecoveryState' } } }
+        '202':
+          description: '`email`: `{state: pending}`; `device_approval`: `{state: pending, recovery_txn}`.'
+          content: { application/json: { schema: { $ref: '#/components/schemas/RecoveryState' } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated, rate_limited]
+  /auth/recovery/status:
+    post:
+      operationId: recoveryStatus
+      summary: Poll a recovery request by email link token (`{token, code?}`) or device-approval transaction (`{recovery_txn}`).
+      security: []
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                token: { type: string }
+                code: { type: string }
+                recovery_txn: { type: string }
+      responses:
+        '200':
+          description: '`{state, available_at?, grant?, grant_expires_in?}`.'
+          content: { application/json: { schema: { $ref: '#/components/schemas/RecoveryState' } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [unauthenticated, invalid_request, rate_limited]
+
+  # ---------------------------------------------------------------- M1: the signed-in user
+  /me:
+    get:
+      operationId: getMe
+      summary: 'The signed-in user (M1 rev 7). Sent with `Cache-Control: no-store`.'
+      responses:
+        '200': { description: The user., content: { application/json: { schema: { $ref: '#/components/schemas/Me' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /me/sessions:
+    get:
+      operationId: listMySessions
+      summary: The user's sessions, bounded, not paginated.
+      responses:
+        '200':
+          description: Sessions.
+          content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/SessionItem' } } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /me/sessions/{sid}:
+    delete:
+      operationId: revokeMySession
+      summary: Revoke a session. Revoking another session needs step-up; revoking the current one acts as logout and clears the cookie.
+      parameters:
+        - { name: sid, in: path, required: true, schema: { $ref: '#/components/schemas/Uuid' } }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204': { $ref: '#/components/responses/NoContentClearsCookie' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-step-up: for another session
+      x-cs-errors: [not_found, unauthenticated/step_up_required]
+  /me/passkeys:
+    get:
+      operationId: listMyPasskeys
+      summary: The user's passkeys.
+      responses:
+        '200':
+          description: Passkeys.
+          content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/Passkey' } } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /me/passkeys/{id}:
+    delete:
+      operationId: deleteMyPasskey
+      summary: Delete a passkey.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-step-up: true
+      x-cs-errors: [not_found, unauthenticated/step_up_required]
+  /me/recovery-codes:
+    get:
+      operationId: countMyRecoveryCodes
+      summary: Number of unused recovery codes.
+      responses:
+        '200':
+          description: Remaining codes.
+          content: { application/json: { schema: { type: object, additionalProperties: false, required: [remaining], properties: { remaining: { type: integer } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: newMyRecoveryCodes
+      summary: Replace the recovery-code set; the codes are shown once.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '200':
+          description: The new codes.
+          content: { application/json: { schema: { type: object, additionalProperties: false, required: [codes], properties: { codes: { type: array, items: { type: string } } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-step-up: true
+      x-cs-errors: [unauthenticated/step_up_required]
+  /me/recovery-requests:
+    get:
+      operationId: listMyRecoveryRequests
+      summary: Pending `email` and `device_approval` recovery requests, bounded, not paginated.
+      responses:
+        '200':
+          description: Requests.
+          content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/RecoveryRequestItem' } } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /me/recovery-requests/{id}:
+    delete:
+      operationId: cancelMyRecoveryRequest
+      summary: Cancel a recovery request.
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/Uuid' } }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [not_found]
+  /me/recovery-requests/{id}/approve:
+    post:
+      operationId: approveMyRecoveryRequest
+      summary: Approve a device-approval recovery request from a signed-in session.
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/Uuid' } }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-step-up: true
+      x-cs-errors: [not_found, unauthenticated/step_up_required]
+
+  # ---------------------------------------------------------------- M2 §8.3: spaces, resources, listings
+  /spaces:
+    get:
+      operationId: listSpaces
+      summary: The caller's personal space and the shared spaces they can view.
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/ConsistencyToken'
+      responses:
+        '200': { description: Spaces., content: { application/json: { schema: { $ref: '#/components/schemas/PageOfSpace' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: view, per item
+      x-cs-ctx: true
+      x-cs-errors: []
+    post:
+      operationId: createSpace
+      summary: Create a shared space.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [name], properties: { name: { $ref: '#/components/schemas/Name' } } }
+      responses:
+        '201':
+          description: The space.
+          headers: { Cs-Consistency-Token: { $ref: '#/components/headers/ConsistencyToken' } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/Space' } } }
+        '202': { $ref: '#/components/responses/OperationAccepted' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: create_space on core.tenant
+      x-cs-saga: true
+      x-cs-ctx-out: true
+      x-cs-errors: [permission_denied]
+  /resources:
+    post:
+      operationId: createResource
+      summary: Create a child resource.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [parent_id, type, name]
+              properties:
+                parent_id: { $ref: '#/components/schemas/Uuid' }
+                type: { type: string }
+                name: { $ref: '#/components/schemas/Name' }
+      responses:
+        '201':
+          description: The resource.
+          headers: { Cs-Consistency-Token: { $ref: '#/components/headers/ConsistencyToken' } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/ResourceWithContext' } } }
+        '202': { $ref: '#/components/responses/OperationAccepted' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: create_child on the parent
+      x-cs-saga: true
+      x-cs-ctx-out: true
+      x-cs-errors: [not_found, permission_denied, resource_trashed, invalid_request/depth_limit, invalid_request]
+  /resources/{id}:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    get:
+      operationId: getResource
+      parameters: [ { $ref: '#/components/parameters/ConsistencyToken' } ]
+      responses:
+        '200': { description: The resource., content: { application/json: { schema: { $ref: '#/components/schemas/Resource' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: view
+      x-cs-ctx: true
+      x-cs-errors: [not_found, resource_trashed]
+    patch:
+      operationId: renameResource
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [name], properties: { name: { $ref: '#/components/schemas/Name' } } }
+      responses:
+        '200': { description: The resource., content: { application/json: { schema: { $ref: '#/components/schemas/Resource' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: edit
+      x-cs-errors: [not_found, permission_denied, resource_trashed, precondition_failed]
+  /resources/{id}/move:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    post:
+      operationId: moveResource
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [parent_id], properties: { parent_id: { $ref: '#/components/schemas/Uuid' } } }
+      responses:
+        '200': { $ref: '#/components/responses/ResourceCtx' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: move on the resource and create_child on the destination
+      x-cs-ctx-out: true
+      x-cs-errors: [not_found, permission_denied, resource_trashed, precondition_failed, invalid_request/move_cycle, invalid_request/depth_limit, invalid_request]
+  /resources/{id}/trash:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    post:
+      operationId: trashResource
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200': { $ref: '#/components/responses/ResourceCtx' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: trash
+      x-cs-ctx-out: true
+      x-cs-errors: [not_found, permission_denied, resource_trashed, precondition_failed, locked, conflict/invalid_transition]
+  /resources/{id}/restore:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    post:
+      operationId: restoreResource
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, properties: { parent_id: { $ref: '#/components/schemas/Uuid' } } }
+      responses:
+        '200': { $ref: '#/components/responses/ResourceCtx' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: trash on the resource; create_child on a new parent
+      x-cs-ctx-out: true
+      x-cs-errors: [not_found, permission_denied, conflict/invalid_transition, resource_trashed, invalid_request/move_cycle, invalid_request/depth_limit]
+  /resources/{id}/children:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    get:
+      operationId: listChildren
+      parameters:
+        - { name: order, in: query, required: false, schema: { enum: [name, modified], default: name } }
+        - { name: direction, in: query, required: false, schema: { enum: [asc, desc], default: asc } }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/ConsistencyToken'
+      responses:
+        '200': { description: 'Children, each filtered by view.', content: { application/json: { schema: { $ref: '#/components/schemas/PageOfResource' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: view on the folder; each item filtered by view
+      x-cs-ctx: true
+      x-cs-errors: [not_found, resource_trashed, invalid_request/cursor_invalid]
+  /trash:
+    get:
+      operationId: listTrash
+      summary: Resources the caller trashed and can still restore.
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/ConsistencyToken'
+      responses:
+        '200': { description: Trashed resources., content: { application/json: { schema: { $ref: '#/components/schemas/PageOfResource' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: trash, per item
+      x-cs-ctx: true
+      x-cs-errors: [invalid_request/cursor_invalid]
+  /bulk/move:
+    post:
+      operationId: bulkMove
+      summary: Move 1–1000 resources. Per-item failures are reported in `Operation.result`.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [items, parent_id]
+              properties:
+                items: { type: array, minItems: 1, maxItems: 1000, items: { $ref: '#/components/schemas/Uuid' } }
+                parent_id: { $ref: '#/components/schemas/Uuid' }
+      responses:
+        '202': { $ref: '#/components/responses/OperationAccepted' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: per item as move
+      x-cs-saga: true
+      x-cs-errors: [not_found, permission_denied]
+  /operations/{id}:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    get:
+      operationId: getOperation
+      parameters: [ { $ref: '#/components/parameters/ConsistencyToken' } ]
+      responses:
+        '200': { description: The operation., content: { application/json: { schema: { $ref: '#/components/schemas/Operation' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: the operation's actor
+      x-cs-ctx: true
+      x-cs-errors: [not_found]
+
+  # ---------------------------------------------------------------- M2 §8.4: sharing and check
+  /resources/{id}/shares:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    get:
+      operationId: listShares
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/ConsistencyToken'
+      responses:
+        '200': { description: Shares., content: { application/json: { schema: { $ref: '#/components/schemas/PageOfShare' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: view_shares
+      x-cs-ctx: true
+      x-cs-errors: [not_found]
+    post:
+      operationId: createShare
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [subject, role]
+              properties:
+                subject: { $ref: '#/components/schemas/Subject' }
+                role: { $ref: '#/components/schemas/Role' }
+                message: { type: string }
+                expires_at: { $ref: '#/components/schemas/Timestamp' }
+      responses:
+        '201':
+          description: The share.
+          headers: { Cs-Consistency-Token: { $ref: '#/components/headers/ConsistencyToken' } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/Share' } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: share (the Owner role also needs own)
+      x-cs-step-up: when the subject is a guest
+      x-cs-ctx-out: true
+      x-cs-errors: [not_found, permission_denied, resource_trashed, permission_denied/external_sharing_disabled]
+  /resources/{id}/shares/{share_id}:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - { name: share_id, in: path, required: true, schema: { $ref: '#/components/schemas/Uuid' } }
+    patch:
+      operationId: updateShare
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [role], properties: { role: { $ref: '#/components/schemas/Role' } } }
+      responses:
+        '200':
+          description: The share.
+          headers: { Cs-Consistency-Token: { $ref: '#/components/headers/ConsistencyToken' } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/Share' } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: share
+      x-cs-ctx-out: true
+      x-cs-errors: [not_found, permission_denied]
+    delete:
+      operationId: revokeShare
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '200': { $ref: '#/components/responses/ConsistencyOnly' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: share
+      x-cs-ctx-out: true
+      x-cs-errors: [not_found, permission_denied]
+  /resources/{id}/inheritance:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    put:
+      operationId: setInheritance
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [inherit], properties: { inherit: { type: boolean } } }
+      responses:
+        '200': { $ref: '#/components/responses/ResourceCtx' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: manage_inheritance
+      x-cs-ctx-out: true
+      x-cs-errors: [not_found, permission_denied, precondition_failed]
+  /resources/{id}/link-shares:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    get:
+      operationId: listLinkShares
+      summary: Bounded per resource, not paginated.
+      parameters: [ { $ref: '#/components/parameters/ConsistencyToken' } ]
+      responses:
+        '200':
+          description: Link shares.
+          content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/LinkShare' } } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: share
+      x-cs-ctx: true
+      x-cs-errors: [not_found, permission_denied]
+    post:
+      operationId: createLinkShare
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [role, audience]
+              properties:
+                role: { enum: [viewer, commenter, editor] }
+                audience: { enum: [tenant, anyone] }
+                password: { type: string }
+                expires_at: { $ref: '#/components/schemas/Timestamp' }
+      responses:
+        '201':
+          description: The link share; the token is returned only here.
+          headers: { Cs-Consistency-Token: { $ref: '#/components/headers/ConsistencyToken' } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [link_share, token, url]
+                properties:
+                  link_share: { $ref: '#/components/schemas/LinkShare' }
+                  token: { type: string }
+                  url: { type: string }
+                  consistency_token: { type: string }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: share
+      x-cs-step-up: when audience = anyone
+      x-cs-ctx-out: true
+      x-cs-errors: [not_found, permission_denied, permission_denied/link_sharing_disabled]
+  /resources/{id}/link-shares/{link_share_id}:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - { name: link_share_id, in: path, required: true, schema: { $ref: '#/components/schemas/Uuid' } }
+    delete:
+      operationId: revokeLinkShare
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '200': { $ref: '#/components/responses/ConsistencyOnly' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: share
+      x-cs-ctx-out: true
+      x-cs-errors: [not_found, permission_denied]
+  /link-shares/open:
+    post:
+      operationId: openLinkShare
+      summary: Open a link share. Public for `anyone` links; a member's access token for `tenant` links (M2 §5.2). Rate-limited per source. Returns a short-lived access token and no refresh token.
+      security: [ {}, { accessToken: [], dpopProof: [] } ]
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { type: string }
+                password: { type: string }
+      responses:
+        '200':
+          description: The resource and a link-share access token.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [resource, access_token, expires_at]
+                properties:
+                  resource: { $ref: '#/components/schemas/Resource' }
+                  access_token: { type: string }
+                  expires_at: { $ref: '#/components/schemas/Timestamp' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-errors: [not_found, unauthenticated/link_password_required, rate_limited]
+  /authz/check:
+    post:
+      operationId: authzCheck
+      summary: Check 1–50 permissions. A resource the caller cannot view is `allowed false`, never an error.
+      parameters: [ { $ref: '#/components/parameters/ConsistencyToken' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [checks]
+              properties:
+                checks: { type: array, minItems: 1, maxItems: 50, items: { $ref: '#/components/schemas/CheckItem' } }
+      responses:
+        '200':
+          description: Results in request order.
+          content: { application/json: { schema: { type: object, required: [results], properties: { results: { type: array, items: { $ref: '#/components/schemas/CheckItem' } } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: none beyond authentication
+      x-cs-ctx: true
+      x-cs-errors: []
+
+  # ---------------------------------------------------------------- M2 §8.5: directory
+  /directory/users:
+    get:
+      operationId: listDirectoryUsers
+      parameters:
+        - $ref: '#/components/parameters/Query'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/ConsistencyToken'
+      responses:
+        '200': { description: Users., content: { application/json: { schema: { $ref: '#/components/schemas/PageOfDirectoryUser' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: tenant member; guests see only people they share resources with (OQ-M2-13)
+      x-cs-ctx: true
+      x-cs-errors: []
+  /directory/groups:
+    get:
+      operationId: listDirectoryGroups
+      parameters:
+        - $ref: '#/components/parameters/Query'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/ConsistencyToken'
+      responses:
+        '200': { description: Groups., content: { application/json: { schema: { $ref: '#/components/schemas/PageOfDirectoryGroup' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: tenant member; guests get an empty page
+      x-cs-ctx: true
+      x-cs-errors: []
+
+  # ---------------------------------------------------------------- M2 §8.6: admin API
+  # Reads need admin_read (admin, auditor); writes need admin_write (admin) and step-up.
+  # A member without the permission gets permission_denied; a guest gets not_found.
+  /admin/users:
+    get:
+      operationId: adminListUsers
+      parameters:
+        - $ref: '#/components/parameters/Query'
+        - { name: kind, in: query, required: false, schema: { enum: [member, guest] } }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200': { description: Users., content: { application/json: { schema: { $ref: '#/components/schemas/PageOfAdminUser' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_read on core.tenant
+      x-cs-errors: [permission_denied, not_found]
+    post:
+      operationId: adminCreateUser
+      summary: Create a member or guest (state `invited`); a guest then gets a setup link (N7).
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [login, kind]
+              properties:
+                login: { type: string }
+                display_name: { type: string }
+                kind: { enum: [member, guest] }
+      responses:
+        '201': { description: The user., content: { application/json: { schema: { $ref: '#/components/schemas/AdminUser' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_write on core.tenant
+      x-cs-step-up: true
+      x-cs-errors: [permission_denied, not_found, conflict]
+  /admin/users/{id}:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    get:
+      operationId: adminGetUser
+      responses:
+        '200': { description: The user., content: { application/json: { schema: { $ref: '#/components/schemas/AdminUser' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_read on core.tenant
+      x-cs-errors: [permission_denied, not_found]
+    patch:
+      operationId: adminUpdateUser
+      summary: Update a user. `state disabled` calls the identity function `disable_user` (M1 rev 17).
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                display_name: { type: string }
+                state: { enum: [active, disabled] }
+                email: { type: string }
+                email_verified: { type: boolean }
+      responses:
+        '200': { description: The user., content: { application/json: { schema: { $ref: '#/components/schemas/AdminUser' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_write on core.tenant
+      x-cs-step-up: true
+      x-cs-errors: [permission_denied, not_found, precondition_failed, conflict/invalid_transition]
+  /admin/users/{id}/setup-link:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    post:
+      operationId: adminCreateSetupLink
+      summary: Issue a setup link; the token is shown once.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '201':
+          description: The setup link.
+          content: { application/json: { schema: { type: object, required: [token, expires_at], properties: { token: { type: string }, expires_at: { $ref: '#/components/schemas/Timestamp' } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_write on core.tenant
+      x-cs-step-up: true
+      x-cs-errors: [permission_denied, not_found, conflict/invalid_transition]
+  /admin/users/{id}/recovery:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    post:
+      operationId: adminStartRecovery
+      summary: Administrator-assisted recovery; the token is shown once.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '201':
+          description: The recovery link token.
+          content: { application/json: { schema: { type: object, required: [token, available_at], properties: { token: { type: string }, available_at: { $ref: '#/components/schemas/Timestamp' } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_write on core.tenant
+      x-cs-step-up: true
+      x-cs-errors: [permission_denied, not_found]
+  /admin/groups:
+    get:
+      operationId: adminListGroups
+      parameters:
+        - $ref: '#/components/parameters/Query'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200': { description: Groups., content: { application/json: { schema: { $ref: '#/components/schemas/PageOfDirectoryGroup' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_read on core.tenant
+      x-cs-errors: [permission_denied, not_found]
+    post:
+      operationId: adminCreateGroup
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string } } }
+      responses:
+        '201': { description: The group., content: { application/json: { schema: { $ref: '#/components/schemas/DirectoryGroup' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_write on core.tenant
+      x-cs-step-up: true
+      x-cs-errors: [permission_denied, not_found, conflict]
+  /admin/groups/{id}/members:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    get:
+      operationId: adminListGroupMembers
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200': { description: Members., content: { application/json: { schema: { $ref: '#/components/schemas/PageOfSubject' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_read on core.tenant
+      x-cs-errors: [permission_denied, not_found]
+  /admin/groups/{id}/members/{member_id}:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - { name: member_id, in: path, required: true, schema: { $ref: '#/components/schemas/Uuid' } }
+    put:
+      operationId: adminAddGroupMember
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [kind], properties: { kind: { enum: [user, group] } } }
+      responses:
+        '204': { $ref: '#/components/responses/NoContentCtx' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_write on core.tenant
+      x-cs-step-up: true
+      x-cs-ctx-out: true
+      x-cs-errors: [permission_denied, not_found, invalid_request/group_cycle, invalid_request/group_complexity_limit]
+    delete:
+      operationId: adminRemoveGroupMember
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '200': { $ref: '#/components/responses/ConsistencyOnly' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_write on core.tenant
+      x-cs-step-up: true
+      x-cs-ctx-out: true
+      x-cs-errors: [permission_denied, not_found]
+  /admin/roles:
+    get:
+      operationId: adminListRoles
+      responses:
+        '200':
+          description: Admin and auditor tuples on core.tenant.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [role, subject]
+                      properties:
+                        role: { enum: [admin, auditor] }
+                        subject: { $ref: '#/components/schemas/Subject' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_read on core.tenant
+      x-cs-errors: [permission_denied, not_found]
+  /admin/roles/{role}/members/{subject_id}:
+    parameters:
+      - { name: role, in: path, required: true, schema: { enum: [admin, auditor] } }
+      - { name: subject_id, in: path, required: true, schema: { $ref: '#/components/schemas/Uuid' } }
+    put:
+      operationId: adminGrantRole
+      summary: Writes an admin or auditor tuple on core.tenant in the resources domain (§4.5 fence).
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [kind], properties: { kind: { enum: [user, group] } } }
+      responses:
+        '204': { $ref: '#/components/responses/NoContentCtx' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_write on core.tenant
+      x-cs-step-up: true
+      x-cs-ctx-out: true
+      x-cs-errors: [permission_denied, not_found]
+    delete:
+      operationId: adminRevokeRole
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '200': { $ref: '#/components/responses/ConsistencyOnly' }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_write on core.tenant
+      x-cs-step-up: true
+      x-cs-ctx-out: true
+      x-cs-errors: [permission_denied, not_found, conflict]
+  /admin/policy:
+    get:
+      operationId: adminGetPolicy
+      responses:
+        '200': { description: Tenant policy., content: { application/json: { schema: { $ref: '#/components/schemas/TenantPolicy' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_read on core.tenant
+      x-cs-errors: [permission_denied, not_found]
+    patch:
+      operationId: adminUpdatePolicy
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/TenantPolicy' } } }
+      responses:
+        '200': { description: Tenant policy., content: { application/json: { schema: { $ref: '#/components/schemas/TenantPolicy' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: admin_write on core.tenant
+      x-cs-step-up: true
+      x-cs-errors: [permission_denied, not_found, invalid_request, precondition_failed]

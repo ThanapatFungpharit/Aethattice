@@ -1,8 +1,8 @@
-# M1 Contracts: Identity (FROZEN rev 16)
+# M1 Contracts: Identity (FROZEN rev 17)
 
 - Status: **frozen for M1**, revision 3 (owner approval 2026-11-24, after the M0 gate passed and QA reviewed rev 1). Changes require Team Leader approval and a changelog entry at the bottom of this file.
-- Spec: §5 (all), §3.5, §6.8, §15.4, §21.3, App. A, D, E, J.4. Errata: C8, C11, C13 (spec v2.4.2).
-- Builds on `M0-foundations.md` (rev 6).
+- Spec: §5 (all), §3.5, §6.8, §15.4, §21.3, App. A, D, E, J.4. Errata: C8, C11, C13 (spec v2.4.3).
+- Builds on `M0-foundations.md` (rev 7).
 - Rev 2 resolves QA review M1-R1 … M1-R14 (`docs/qa/M0-gate.md` §6.1). Each resolution is tagged `[R<n>]`.
 
 ## 0. Ordering issue: admin authorization before M2 (owner-approved 2026-11-24)
@@ -38,7 +38,9 @@ All tables follow App. E: tenant_id first, CAS version columns, DB-set timestamp
 
 Group cycles are rejected at write time by a closure check inside the membership transaction, under the configured depth and cardinality limits. Exceeding a limit returns a typed `invalid_request` with error `group_complexity_limit`. A partial result is never returned (§6.4). Group writes are CLI-only in M1 (§0); the code is listed in the error catalogue (§6.1) for the M2 HTTP API.
 
-Outbox events: `identity.user.created|updated|disabled`, `identity.group.membership_changed` (carries the new membership_version), `identity.session.revoked` (carries session generation), `identity.credentials.changed`. These are the revocation sources that M2's authz domain consumes (§6.6). (rev 4) Administrative actions without a revocation effect also emit `identity.tenant.created`, `identity.group.created` and `identity.setup_link.issued`, so every `cs admin` action writes an outbox event (§0).
+Outbox events: `identity.user.created|updated|disabled` (rev 17: `disabled` is written by `disable_user`, below), `identity.group.membership_changed` (carries the new membership_version), `identity.session.revoked` (carries session generation), `identity.credentials.changed`. These are the revocation sources that M2's authz domain consumes (§6.6). (rev 4) Administrative actions without a revocation effect also emit `identity.tenant.created`, `identity.group.created` and `identity.setup_link.issued`, so every `cs admin` action writes an outbox event (§0). (rev 17, M2 freeze) Completing a first-administrator setup link also emits `identity.setup_link.completed` (tenant, user, setup link), in the same identity transaction that consumes the link; it is additive and has no revocation effect. M2's control role consumes it to write the first `admin` tuple on the tenant's `core.tenant` resource (M2 §7.6.2).
+
+(rev 17, M2 freeze) **`disable_user`**: an identity-domain function that sets a user's status to `disabled` (conditional on the user's `version`) and writes `identity.user.disabled` in the same identity transaction, like every other admin action (§0). The authz projection consumes the event as a revocation source (M2 §2.1). The M2 HTTP admin API calls it for `PATCH /admin/users/{id}` with `state: disabled` (M2 §8.6), behind M2's authorization; it adds no M1 route.
 
 ## 2. Authentication protocols
 
@@ -119,7 +121,7 @@ The refresh token is set as a cookie: `__Secure-cs_rt` (not `__Host-`: that pref
 
 - **Access token:** JWS compact, `alg: EdDSA`, `typ: at+jwt`, `kid` = KMS key ID with version.
   - Claims: `iss`, `aud` (deployment API audience), `sub`, `tid`, `sid`, `sgen` (session `generation`), `amr`, `auth_time`, `iat`, `exp` (iat + 600 s, policy range 60–3600 s, §8), `jti`, plus `cnf.jkt` when DPoP-bound.
-  - `[R9]` The claim name `av` is **reserved** for the authorization version (§5.5) that M2 defines over authz epochs and membership versions. M1 tokens omit it; M2 adds it as a new claim, which is not a breaking change. Verifiers ignore unknown claims.
+  - `[R9]` The claim name `av` is **reserved** for the authorization version (§5.5). M1 tokens omit it; M2 adds it as a new claim, which is not a breaking change. Verifiers ignore unknown claims. (rev 17) M2 defines `av` as the authorization epoch pair `(global, tenant)` at issuance only; membership versions are not in the token and are enforced through the revocation feed (M2 §8.9, `OQ-M2-19`).
   - Clock skew `[R12]`: `iat` may be at most 60 s in the future; `exp` is enforced with 0 s leeway on the server and 60 s on the client's proactive refresh.
   - Verifiers accept only EdDSA and only known `kid`s. `alg: none`, HS*, and `jwk`/`jku`/`x5u` headers are all rejected.
 - **DPoP (RFC 9449):** mandatory for third-party OAuth clients (M5) and optional for first-party clients (policy). Proofs are checked for `htm`, `htu`, `iat` within ±60 s, `jti` replay, `ath`, and key thumbprint against `cnf.jkt`.
@@ -368,3 +370,4 @@ These ranges were not in the spec. The owner approved them on 2026-11-24 togethe
 - 2026-11-26 rev 15 addendum (TL, e2e decoder audit): `me/sessions` `last_seen_at` and `user_agent` are nullable.
 - 2026-11-26 rev 16 (TL, backend proposals): how rev 15 replay is implemented (re-signing sealed claims, tombstoning expired payloads, principals for pre-authentication starts).
 - 2026-11-26 rev 16 addendum (TL, backend P4): a logout with the same `Idempotency-Key` replays its `204` after the session is revoked; no other route is exempt from the rev 14 order.
+- 2026-12-17 rev 17 (M2 freeze; owner decision `OQ-M2-19` 2026-12-16; `disable_user` and the setup-link event were M2 TL review items, M2 §8.6, §7.6.2): `av` is the authorization epoch pair only, not membership versions (§3); new identity function `disable_user`, writing `identity.user.disabled` (§1); new additive event `identity.setup_link.completed` (§1). Builds on M0 contract rev 7 and spec v2.4.3. The M1 HTTP surface is now in `docs/contracts/openapi/m2.yaml` together with M2's.

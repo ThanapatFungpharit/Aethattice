@@ -17,6 +17,10 @@ Approved by the project owner on 2026-11-19. Applied to `Cloud_System_Workspace_
 | C11 | App. C rule C4 said reusing an idempotency key with a different digest "is conflict", while D.2 defines `idempotency_mismatch` (422) for exactly this case (QA OQ-2) | `idempotency_mismatch` (422, not retryable) is canonical. "Conflict" in rule C4 was plain English, not the `conflict` code. | App. C rule C4 |
 | C12 | §13.1.1 requires `cursor_expired` and `client_upgrade_required`, which were missing from D.2 (QA OQ-3) | Added to D.2: `cursor_expired` 410, not retryable (full resync); `client_upgrade_required` 426, not retryable (body carries the minimum compatible version). | D.2 |
 | C13 | §1.4 requires every policy to have a safe range, but most policies give only a default (QA OQ-6) | The ranges below are normative. Policies added later without a spec range get their range recorded here when their milestone contract is frozen. | §1.4 |
+| C14 | §18.3 and §19.3 key folder entries as (parent HASH, bucket ASC, sort key ASC, entry ID). In the YugabyteDB layout every row with the same hash columns lands in one tablet, so all buckets of a hot folder stay in one tablet and bucketing does not spread writes (R7, M2 contract `N1`) | Folder entries and their sort-order indexes are keyed ((tenant ID, parent, bucket) HASH, sort key ASC, entry ID ASC). Listing semantics are unchanged; a page reads up to min(B, tablet count) tablets. Placement checked on the dev cluster and a three-node test cluster (`docs/design/M2-N1-tablet-placement.md`, TL sign-off 2026-12-16) | §18.3, §19.3 (key, partitioning, secondary indexes) |
+| C15 | App. E names journal shard counters as the only counters and §18.3 forbids tables keyed by tenant alone, but §6.6 requires a single authoritative revocation sequence per tenant and per-tenant epochs, and bounded folder sizes need a counter (M2 contract `N2`, `N6`) | Written exemption: the per-tenant revocation sequence counter and the revocation feed partition counters (written only by the revocation projection, never on a user write path), the folder size estimate split over sub-rows, and the per-tenant authorization epoch rows (written only on a tenant restore, read through caches). Only the revocation sequence counter and the epoch rows are keyed by tenant alone | §18.3, App. E |
+| C16 | §19.3 says a listing whose caller loses view permission on the folder returns `permission_denied`, but App. D.3 (existence hiding) says a caller without view permission gets `not_found` (M2 contract `OQ-M2-15`) | `not_found` wins, as App. D.3 says. Cross-tenant cursors and contexts were already `not_found` | §19.3 |
+| C17 | App. E says the only counters are the journal shard counters (and, by C15, the revocation and folder-size counters), but App. E's own outbox and §18.4 need a contiguous sequence per outbox partition, which M0 allocates from a counter row per (tenant, partition) under a row lock (`outbox_counters`); database sequences are forbidden and not gap-free (M2 TL freeze check) | The outbox partition sequence counters are on App. E's list of allowed counters. They are hashed on (tenant, partition), so not keyed by tenant alone, and §18.3 is unaffected | App. E |
 
 ## C11–C13 approval
 
@@ -48,6 +52,48 @@ Approved by the project owner on 2026-11-24 (M0 gate follow-up, owner form). C11
 | Sign-in rate limit per source (IPv4 /32, IPv6 /64) | 30 / min | 5–1000 / min | M1 contract rev 11 (owner 2026-11-26) |
 | Sign-in rate limit per account | 10 / min | 3–100 / min | M1 contract rev 11 (owner 2026-11-26) |
 | Sign-in rate limit per tenant | 600 / min | 60–100,000 / min | M1 contract rev 11 (owner 2026-11-26) |
+
+## C14–C17 approval
+
+Approved by the project owner on 2026-12-16 (C14 `N1`, C15 `N2`, C16 `OQ-M2-15`) and 2026-12-17 (C15 extended by `N6`), as owner points of the M2 contract (`docs/contracts/M2-resources-authz.md` §15). C14–C16 are applied to the spec, which is now v2.4.3.
+
+C17 was approved by the project owner on 2026-12-17, from the TL's check of the M2 freeze commit, and is applied to the spec in v2.4.3 before that version reaches `main`, so the version number does not change.
+
+### C13 policy rows added at the M2 freeze (provisional)
+
+Owner decision `N8` (2026-12-17): these M2 policies are frozen with provisional defaults and safe ranges. They are normative from the M2 freeze. The M2 gate confirms or changes each one by erratum after measurement on the dev host. Revocation staleness S and the group limits are already in the table above and are not repeated. Fixed format constants (feed partitions P, outbox activity shards A, journal shards J, `folder_entries` presplit tablet count) are not policies and are not listed (M2 contract §11).
+
+| Policy | Default | Safe range | Source of default |
+|---|---|---|---|
+| Heartbeat interval h | 250 ms | 100–500 ms, and h + p ≤ 500 ms | M2 contract §2.3, §11 (provisional, N8) |
+| Consumer poll interval q | 100 ms | 50–500 ms | M2 contract §11 (provisional, N8) |
+| Tenant sampling interval H / projection lag bound L_p | 100 ms / S/2 | H + L_p ≤ S − q | M2 contract §2.5, §11 (provisional, N8) |
+| Heartbeat publish budget p | 200 ms | 50–500 ms, with the §2.3 inequalities | M2 contract §2.3, §11 (provisional, N8) |
+| Takeover jitter margin m | 100 ms | 50–500 ms | M2 contract §11 (provisional, N8) |
+| Takeover start budget c | 100 ms | 50–500 ms, with the §2.3 inequalities | M2 contract §2.3, §11 (provisional, N8) |
+| Sequencer takeover delay T_t | h + p + q + m | derived; `check-config` enforces T_t ≥ h + p + q + m and 3q + T_t + c + p < S | M2 contract §2.3 (provisional, N8) |
+| Write deadline D_w | min(1 s, S/2) | 100 ms to below S | M2 contract §4.5, §11 (provisional, N8) |
+| Folder size sub-rows K | 16 | 4–64 | M2 contract §11 (provisional, N8) |
+| Folder bucketing threshold (size) | 100,000 entries | 10,000–1,000,000 | §19.3 default; range M2 contract §11 (provisional, N8) |
+| Write-rate bucketing threshold / window | 1,000 inserts/s / 10 s | 100–10,000 inserts/s / 5–60 s | M2 contract §11 (provisional, N8) |
+| Bucket count B_new | next power of two ≥ 4 × tablet count, capped at 64 | 2–64 | M2 contract §1.3, §11 (TL pick 2026-12-16; provisional, N8) |
+| Listing page size | 100 | 1–1000 | M2 contract §11 (provisional, N8) |
+| Listing scan budget per page | 1,000 entries | 100–10,000 | M2 contract §11 (provisional, N8) |
+| Listing cursor lifetime | 1 h | 5 min–24 h | M2 contract §11 (provisional, N8) |
+| Listing-cursor key rotation period | 30 d | 1–365 d | M2 contract §6, §11 (provisional, N8) |
+| Rate limit: writes (per caller / per tenant) | 600 / min; 6,000 / min | 60–6,000 / min; 600–60,000 / min | M2 contract §11 (provisional, N8) |
+| Rate limit: listings (per caller / per tenant) | 1,200 / min; 12,000 / min | 120–12,000 / min; 1,200–120,000 / min | M2 contract §11 (provisional, N8) |
+| Rate limit: link open per source | 30 / min | 5–1,000 / min | M2 contract §11 (provisional, N8) |
+| Consistency-context and snapshot-handle lifetime | 10 min | 1–60 min | M2 contract §3, §11 (provisional, N8) |
+| Consistency-context inline limit | 2 KiB | 512 B–4 KiB | M2 contract §3.1, §11 (provisional, N8) |
+| Projection wait budget | 1 s | 100 ms–S | M2 contract §11 (provisional, N8) |
+| Link-share access-token lifetime | 15 min | 1–60 min | M2 contract §5.2, §11 (provisional, N8) |
+| Link password attempts (per link and per source) | 10 per 15 min | 3–100 per 15 min | M2 contract §5.2, §11 (provisional, N8) |
+| Share and link expiry reconciler period | 1 s | 1 s–S | M2 contract §11 (provisional, N8) |
+| Projection reconciler full pass | 24 h | 1–168 h | M2 contract §2.7, §11 (provisional, N8) |
+| Revocation record retention | 24 h and at least the recovery window | 24 h–30 d | M2 contract §11 (provisional, N8) |
+| Trash retention | 30 d | 1–365 d | §4.4 default; range M2 contract §11 (provisional, N8) |
+| External sharing / link sharing (tenant) | per tenant | `allow`, `deny` (`require_admin_approval` in M4) | M2 contract §11 (provisional, N8) |
 
 ## Process for future errata
 

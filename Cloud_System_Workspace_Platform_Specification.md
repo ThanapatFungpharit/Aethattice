@@ -1,6 +1,6 @@
 # Cloud System — Workspace Platform Specification
 
-- Version: 2.4.2 (v2.4 plus approved errata C1–C13, recorded in docs/SPEC_ERRATA.md)
+- Version: 2.4.3 (v2.4 plus approved errata C1–C17, recorded in docs/SPEC_ERRATA.md)
 - Status: Normative architecture specification and source of truth for implementation
 - Part 1 of 4: sections 1–9 (platform, resources, identity, authorization, applications, data, integration).
 - Part 2: sections 10–16 (collaboration, events, search, sync, UI, security, reference applications).
@@ -1445,9 +1445,9 @@ app_<id>      per-application relational data    Isolated application workload c
 
 ### 18.3 Distribution
 
-- Primary keys are hash-distributed on random, high-cardinality IDs. No table is keyed by tenant alone.
+- Primary keys are hash-distributed on random, high-cardinality IDs. No table is keyed by tenant alone, except the per-tenant revocation sequence counter (section 6.6) and the per-tenant authorization epoch rows, which are written off the user write path and read through caches (erratum C15).
 - Rows of one resource (resource, versions, manifests, upload sessions) share the resource ID as leading hash key; chunks, seals and extents share the chunk ID.
-- Folder entries are keyed by (parent HASH, bucket ASC, sort key ASC, entry ID) (section 19.3).
+- Folder entries are keyed by ((tenant ID, parent, bucket) HASH, sort key ASC, entry ID ASC) (section 19.3), so each bucket of a large folder can sit on its own tablet (erratum C14).
 - Hot tables are pre-split, automatic tablet splitting is enabled, and load tests must show balanced tablet leaders before release.
 
 ### 18.4 Cross-domain workflows (sagas)
@@ -1517,9 +1517,9 @@ Build
 
 ### 19.3 Folder listings and pagination
 
-- Folder entries: (parent HASH, bucket ASC, sort key ASC, entry ID). Below the bucketing threshold (policy, default 100,000 entries) bucket = 0; above it, bucket = hash(entry ID) mod B, and listings merge B sorted streams. Re-bucketing is online.
+- Folder entries: ((tenant ID, parent, bucket) HASH, sort key ASC, entry ID ASC) (erratum C14). Below the bucketing threshold (policy, default 100,000 entries) bucket = 0; above it, bucket = hash(entry ID) mod B, and listings merge B sorted streams. Re-bucketing is online.
 - Cursors are opaque and HMAC-protected: (folder ID, sort order, last sort key, last entry ID, filters, optional snapshot ID, authorization snapshot handle, schema version, expiry). They contain no bucket layout, so re-bucketing never invalidates them.
-- Large folders are partitioned by (parent hash, bucket, sort key, entry ID). Writes distribute across buckets; listings merge bounded sorted streams. Parent metadata is not a single high-contention counter. Bulk moves and imports are chunked, resumable operations with explicit pivots and per-batch progress.
+- Large folders are partitioned by ((tenant ID, parent, bucket) hash, sort key, entry ID). Writes distribute across buckets; listings merge bounded sorted streams. Parent metadata is not a single high-contention counter. Bulk moves and imports are chunked, resumable operations with explicit pivots and per-batch progress.
 - Live listing guarantees are intentionally interval-based, not snapshot-isolated. A caller needing an exact repeatable listing must create a snapshot listing (19.2). Pagination never promises a stable global snapshot unless a snapshot ID is present.
 
 **Live listings**
@@ -1535,7 +1535,7 @@ Build
 - The folder itself:
   - the listing is keyed by folder ID, so renaming or moving the folder does not affect it;
   - if the folder is trashed or deleted, the next page returns resource_trashed or not_found;
-  - if the caller loses view permission on it, the next page returns permission_denied (appendix D).
+  - if the caller loses view permission on it, the next page returns not_found, because a caller without view permission gets not_found (appendix D.3, erratum C16).
 
 **Snapshot listings**
 
@@ -1545,7 +1545,7 @@ Build
 
 **Other**
 
-- Other sort orders (modification time, size, type) use secondary indexes (parent HASH, bucket, sort key, entry ID) with the same cursor rules.
+- Other sort orders (modification time, size, type) use secondary indexes ((tenant ID, parent, bucket) HASH, sort key, entry ID) with the same cursor rules (erratum C14).
 - Every listing result is filtered by permission (section 6.3).
 
 ## 20. Cluster Management, Fencing and Time
@@ -2111,7 +2111,7 @@ outcome_unknown            504   yes        a write may have committed; retry wi
 
 These conventions apply to every core domain and every application database.
 
-- Identifiers: UUIDv7 stored as uuid. Tenant-scoped tables have tenant_id as the first primary-key column. No database sequences for identifiers (journal shard counters, section 19.1, are the only counters).
+- Identifiers: UUIDv7 stored as uuid. Tenant-scoped tables have tenant_id as the first primary-key column. No database sequences for identifiers. The only counters are the journal shard counters (section 19.1), by erratum C17 the outbox partition sequence counters (one row per tenant and outbox partition, hashed on both, locked by the appending transaction so each partition's sequence is contiguous, section 18.4), and, by erratum C15, the per-tenant revocation sequence counter and the revocation feed partition counters (section 6.6), which are written only by the revocation projection, never on a user write path, and the folder size estimate, which is split over sub-rows so one insert updates one random sub-row (section 19.3). The per-tenant revocation sequence counter and the per-tenant authorization epoch rows are keyed by tenant alone (section 18.3, erratum C15).
 - Sharding: HASH on the leading key columns by default; range sharding only for ordered scans that need it (listings, journals), always prefixed by a hash-sharded column to avoid hotspots.
 - Concurrency: every mutable row has a version column (bigint) or a state column used for compare-and-set. Updates are conditional on the expected value.
 - Time: timestamps are timestamptz set by the database (now() inside the transaction). Application-supplied times are stored separately and labelled as such.
@@ -2476,4 +2476,4 @@ A release is published only when this suite passes.
 - Revoked or deleted data may remain in user-controlled exports or unmanaged copies. The platform guarantees revocation of future server access and managed-client reconciliation, not remote erasure of plaintext already copied outside platform control.
 
 ---
-*End of Cloud System Workspace Platform Specification v2.4.2.*
+*End of Cloud System Workspace Platform Specification v2.4.3.*
