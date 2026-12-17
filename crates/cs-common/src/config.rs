@@ -489,7 +489,7 @@ pub const POLICY_TABLE: &[PolicySpec] = &[
         min: 50,
         max: 1_000,
         unit: "milliseconds",
-        source: "M2 contract §2.5, §11 H: default 100 ms; range 50 ms–1 s per owner decision D1 (2026-12-17, TL ruling), pending the C13 erratum row; check-config also enforces H + L_p <= S - q",
+        source: "M2 contract §2.5, §11 H: default 100 ms; range 50 ms–1 s per owner decision D1 (2026-12-17, TL ruling), erratum C13 row (M2 contract rev 10); check-config also enforces H + L_p <= S - q",
     },
     PolicySpec {
         key: "projection_lag_bound_ms",
@@ -497,7 +497,7 @@ pub const POLICY_TABLE: &[PolicySpec] = &[
         min: 200,
         max: 29_000,
         unit: "milliseconds",
-        source: "M2 contract §2.5, §11 L_p: default S/2 when unset; range 200 ms–29 s per owner decision D1 (2026-12-17, TL ruling), pending the C13 erratum row; check-config also enforces H + L_p <= S - q",
+        source: "M2 contract §2.5, §11 L_p: default S/2 when unset; range 200 ms–29 s per owner decision D1 (2026-12-17, TL ruling), erratum C13 row (M2 contract rev 10); check-config also enforces H + L_p <= S - q",
     },
     PolicySpec {
         key: "takeover_delay_ms",
@@ -505,7 +505,7 @@ pub const POLICY_TABLE: &[PolicySpec] = &[
         min: 250,
         max: 29_000,
         unit: "milliseconds",
-        source: "M2 contract §2.3, §11 T_t: default h + p + q + m when unset; range 250 ms–29 s per owner decision D1 (2026-12-17, TL ruling), pending the C13 erratum row; check-config also enforces T_t >= h + p + q + m and 3q + T_t + c + p < S",
+        source: "M2 contract §2.3, §11 T_t: default h + p + q + m when unset; range 250 ms–29 s per owner decision D1 (2026-12-17, TL ruling), erratum C13 row (M2 contract rev 10); check-config also enforces T_t >= h + p + q + m and 3q + T_t + c + p < S",
     },
 ];
 

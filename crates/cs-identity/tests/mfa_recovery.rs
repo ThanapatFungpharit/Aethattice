@@ -26,7 +26,9 @@ use cs_identity::admin::{IdentityAdmin, NewUser, UserKind};
 use cs_identity::auth::AuthService;
 use cs_identity::keys::OpaqueKeys;
 use cs_identity::notify::Notifier;
-use cs_identity::ratelimit::{Backend, Dimension, Key, RateLimiter, RateLimits};
+use cs_identity::ratelimit::{
+    Backend, Dimension, Key, RateLimiter, RateLimits, UnixMsClock, WINDOW_SECS,
+};
 use cs_identity::session::SessionPolicy;
 use cs_identity_wire::{CONTEXT, KsfParams, Suite, client_identifier};
 use cs_kms::{Kms, LocalSoftwareKms};
@@ -1651,13 +1653,34 @@ async fn rate_limits_thresholds_identical_for_unknown_accounts() {
     let Some(e) = env().await else { return };
     let t = alice(&e, "pw").await;
     let ts = t.as_uuid().to_string();
+    // Every limiter below counts in one fixed 60 s window: the middle of the current one. On the
+    // wall clock a run of requests can cross a window boundary, which resets the counters and
+    // turns the expected 429 into a 200. Window resets are covered by the unit tests in
+    // `ratelimit.rs`. The Valkey keys carry this window, so pinning it near now keeps them
+    // inside their real expiry.
+    let pinned_window_middle_ms = {
+        let window_ms = WINDOW_SECS * 1000;
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        now_ms.div_euclid(window_ms) * window_ms + window_ms / 2
+    };
+    let pinned_clock: UnixMsClock = Arc::new(move || pinned_window_middle_ms);
+    let pinned = |limiter: RateLimiter| limiter.with_clock(pinned_clock.clone());
     let limits = RateLimits {
         source: 1000,
         account: 3,
         tenant: 100_000,
         node_count: 1,
     };
-    let e = e.with(SessionPolicy::default(), RateLimiter::local_only(limits));
+    let e = e.with(
+        SessionPolicy::default(),
+        pinned(RateLimiter::local_only(limits)),
+    );
     let start = |login: &str| {
         let c = ClientLogin::<Suite>::start(&mut rand_core_06::OsRng, b"pw").unwrap();
         json!({"tenant": ts, "login": login, "credential_request": b64(&c.message.serialize())})
@@ -1706,7 +1729,10 @@ async fn rate_limits_thresholds_identical_for_unknown_accounts() {
         tenant: 100_000,
         node_count: 1,
     };
-    let e = e.with(SessionPolicy::default(), RateLimiter::local_only(src));
+    let e = e.with(
+        SessionPolicy::default(),
+        pinned(RateLimiter::local_only(src)),
+    );
     for i in 0..5 {
         let (s, _, _) = e
             .post(
@@ -1744,8 +1770,8 @@ async fn rate_limits_thresholds_identical_for_unknown_accounts() {
         )]
     };
     if let Ok(url) = std::env::var("CS_TEST_VALKEY_URL") {
-        let a = RateLimiter::new(lim, Some(&url)).unwrap();
-        let b = RateLimiter::new(lim, Some(&url)).unwrap();
+        let a = pinned(RateLimiter::new(lim, Some(&url)).unwrap());
+        let b = pinned(RateLimiter::new(lim, Some(&url)).unwrap());
         let k = key("x");
         assert_eq!(a.check(&k).await.unwrap(), Backend::Valkey);
         assert_eq!(b.check(&k).await.unwrap(), Backend::Valkey);
@@ -1756,7 +1782,7 @@ async fn rate_limits_thresholds_identical_for_unknown_accounts() {
             "the limit is shared between nodes"
         );
     }
-    let down = RateLimiter::new(lim, Some("redis://127.0.0.1:1")).unwrap();
+    let down = pinned(RateLimiter::new(lim, Some("redis://127.0.0.1:1")).unwrap());
     let k = key("y");
     assert_eq!(down.check(&k).await.unwrap(), Backend::Local);
     assert_eq!(down.check(&k).await.unwrap(), Backend::Local);
