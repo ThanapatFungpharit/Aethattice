@@ -2287,9 +2287,165 @@ async fn setup_link_completion_writes_one_completed_event() {
     e.cleanup().await;
 }
 
-/// M1 contract §1 rev 17: a disabled user can no longer sign in.
+/// Count of `identity.session.revoked` events for one user with one reason (payloads are
+/// canonical CBOR, so they are decoded here).
+async fn session_revoked_events(e: &Env, user: uuid::Uuid, reason: &'static str) -> usize {
+    let payloads: Vec<Vec<u8>> = e
+        .pool()
+        .read_snapshot(|tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "SELECT payload FROM outbox WHERE event_type = 'identity.session.revoked'",
+                )
+                .fetch_all(tx.conn())
+                .await?)
+            })
+        })
+        .await
+        .unwrap();
+    #[derive(serde::Deserialize)]
+    struct SessionRevokedPayload {
+        user_id: cs_common::id::UserId,
+        reason: String,
+    }
+    payloads
+        .iter()
+        .map(|payload| {
+            cs_crypto::cbor::from_canonical::<SessionRevokedPayload>(payload, 65536).unwrap()
+        })
+        .filter(|event| event.user_id.as_uuid() == &user && event.reason == reason)
+        .count()
+}
+
+/// The user ID behind a login, read straight from the identity domain.
+async fn user_id_for_login(e: &Env, login_name: &'static str) -> uuid::Uuid {
+    e.pool()
+        .read_snapshot(move |tx| {
+            Box::pin(async move {
+                Ok(
+                    sqlx::query_scalar("SELECT user_id FROM users WHERE login = $1")
+                        .bind(login_name)
+                        .fetch_one(tx.conn())
+                        .await?,
+                )
+            })
+        })
+        .await
+        .unwrap()
+}
+
+/// M1 contract §1 rev 17 with owner decision D2 (2026-12-17): a disabled user can no longer
+/// sign in, and refresh of a session opened before the disable is refused.
 #[tokio::test]
-async fn disabled_user_cannot_sign_in() {
+async fn disabled_user_cannot_sign_in_or_refresh() {
+    let Some(e) = env().await else { return };
+    let ten = e.admin.create_tenant("Acme").await.unwrap().tenant_id;
+    let grant = invited(&e, ten, "alice@acme.test").await;
+    assert_eq!(
+        register(&e, ten, &grant, "alice@acme.test", "pw").await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, refresh_token_before_disable, _) =
+        login(&e, ten, "alice@acme.test", "pw").await.unwrap();
+    let alice_user_id = user_id_for_login(&e, "alice@acme.test").await;
+    let alice = cs_common::id::UserId::from_uuid(alice_user_id).unwrap();
+    let disabled = e.admin.disable_user(ten, alice, None).await.unwrap();
+    assert!(disabled.changed);
+    assert!(login(&e, ten, "alice@acme.test", "pw").await.is_err());
+    let (status, _, _) = e
+        .refresh(&refresh_token_before_disable, Some("refresh-after-disable"))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "refresh after disable");
+    e.cleanup().await;
+}
+
+/// Owner decision D2 (2026-12-17): disable_user revokes every active session of the user in the
+/// same transaction and writes one `identity.session.revoked` per session. A repeat disable
+/// revokes nothing more. Another user's session is untouched.
+#[tokio::test]
+async fn disable_revokes_every_session_and_writes_one_session_revoked_per_session() {
+    let Some(e) = env().await else { return };
+    let ten = e.admin.create_tenant("Acme").await.unwrap().tenant_id;
+    for login_name in ["alice@acme.test", "bob@acme.test"] {
+        let grant = invited(&e, ten, login_name).await;
+        assert_eq!(
+            register(&e, ten, &grant, login_name, "pw").await,
+            StatusCode::NO_CONTENT
+        );
+    }
+    let mut alice_refresh_tokens = Vec::new();
+    for _ in 0..3 {
+        let (_, refresh_token, _) = login(&e, ten, "alice@acme.test", "pw").await.unwrap();
+        alice_refresh_tokens.push(refresh_token);
+    }
+    let (_, bob_refresh_token, _) = login(&e, ten, "bob@acme.test", "pw").await.unwrap();
+    let alice_user_id = user_id_for_login(&e, "alice@acme.test").await;
+    let alice = cs_common::id::UserId::from_uuid(alice_user_id).unwrap();
+
+    let disabled = e.admin.disable_user(ten, alice, None).await.unwrap();
+    assert!(disabled.changed);
+    assert_eq!(disabled.revoked_sessions, 3);
+    assert_eq!(
+        session_revoked_events(&e, alice_user_id, "user_disabled").await,
+        3
+    );
+    let active_alice_sessions: i64 = e
+        .pool()
+        .read_snapshot(move |tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "SELECT count(*) FROM sessions WHERE user_id = $1 AND state = 'active'",
+                )
+                .bind(alice_user_id)
+                .fetch_one(tx.conn())
+                .await?)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(active_alice_sessions, 0);
+    let live_alice_refresh_tokens: i64 = e
+        .pool()
+        .read_snapshot(move |tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "SELECT count(*) FROM refresh_tokens r JOIN sessions s \
+                       ON s.tenant_id = r.tenant_id AND s.session_id = r.session_id \
+                     WHERE s.user_id = $1 AND r.state <> 'revoked'",
+                )
+                .bind(alice_user_id)
+                .fetch_one(tx.conn())
+                .await?)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(live_alice_refresh_tokens, 0, "every refresh family revoked");
+    for (index, refresh_token) in alice_refresh_tokens.iter().enumerate() {
+        let (status, _, _) = e
+            .refresh(refresh_token, Some(&format!("alice-after-disable-{index}")))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // A repeat disable writes nothing more.
+    let repeat = e.admin.disable_user(ten, alice, None).await.unwrap();
+    assert!(!repeat.changed);
+    assert_eq!(repeat.revoked_sessions, 0);
+    assert_eq!(
+        session_revoked_events(&e, alice_user_id, "user_disabled").await,
+        3
+    );
+
+    // Bob's session is not touched.
+    let (status, _, _) = e.refresh(&bob_refresh_token, Some("bob-refresh")).await;
+    assert_eq!(status, StatusCode::OK);
+    e.cleanup().await;
+}
+
+/// Owner decision D2 (2026-12-17): refresh refuses a session whose tenant is not `active`.
+#[tokio::test]
+async fn refresh_is_refused_when_the_tenant_is_not_active() {
     let Some(e) = env().await else { return };
     let ten = e.admin.create_tenant("Acme").await.unwrap().tenant_id;
     let grant = invited(&e, ten, "alice@acme.test").await;
@@ -2298,26 +2454,20 @@ async fn disabled_user_cannot_sign_in() {
         StatusCode::NO_CONTENT
     );
     let (_, refresh_token, _) = login(&e, ten, "alice@acme.test", "pw").await.unwrap();
-    let alice_user_id: uuid::Uuid = e
-        .pool()
-        .read_snapshot(|tx| {
+    // No M1 operation suspends a tenant yet, so the test sets the state directly.
+    e.pool()
+        .transaction(move |tx| {
             Box::pin(async move {
-                Ok(
-                    sqlx::query_scalar("SELECT user_id FROM users WHERE login = 'alice@acme.test'")
-                        .fetch_one(tx.conn())
-                        .await?,
-                )
+                sqlx::query("UPDATE tenants SET state = 'suspended' WHERE tenant_id = $1")
+                    .bind(ten.as_uuid())
+                    .execute(tx.conn())
+                    .await?;
+                Ok(())
             })
         })
         .await
         .unwrap();
-    let alice = cs_common::id::UserId::from_uuid(alice_user_id).unwrap();
-    let disabled = e.admin.disable_user(ten, alice, None).await.unwrap();
-    assert!(disabled.changed);
-    assert!(login(&e, ten, "alice@acme.test", "pw").await.is_err());
-    // Refresh of the session opened before the disable is not checked here: M1 refresh does not
-    // read the user's status and the contract (M1 §1 rev 17) leaves sessions to M2's revocation
-    // path, so the behaviour is waiting on the TL (PR note) rather than fixed by this test.
-    let _ = refresh_token;
+    let (status, _, _) = e.refresh(&refresh_token, Some("refresh-suspended")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     e.cleanup().await;
 }

@@ -539,6 +539,7 @@ async fn admin_run(
             println!("status=disabled");
             println!("version={}", disabled.version);
             println!("changed={}", disabled.changed);
+            println!("revoked_sessions={}", disabled.revoked_sessions);
         }
         AdminCmd::Recovery(RecoveryCmd::Start { tenant, user }) => {
             let link = a.start_recovery(tenant, user).await.map_err(err)?;

@@ -411,6 +411,8 @@ async fn admin_cli_manages_tenants_users_groups_and_setup_links() {
     assert_eq!(kv(&out, "status"), "disabled");
     assert_eq!(kv(&out, "version"), "2");
     assert_eq!(kv(&out, "changed"), "true");
+    // The user never signed in, so there was no session to end.
+    assert_eq!(kv(&out, "revoked_sessions"), "0");
     let (code, out, err) = admin(&["user", "disable", "--tenant", &tenant, "--user", &user]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(kv(&out, "changed"), "false");

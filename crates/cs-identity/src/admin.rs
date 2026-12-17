@@ -16,10 +16,11 @@
 //!   group_complexity_limit`. Nothing is written on rejection.
 
 use crate::login::normalize_login;
+use crate::session;
 use crate::token::{self, TokenHash};
 use cs_common::config::{Policy, PolicyKey};
 use cs_common::error::{Error, ErrorCode, FieldError};
-use cs_common::id::{GroupId, TenantId, UserId};
+use cs_common::id::{GroupId, SessionId, TenantId, UserId};
 use cs_common::secret::Secret;
 use cs_common::vector::DomainId;
 use cs_db::outbox::{NewEvent, Outbox, OutboxPosition};
@@ -199,6 +200,8 @@ pub struct UserDisabled {
     pub version: i64,
     /// False when the user was already disabled (no write, no event).
     pub changed: bool,
+    /// Active sessions the disable revoked (one `identity.session.revoked` each).
+    pub revoked_sessions: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1025,8 +1028,12 @@ impl IdentityAdmin {
     /// on the user's `version`, and write `identity.user.disabled` in the same identity
     /// transaction. With `expected_version`, a mismatch is `precondition_failed`; without it the
     /// version read under the row lock is the condition. The authz projection consumes the event
-    /// as a revocation source (M2 contract §2.1); sign-in and refresh already refuse a user who is
-    /// not `active`. Disabling a user who is already disabled changes nothing and writes no event.
+    /// as a revocation source (M2 contract §2.1). In the same transaction every active session
+    /// of the user is revoked (generation bump, refresh family revoked, one
+    /// `identity.session.revoked` each, reason `user_disabled`; owner decision D2, 2026-12-17,
+    /// pending M1 rev 18). Sign-in refuses a user who is not `active`, and refresh refuses a
+    /// user or tenant that is not `active` ([`crate::session::refresh_in_tx`]). Disabling a user
+    /// who is already disabled changes nothing and writes no event.
     pub async fn disable_user(
         &self,
         tenant: TenantId,
@@ -1061,6 +1068,7 @@ impl IdentityAdmin {
                             previous_status,
                             version: current_version,
                             changed: false,
+                            revoked_sessions: 0,
                         });
                     }
                     let new_version: Option<i64> = sqlx::query_scalar(
@@ -1094,12 +1102,32 @@ impl IdentityAdmin {
                         },
                     )
                     .await?;
+                    // Every active session and refresh family of the user ends with the disable
+                    // (owner decision D2), as recovery completion does for a new password.
+                    let active_session_ids: Vec<Uuid> = sqlx::query_scalar(
+                        "SELECT session_id FROM sessions \
+                         WHERE tenant_id = $1 AND user_id = $2 AND state = 'active'",
+                    )
+                    .bind(tenant.as_uuid())
+                    .bind(user.as_uuid())
+                    .fetch_all(tx.conn())
+                    .await?;
+                    let mut revoked_sessions = 0;
+                    for session_uuid in active_session_ids {
+                        let session_id = SessionId::from_uuid(session_uuid)
+                            .map_err(|e| DbError::Invalid(e.to_string()))?;
+                        if session::revoke_session(tx, tenant, session_id, "user_disabled").await?
+                        {
+                            revoked_sessions += 1;
+                        }
+                    }
                     Ok(UserDisabled {
                         tenant_id: tenant,
                         user_id: user,
                         previous_status,
                         version: new_version,
                         changed: true,
+                        revoked_sessions,
                     })
                 })
             })

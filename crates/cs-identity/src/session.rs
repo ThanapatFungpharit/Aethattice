@@ -13,7 +13,9 @@
 //! - any other presentation of a `rotated` token is reuse: the session is revoked (generation
 //!   bump), every token of the family is revoked and `identity.session.revoked` is written;
 //! - concurrent presentations serialize on the token row lock (`FOR UPDATE`); the losers see
-//!   `rotated` and are reuse unless they carry the winner's key.
+//!   `rotated` and are reuse unless they carry the winner's key;
+//! - a session whose user or tenant is not `active` is refused like an unknown token (owner
+//!   decision D2, 2026-12-17).
 
 use crate::jws::AccessClaims;
 use crate::token::{self, IssuedToken, TokenHash};
@@ -314,6 +316,22 @@ pub async fn refresh_in_tx(
     let (s_state, uid, generation, amr, auth_time, live, now, max_age, scope) = s;
     let user = UserId::from_uuid(uid).map_err(|e| DbError::Invalid(e.to_string()))?;
     if s_state != "active" || state == "revoked" {
+        return Ok(RefreshOutcome::Invalid);
+    }
+    // A user or tenant that is not `active` gets no new tokens (owner decision D2, 2026-12-17,
+    // pending M1 rev 18): the refusal is the same `unauthenticated` reply as any other.
+    let account_states: Option<(String, String)> = sqlx::query_as(
+        "SELECT u.status, t.state FROM users u JOIN tenants t ON t.tenant_id = u.tenant_id \
+         WHERE u.tenant_id = $1 AND u.user_id = $2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(uid)
+    .fetch_optional(tx.conn())
+    .await?;
+    let account_is_active = account_states.is_some_and(|(user_status, tenant_state)| {
+        user_status == "active" && tenant_state == "active"
+    });
+    if !account_is_active {
         return Ok(RefreshOutcome::Invalid);
     }
     if !live {
