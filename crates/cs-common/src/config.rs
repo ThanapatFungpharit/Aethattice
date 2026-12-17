@@ -89,7 +89,7 @@ pub struct PolicySpec {
     pub source: &'static str,
 }
 
-/// Every policy value known in M0.
+/// Every policy value known (M0, M1, and M2 from the M2 contract §11).
 pub const POLICY_TABLE: &[PolicySpec] = &[
     PolicySpec {
         key: "idempotency_retention_hours",
@@ -250,6 +250,238 @@ pub const POLICY_TABLE: &[PolicySpec] = &[
         max: 100_000,
         unit: "requests/60 s",
         source: "M1 contract §5, rev 11 (provisional range, owner to record in C13)",
+    }, // M2 policies (M2 contract §11; erratum C13 rows added at the M2 freeze, provisional N8).
+    PolicySpec {
+        key: "heartbeat_interval_ms",
+        default: 250,
+        min: 100,
+        max: 500,
+        unit: "milliseconds",
+        source: "M2 contract §2.3, §11 h; erratum C13 provisional (N8): 250 ms, 100–500 ms, and h + p <= 500 ms",
+    },
+    PolicySpec {
+        key: "consumer_poll_interval_ms",
+        default: 100,
+        min: 50,
+        max: 500,
+        unit: "milliseconds",
+        source: "M2 contract §2.3, §11 q; erratum C13 provisional (N8): 100 ms, 50–500 ms",
+    },
+    PolicySpec {
+        key: "heartbeat_publish_budget_ms",
+        default: 200,
+        min: 50,
+        max: 500,
+        unit: "milliseconds",
+        source: "M2 contract §2.3, §11 p; erratum C13 provisional (N8): 200 ms, 50–500 ms, with the §2.3 inequalities",
+    },
+    PolicySpec {
+        key: "takeover_jitter_margin_ms",
+        default: 100,
+        min: 50,
+        max: 500,
+        unit: "milliseconds",
+        source: "M2 contract §2.3, §11 m; erratum C13 provisional (N8): 100 ms, 50–500 ms",
+    },
+    PolicySpec {
+        key: "takeover_start_budget_ms",
+        default: 100,
+        min: 50,
+        max: 500,
+        unit: "milliseconds",
+        source: "M2 contract §2.3, §11 c; erratum C13 provisional (N8): 100 ms, 50–500 ms, with the §2.3 inequalities",
+    },
+    PolicySpec {
+        key: "write_deadline_ms",
+        default: 1000,
+        min: 100,
+        max: 29_999,
+        unit: "milliseconds",
+        source: "M2 contract §4.5, §11 D_w; erratum C13 provisional (N8): default min(1 s, S/2) when unset, 100 ms to below S (check-config refuses D_w >= S)",
+    },
+    PolicySpec {
+        key: "folder_size_sub_rows",
+        default: 16,
+        min: 4,
+        max: 64,
+        unit: "sub-rows",
+        source: "M2 contract §6, §11 K; erratum C13 provisional (N8): 16, 4–64",
+    },
+    PolicySpec {
+        key: "folder_bucketing_size_threshold",
+        default: 100_000,
+        min: 10_000,
+        max: 1_000_000,
+        unit: "entries",
+        source: "spec §19.3 default; M2 contract §11, erratum C13 provisional (N8): 10,000–1,000,000",
+    },
+    PolicySpec {
+        key: "write_rate_bucketing_threshold_per_sec",
+        default: 1000,
+        min: 100,
+        max: 10_000,
+        unit: "inserts/s",
+        source: "M2 contract §6, §11; erratum C13 provisional (N8): 1,000 inserts/s, 100–10,000",
+    },
+    PolicySpec {
+        key: "write_rate_bucketing_window_secs",
+        default: 10,
+        min: 5,
+        max: 60,
+        unit: "seconds",
+        source: "M2 contract §6, §11; erratum C13 provisional (N8): 10 s, 5–60 s",
+    },
+    PolicySpec {
+        key: "bucket_count_cap",
+        default: 64,
+        min: 2,
+        max: 64,
+        unit: "buckets",
+        source: "M2 contract §1.3, §11 B_new cap (B_new = next power of two >= 4 x tablet count, capped here); erratum C13 provisional (N8): 64, 2–64",
+    },
+    PolicySpec {
+        key: "listing_page_size",
+        default: 100,
+        min: 1,
+        max: 1000,
+        unit: "entries",
+        source: "M2 contract §6, §11; erratum C13 provisional (N8): 100, 1–1000",
+    },
+    PolicySpec {
+        key: "listing_scan_budget",
+        default: 1000,
+        min: 100,
+        max: 10_000,
+        unit: "entries per page",
+        source: "M2 contract §6, §11; erratum C13 provisional (N8): 1,000, 100–10,000",
+    },
+    PolicySpec {
+        key: "listing_cursor_lifetime_secs",
+        default: 3600,
+        min: 300,
+        max: 86_400,
+        unit: "seconds",
+        source: "M2 contract §6, §11; erratum C13 provisional (N8): 1 h, 5 min–24 h",
+    },
+    PolicySpec {
+        key: "listing_cursor_key_rotation_days",
+        default: 30,
+        min: 1,
+        max: 365,
+        unit: "days",
+        source: "M2 contract §6, §11; erratum C13 provisional (N8): 30 d, 1–365 d",
+    },
+    PolicySpec {
+        key: "rate_limit_writes_per_caller_per_min",
+        default: 600,
+        min: 60,
+        max: 6000,
+        unit: "requests/60 s",
+        source: "M2 contract §11; erratum C13 provisional (N8): 600, 60–6,000",
+    },
+    PolicySpec {
+        key: "rate_limit_writes_per_tenant_per_min",
+        default: 6000,
+        min: 600,
+        max: 60_000,
+        unit: "requests/60 s",
+        source: "M2 contract §11; erratum C13 provisional (N8): 6,000, 600–60,000",
+    },
+    PolicySpec {
+        key: "rate_limit_listings_per_caller_per_min",
+        default: 1200,
+        min: 120,
+        max: 12_000,
+        unit: "requests/60 s",
+        source: "M2 contract §11; erratum C13 provisional (N8): 1,200, 120–12,000",
+    },
+    PolicySpec {
+        key: "rate_limit_listings_per_tenant_per_min",
+        default: 12_000,
+        min: 1200,
+        max: 120_000,
+        unit: "requests/60 s",
+        source: "M2 contract §11; erratum C13 provisional (N8): 12,000, 1,200–120,000",
+    },
+    PolicySpec {
+        key: "rate_limit_link_open_per_source_per_min",
+        default: 30,
+        min: 5,
+        max: 1000,
+        unit: "requests/60 s",
+        source: "M2 contract §5.2, §11; erratum C13 provisional (N8): 30, 5–1,000",
+    },
+    PolicySpec {
+        key: "consistency_context_lifetime_secs",
+        default: 600,
+        min: 60,
+        max: 3600,
+        unit: "seconds",
+        source: "M2 contract §3, §11 (contexts and snapshot handles); erratum C13 provisional (N8): 10 min, 1–60 min",
+    },
+    PolicySpec {
+        key: "consistency_context_inline_limit_bytes",
+        default: 2048,
+        min: 512,
+        max: 4096,
+        unit: "bytes",
+        source: "M2 contract §3.1, §11; erratum C13 provisional (N8): 2 KiB, 512 B–4 KiB",
+    },
+    PolicySpec {
+        key: "projection_wait_budget_ms",
+        default: 1000,
+        min: 100,
+        max: 30_000,
+        unit: "milliseconds",
+        source: "M2 contract §3, §11; erratum C13 provisional (N8): 1 s, 100 ms–S (check-config refuses a budget above S)",
+    },
+    PolicySpec {
+        key: "link_access_token_lifetime_secs",
+        default: 900,
+        min: 60,
+        max: 3600,
+        unit: "seconds",
+        source: "M2 contract §5.2, §11; erratum C13 provisional (N8): 15 min, 1–60 min",
+    },
+    PolicySpec {
+        key: "link_password_attempts_per_15_min",
+        default: 10,
+        min: 3,
+        max: 100,
+        unit: "attempts/15 min",
+        source: "M2 contract §5.2, §11 (per link and per source); erratum C13 provisional (N8): 10, 3–100",
+    },
+    PolicySpec {
+        key: "share_expiry_reconciler_period_ms",
+        default: 1000,
+        min: 1000,
+        max: 30_000,
+        unit: "milliseconds",
+        source: "M2 contract §5, §11; erratum C13 provisional (N8): 1 s, 1 s–S (check-config refuses a period above S)",
+    },
+    PolicySpec {
+        key: "projection_reconciler_full_pass_hours",
+        default: 24,
+        min: 1,
+        max: 168,
+        unit: "hours",
+        source: "M2 contract §2.7, §11; erratum C13 provisional (N8): 24 h, 1–168 h",
+    },
+    PolicySpec {
+        key: "revocation_record_retention_hours",
+        default: 24,
+        min: 24,
+        max: 720,
+        unit: "hours",
+        source: "M2 contract §11; erratum C13 provisional (N8): 24 h and at least the recovery window, 24 h–30 d (the recovery-window floor is checked once that policy exists, M8)",
+    },
+    PolicySpec {
+        key: "trash_retention_days",
+        default: 30,
+        min: 1,
+        max: 365,
+        unit: "days",
+        source: "spec §4.4 default; M2 contract §11, erratum C13 provisional (N8): 30 d, 1–365 d",
     },
 ];
 
@@ -276,6 +508,35 @@ pub enum PolicyKey {
     RateLimitSourcePerMin,
     RateLimitAccountPerMin,
     RateLimitTenantPerMin,
+    HeartbeatIntervalMs,
+    ConsumerPollIntervalMs,
+    HeartbeatPublishBudgetMs,
+    TakeoverJitterMarginMs,
+    TakeoverStartBudgetMs,
+    WriteDeadlineMs,
+    FolderSizeSubRows,
+    FolderBucketingSizeThreshold,
+    WriteRateBucketingThresholdPerSec,
+    WriteRateBucketingWindowSecs,
+    BucketCountCap,
+    ListingPageSize,
+    ListingScanBudget,
+    ListingCursorLifetimeSecs,
+    ListingCursorKeyRotationDays,
+    RateLimitWritesPerCallerPerMin,
+    RateLimitWritesPerTenantPerMin,
+    RateLimitListingsPerCallerPerMin,
+    RateLimitListingsPerTenantPerMin,
+    RateLimitLinkOpenPerSourcePerMin,
+    ConsistencyContextLifetimeSecs,
+    ConsistencyContextInlineLimitBytes,
+    ProjectionWaitBudgetMs,
+    LinkAccessTokenLifetimeSecs,
+    LinkPasswordAttemptsPer15Min,
+    ShareExpiryReconcilerPeriodMs,
+    ProjectionReconcilerFullPassHours,
+    RevocationRecordRetentionHours,
+    TrashRetentionDays,
 }
 
 impl PolicyKey {
@@ -301,26 +562,98 @@ impl PolicyKey {
             PolicyKey::RateLimitSourcePerMin => "rate_limit_source_per_min",
             PolicyKey::RateLimitAccountPerMin => "rate_limit_account_per_min",
             PolicyKey::RateLimitTenantPerMin => "rate_limit_tenant_per_min",
+            PolicyKey::HeartbeatIntervalMs => "heartbeat_interval_ms",
+            PolicyKey::ConsumerPollIntervalMs => "consumer_poll_interval_ms",
+            PolicyKey::HeartbeatPublishBudgetMs => "heartbeat_publish_budget_ms",
+            PolicyKey::TakeoverJitterMarginMs => "takeover_jitter_margin_ms",
+            PolicyKey::TakeoverStartBudgetMs => "takeover_start_budget_ms",
+            PolicyKey::WriteDeadlineMs => "write_deadline_ms",
+            PolicyKey::FolderSizeSubRows => "folder_size_sub_rows",
+            PolicyKey::FolderBucketingSizeThreshold => "folder_bucketing_size_threshold",
+            PolicyKey::WriteRateBucketingThresholdPerSec => {
+                "write_rate_bucketing_threshold_per_sec"
+            }
+            PolicyKey::WriteRateBucketingWindowSecs => "write_rate_bucketing_window_secs",
+            PolicyKey::BucketCountCap => "bucket_count_cap",
+            PolicyKey::ListingPageSize => "listing_page_size",
+            PolicyKey::ListingScanBudget => "listing_scan_budget",
+            PolicyKey::ListingCursorLifetimeSecs => "listing_cursor_lifetime_secs",
+            PolicyKey::ListingCursorKeyRotationDays => "listing_cursor_key_rotation_days",
+            PolicyKey::RateLimitWritesPerCallerPerMin => "rate_limit_writes_per_caller_per_min",
+            PolicyKey::RateLimitWritesPerTenantPerMin => "rate_limit_writes_per_tenant_per_min",
+            PolicyKey::RateLimitListingsPerCallerPerMin => "rate_limit_listings_per_caller_per_min",
+            PolicyKey::RateLimitListingsPerTenantPerMin => "rate_limit_listings_per_tenant_per_min",
+            PolicyKey::RateLimitLinkOpenPerSourcePerMin => {
+                "rate_limit_link_open_per_source_per_min"
+            }
+            PolicyKey::ConsistencyContextLifetimeSecs => "consistency_context_lifetime_secs",
+            PolicyKey::ConsistencyContextInlineLimitBytes => {
+                "consistency_context_inline_limit_bytes"
+            }
+            PolicyKey::ProjectionWaitBudgetMs => "projection_wait_budget_ms",
+            PolicyKey::LinkAccessTokenLifetimeSecs => "link_access_token_lifetime_secs",
+            PolicyKey::LinkPasswordAttemptsPer15Min => "link_password_attempts_per_15_min",
+            PolicyKey::ShareExpiryReconcilerPeriodMs => "share_expiry_reconciler_period_ms",
+            PolicyKey::ProjectionReconcilerFullPassHours => "projection_reconciler_full_pass_hours",
+            PolicyKey::RevocationRecordRetentionHours => "revocation_record_retention_hours",
+            PolicyKey::TrashRetentionDays => "trash_retention_days",
         }
     }
+}
+
+/// Tenant sampling interval H (M2 contract §2.5, §11): default 100 ms. The contract and erratum
+/// C13 give H no range of its own (only H + L_p <= S - q), so it is not configurable until the
+/// TL records one; `check-config` checks the inequality with this value.
+pub const TENANT_SAMPLING_INTERVAL_MS: i64 = 100;
+
+/// Fixed format constants of M2 contract §11. They are not policies: changing one changes stored
+/// layout, so configuration does not take them `[R46]`. Outbox activity shards A = 64 live with
+/// the outbox (`cs_db::outbox::ACTIVITY_SHARDS`).
+///
+/// Feed partitions P (`OQ-M2-6`); changing it is an epoch-fenced operation.
+pub const FEED_PARTITIONS: u32 = 64;
+/// Journal shards J per tenant (§19.1, `OQ-M2-16`).
+pub const JOURNAL_SHARDS: u32 = 64;
+/// Tablets the M2 migration presplits `folder_entries` and each of its sort-order indexes into
+/// (TL pick 2026-12-16, `N1`, §1.3); revisited at M8 (row 18.3-4).
+pub const FOLDER_ENTRIES_PRESPLIT_TABLETS: u32 = 12;
+
+/// Bucket count `B_new` for a folder that starts bucketing (M2 contract §1.3, §11): the next power
+/// of two at or above 4 × the tablet count, capped by the `bucket_count_cap` policy.
+pub fn new_bucket_count(tablet_count: u32, bucket_count_cap: i64) -> i64 {
+    let four_per_tablet = i64::from(tablet_count.max(1)).saturating_mul(4);
+    let mut power_of_two: i64 = 1;
+    while power_of_two < four_per_tablet && power_of_two < bucket_count_cap {
+        power_of_two = power_of_two.saturating_mul(2);
+    }
+    power_of_two.min(bucket_count_cap)
 }
 
 /// Validated policy values (every key present, every value in range).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     values: BTreeMap<&'static str, i64>,
+    /// Keys set in the configuration (or with [`Policy::with_value`]); the others hold their
+    /// default. Needed for defaults derived from other policies (D_w).
+    explicitly_set_keys: BTreeSet<&'static str>,
 }
 
 impl Default for Policy {
     fn default() -> Self {
         Self {
             values: POLICY_TABLE.iter().map(|p| (p.key, p.default)).collect(),
+            explicitly_set_keys: BTreeSet::new(),
         }
     }
 }
 
 impl Policy {
     pub fn get(&self, key: PolicyKey) -> i64 {
+        // D_w defaults to the smaller of 1 s and S/2 (M2 contract §4.5, §11 [R41]).
+        if key == PolicyKey::WriteDeadlineMs && !self.explicitly_set_keys.contains(key.as_str()) {
+            let half_of_revocation_staleness = self.get(PolicyKey::RevocationStalenessMs) / 2;
+            return half_of_revocation_staleness.min(1_000);
+        }
         self.values
             .get(key.as_str())
             .copied()
@@ -348,7 +681,87 @@ impl Policy {
             )]));
         }
         self.values.insert(spec.key, value);
+        self.explicitly_set_keys.insert(spec.key);
         Ok(self)
+    }
+
+    /// Sequencer takeover delay T_t (M2 contract §2.3): derived, h + p + q + m. The contract
+    /// gives T_t no range of its own, so it is not configurable; with the derived value the
+    /// inequality T_t >= h + p + q + m always holds.
+    pub fn takeover_delay_ms(&self) -> i64 {
+        self.get(PolicyKey::HeartbeatIntervalMs)
+            + self.get(PolicyKey::HeartbeatPublishBudgetMs)
+            + self.get(PolicyKey::ConsumerPollIntervalMs)
+            + self.get(PolicyKey::TakeoverJitterMarginMs)
+    }
+
+    /// Projection lag bound L_p (M2 contract §2.5): S/2. Not configurable (no range of its own).
+    pub fn projection_lag_bound_ms(&self) -> i64 {
+        self.get(PolicyKey::RevocationStalenessMs) / 2
+    }
+
+    /// Cross-policy constraints `check-config` enforces (M2 contract §2.3, §2.5, §4.5, §11).
+    /// Each message names the failing inequality with the values that break it. Empty when the
+    /// policy is consistent.
+    pub fn timing_constraint_violations(&self) -> Vec<String> {
+        let revocation_staleness = self.get(PolicyKey::RevocationStalenessMs);
+        let heartbeat_interval = self.get(PolicyKey::HeartbeatIntervalMs);
+        let heartbeat_publish_budget = self.get(PolicyKey::HeartbeatPublishBudgetMs);
+        let consumer_poll_interval = self.get(PolicyKey::ConsumerPollIntervalMs);
+        let takeover_start_budget = self.get(PolicyKey::TakeoverStartBudgetMs);
+        let takeover_delay = self.takeover_delay_ms();
+        let jitter_margin = self.get(PolicyKey::TakeoverJitterMarginMs);
+        let mut violations = Vec::new();
+        // T_t >= h + p + q + m: holds by construction while T_t is derived; kept so the check
+        // stays when T_t becomes configurable.
+        let minimum_takeover_delay =
+            heartbeat_interval + heartbeat_publish_budget + consumer_poll_interval + jitter_margin;
+        if takeover_delay < minimum_takeover_delay {
+            violations.push(format!(
+                "policy: T_t >= h + p + q + m fails: {takeover_delay} ms < {minimum_takeover_delay} ms (M2 contract §2.3)"
+            ));
+        }
+        let takeover_completion = 3 * consumer_poll_interval
+            + takeover_delay
+            + takeover_start_budget
+            + heartbeat_publish_budget;
+        if takeover_completion >= revocation_staleness {
+            violations.push(format!(
+                "policy: 3q + T_t + c + p < S fails: 3 x {consumer_poll_interval} + {takeover_delay} + {takeover_start_budget} + {heartbeat_publish_budget} = {takeover_completion} ms is not below S = {revocation_staleness} ms; lower heartbeat_interval_ms or heartbeat_publish_budget_ms, or raise revocation_staleness_ms (M2 contract §2.3)"
+            ));
+        }
+        if heartbeat_interval + heartbeat_publish_budget > 500 {
+            violations.push(format!(
+                "policy: h + p <= 500 ms fails: {heartbeat_interval} + {heartbeat_publish_budget} = {} ms (M2 contract §2.3, spec 6.6-7)",
+                heartbeat_interval + heartbeat_publish_budget
+            ));
+        }
+        let sampling_and_lag = TENANT_SAMPLING_INTERVAL_MS + self.projection_lag_bound_ms();
+        if sampling_and_lag > revocation_staleness - consumer_poll_interval {
+            violations.push(format!(
+                "policy: H + L_p <= S - q fails: {TENANT_SAMPLING_INTERVAL_MS} + {} = {sampling_and_lag} ms > {revocation_staleness} - {consumer_poll_interval} ms (M2 contract §2.5)",
+                self.projection_lag_bound_ms()
+            ));
+        }
+        let write_deadline = self.get(PolicyKey::WriteDeadlineMs);
+        if write_deadline >= revocation_staleness {
+            violations.push(format!(
+                "policy: D_w < S fails: write_deadline_ms {write_deadline} >= S = {revocation_staleness} ms (M2 contract §4.5)"
+            ));
+        }
+        let projection_wait_budget = self.get(PolicyKey::ProjectionWaitBudgetMs);
+        if projection_wait_budget > revocation_staleness {
+            violations.push(format!(
+                "policy: projection wait budget <= S fails: projection_wait_budget_ms {projection_wait_budget} > S = {revocation_staleness} ms (M2 contract §11)"
+            ));
+        }
+        let expiry_reconciler_period = self.get(PolicyKey::ShareExpiryReconcilerPeriodMs);
+        if expiry_reconciler_period > revocation_staleness {
+            violations.push(format!(
+                "policy: share expiry reconciler period <= S fails: share_expiry_reconciler_period_ms {expiry_reconciler_period} > S = {revocation_staleness} ms (M2 contract §11)"
+            ));
+        }
+        violations
     }
 
     fn from_raw(raw: BTreeMap<String, toml::Value>, errs: &mut Vec<String>) -> Self {
@@ -370,6 +783,7 @@ impl Policy {
                 continue;
             }
             p.values.insert(spec.key, n);
+            p.explicitly_set_keys.insert(spec.key);
         }
         p
     }
@@ -851,6 +1265,7 @@ impl Config {
         }
 
         let policy = Policy::from_raw(raw.policy, &mut errs);
+        errs.extend(policy.timing_constraint_violations());
         let mut locked_policy = BTreeSet::new();
         for k in &raw.locks.policy {
             match POLICY_TABLE.iter().find(|s| s.key == k) {
@@ -1071,6 +1486,251 @@ policy = ["idempotency_retention_hours"]
             invalid(&format!("{g}\n[valkey]\nurl = \"redis://h\"\nx = 1\n"))
                 .contains("unknown field")
         );
+    }
+
+    /// `good()` with extra `[policy]` lines.
+    fn with_policy_lines(extra_policy_lines: &str) -> String {
+        good().replace(
+            "idempotency_retention_hours = 48\n",
+            &format!("idempotency_retention_hours = 48\n{extra_policy_lines}\n"),
+        )
+    }
+
+    const M2_POLICY_DEFAULTS: &[(PolicyKey, i64)] = &[
+        (PolicyKey::HeartbeatIntervalMs, 250),
+        (PolicyKey::ConsumerPollIntervalMs, 100),
+        (PolicyKey::HeartbeatPublishBudgetMs, 200),
+        (PolicyKey::TakeoverJitterMarginMs, 100),
+        (PolicyKey::TakeoverStartBudgetMs, 100),
+        (PolicyKey::WriteDeadlineMs, 1_000),
+        (PolicyKey::FolderSizeSubRows, 16),
+        (PolicyKey::FolderBucketingSizeThreshold, 100_000),
+        (PolicyKey::WriteRateBucketingThresholdPerSec, 1_000),
+        (PolicyKey::WriteRateBucketingWindowSecs, 10),
+        (PolicyKey::BucketCountCap, 64),
+        (PolicyKey::ListingPageSize, 100),
+        (PolicyKey::ListingScanBudget, 1_000),
+        (PolicyKey::ListingCursorLifetimeSecs, 3_600),
+        (PolicyKey::ListingCursorKeyRotationDays, 30),
+        (PolicyKey::RateLimitWritesPerCallerPerMin, 600),
+        (PolicyKey::RateLimitWritesPerTenantPerMin, 6_000),
+        (PolicyKey::RateLimitListingsPerCallerPerMin, 1_200),
+        (PolicyKey::RateLimitListingsPerTenantPerMin, 12_000),
+        (PolicyKey::RateLimitLinkOpenPerSourcePerMin, 30),
+        (PolicyKey::ConsistencyContextLifetimeSecs, 600),
+        (PolicyKey::ConsistencyContextInlineLimitBytes, 2_048),
+        (PolicyKey::ProjectionWaitBudgetMs, 1_000),
+        (PolicyKey::LinkAccessTokenLifetimeSecs, 900),
+        (PolicyKey::LinkPasswordAttemptsPer15Min, 10),
+        (PolicyKey::ShareExpiryReconcilerPeriodMs, 1_000),
+        (PolicyKey::ProjectionReconcilerFullPassHours, 24),
+        (PolicyKey::RevocationRecordRetentionHours, 24),
+        (PolicyKey::TrashRetentionDays, 30),
+    ];
+
+    #[test]
+    fn m2_policy_defaults_match_the_contract() {
+        let default_policy = Policy::default();
+        for (key, expected_default) in M2_POLICY_DEFAULTS {
+            assert_eq!(
+                default_policy.get(*key),
+                *expected_default,
+                "{}",
+                key.as_str()
+            );
+        }
+        // Derived values at the defaults (M2 contract §2.3, §2.5): T_t = 650 ms, L_p = S/2.
+        assert_eq!(default_policy.takeover_delay_ms(), 650);
+        assert_eq!(default_policy.projection_lag_bound_ms(), 1_000);
+        assert!(default_policy.timing_constraint_violations().is_empty());
+        // Every M2 key is in the table exactly once.
+        for (key, _) in M2_POLICY_DEFAULTS {
+            assert_eq!(
+                POLICY_TABLE
+                    .iter()
+                    .filter(|spec| spec.key == key.as_str())
+                    .count(),
+                1,
+                "{}",
+                key.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn m2_policies_accept_both_range_ends_and_refuse_outside() {
+        let m2_ranges: &[(PolicyKey, i64, i64)] = &[
+            (PolicyKey::HeartbeatIntervalMs, 100, 500),
+            (PolicyKey::ConsumerPollIntervalMs, 50, 500),
+            (PolicyKey::HeartbeatPublishBudgetMs, 50, 500),
+            (PolicyKey::TakeoverJitterMarginMs, 50, 500),
+            (PolicyKey::TakeoverStartBudgetMs, 50, 500),
+            (PolicyKey::WriteDeadlineMs, 100, 29_999),
+            (PolicyKey::FolderSizeSubRows, 4, 64),
+            (PolicyKey::FolderBucketingSizeThreshold, 10_000, 1_000_000),
+            (PolicyKey::WriteRateBucketingThresholdPerSec, 100, 10_000),
+            (PolicyKey::WriteRateBucketingWindowSecs, 5, 60),
+            (PolicyKey::BucketCountCap, 2, 64),
+            (PolicyKey::ListingPageSize, 1, 1_000),
+            (PolicyKey::ListingScanBudget, 100, 10_000),
+            (PolicyKey::ListingCursorLifetimeSecs, 300, 86_400),
+            (PolicyKey::ListingCursorKeyRotationDays, 1, 365),
+            (PolicyKey::RateLimitWritesPerCallerPerMin, 60, 6_000),
+            (PolicyKey::RateLimitWritesPerTenantPerMin, 600, 60_000),
+            (PolicyKey::RateLimitListingsPerCallerPerMin, 120, 12_000),
+            (PolicyKey::RateLimitListingsPerTenantPerMin, 1_200, 120_000),
+            (PolicyKey::RateLimitLinkOpenPerSourcePerMin, 5, 1_000),
+            (PolicyKey::ConsistencyContextLifetimeSecs, 60, 3_600),
+            (PolicyKey::ConsistencyContextInlineLimitBytes, 512, 4_096),
+            (PolicyKey::ProjectionWaitBudgetMs, 100, 30_000),
+            (PolicyKey::LinkAccessTokenLifetimeSecs, 60, 3_600),
+            (PolicyKey::LinkPasswordAttemptsPer15Min, 3, 100),
+            (PolicyKey::ShareExpiryReconcilerPeriodMs, 1_000, 30_000),
+            (PolicyKey::ProjectionReconcilerFullPassHours, 1, 168),
+            (PolicyKey::RevocationRecordRetentionHours, 24, 720),
+            (PolicyKey::TrashRetentionDays, 1, 365),
+        ];
+        assert_eq!(m2_ranges.len(), M2_POLICY_DEFAULTS.len());
+        for (key, range_minimum, range_maximum) in m2_ranges {
+            for accepted_value in [*range_minimum, *range_maximum] {
+                let policy = Policy::default().with_value(*key, accepted_value).unwrap();
+                assert_eq!(policy.get(*key), accepted_value, "{}", key.as_str());
+            }
+            for refused_value in [range_minimum - 1, range_maximum + 1] {
+                assert!(
+                    Policy::default().with_value(*key, refused_value).is_err(),
+                    "{} = {refused_value}",
+                    key.as_str()
+                );
+            }
+            // The same through the configuration file.
+            let refused_text =
+                with_policy_lines(&format!("{} = {}", key.as_str(), range_maximum + 1));
+            assert!(invalid(&refused_text).contains("outside the safe range"));
+        }
+        // Range ends that the cross-policy checks also accept go through check-config.
+        let accepted_at_ends = with_policy_lines(
+            "revocation_staleness_ms = 30000\nwrite_deadline_ms = 29999\nprojection_wait_budget_ms = 30000\nshare_expiry_reconciler_period_ms = 30000\nheartbeat_interval_ms = 100\nheartbeat_publish_budget_ms = 50",
+        );
+        let accepted = Config::from_toml_str(&accepted_at_ends).unwrap();
+        assert_eq!(accepted.policy.get(PolicyKey::WriteDeadlineMs), 29_999);
+    }
+
+    #[test]
+    fn m2_unknown_policy_keys_are_refused() {
+        for unknown_key in [
+            "takeover_delay_ms",
+            "tenant_sampling_interval_ms",
+            "projection_lag_bound_ms",
+            "feed_partitions",
+        ] {
+            assert!(
+                invalid(&with_policy_lines(&format!("{unknown_key} = 1")))
+                    .contains("unknown policy key"),
+                "{unknown_key}"
+            );
+        }
+    }
+
+    /// M2 contract §13.1 test 16: at S = 1 s the §11 defaults are refused unless h or p is
+    /// lowered, and a configuration that meets the inequalities is accepted.
+    #[test]
+    fn check_config_refuses_defaults_at_one_second_staleness_until_h_or_p_is_lowered() {
+        let defaults_at_one_second = with_policy_lines("revocation_staleness_ms = 1000");
+        let message = invalid(&defaults_at_one_second);
+        assert!(message.contains("3q + T_t + c + p < S fails"), "{message}");
+        assert!(message.contains("1250 ms"), "{message}");
+        let lowered = with_policy_lines(
+            "revocation_staleness_ms = 1000\nheartbeat_interval_ms = 100\nheartbeat_publish_budget_ms = 100",
+        );
+        let accepted = Config::from_toml_str(&lowered).unwrap();
+        assert_eq!(accepted.policy.takeover_delay_ms(), 400);
+        // D_w defaults to the smaller of 1 s and S/2.
+        assert_eq!(accepted.policy.get(PolicyKey::WriteDeadlineMs), 500);
+    }
+
+    /// M2 contract §13.1 test 22: h + p > 500 ms, D_w >= S, and a configuration breaking
+    /// 3q + T_t + c + p < S are refused, each naming its inequality.
+    #[test]
+    fn check_config_refuses_each_timing_inequality_by_name() {
+        let heartbeat_too_slow = with_policy_lines(
+            "revocation_staleness_ms = 30000\nheartbeat_interval_ms = 400\nheartbeat_publish_budget_ms = 200",
+        );
+        let message = invalid(&heartbeat_too_slow);
+        assert!(message.contains("h + p <= 500 ms fails"), "{message}");
+        assert!(!message.contains("3q + T_t"), "{message}");
+
+        let deadline_at_staleness = with_policy_lines("write_deadline_ms = 2000");
+        assert!(invalid(&deadline_at_staleness).contains("D_w < S fails"));
+        let deadline_below_staleness = with_policy_lines("write_deadline_ms = 1999");
+        assert_eq!(
+            Config::from_toml_str(&deadline_below_staleness)
+                .unwrap()
+                .policy
+                .get(PolicyKey::WriteDeadlineMs),
+            1_999
+        );
+
+        let takeover_too_slow = with_policy_lines(
+            "revocation_staleness_ms = 1500\nconsumer_poll_interval_ms = 200\ntakeover_start_budget_ms = 300",
+        );
+        assert!(invalid(&takeover_too_slow).contains("3q + T_t + c + p < S fails"));
+
+        let sampling_too_slow = with_policy_lines(
+            "revocation_staleness_ms = 1000\nheartbeat_interval_ms = 100\nheartbeat_publish_budget_ms = 50\nconsumer_poll_interval_ms = 450\ntakeover_jitter_margin_ms = 50\ntakeover_start_budget_ms = 50",
+        );
+        assert!(invalid(&sampling_too_slow).contains("H + L_p <= S - q fails"));
+
+        let wait_above_staleness = with_policy_lines("projection_wait_budget_ms = 2001");
+        assert!(invalid(&wait_above_staleness).contains("projection wait budget <= S fails"));
+        let expiry_above_staleness = with_policy_lines("share_expiry_reconciler_period_ms = 2001");
+        assert!(
+            invalid(&expiry_above_staleness).contains("share expiry reconciler period <= S fails")
+        );
+    }
+
+    #[test]
+    fn fixed_constants_and_bucket_count_rule() {
+        assert_eq!(
+            (
+                FEED_PARTITIONS,
+                JOURNAL_SHARDS,
+                FOLDER_ENTRIES_PRESPLIT_TABLETS
+            ),
+            (64, 64, 12)
+        );
+        let default_cap = Policy::default().get(PolicyKey::BucketCountCap);
+        // 64 at 12 tablets (contract §11).
+        assert_eq!(
+            new_bucket_count(FOLDER_ENTRIES_PRESPLIT_TABLETS, default_cap),
+            64
+        );
+        assert_eq!(new_bucket_count(1, default_cap), 4);
+        assert_eq!(new_bucket_count(3, default_cap), 16);
+        assert_eq!(new_bucket_count(100, default_cap), 64);
+        assert_eq!(new_bucket_count(12, 2), 2);
+        assert_eq!(new_bucket_count(12, 48), 48);
+    }
+
+    #[test]
+    fn write_deadline_default_follows_staleness() {
+        for (revocation_staleness, expected_write_deadline) in
+            [(1_000, 500), (1_500, 750), (2_000, 1_000), (30_000, 1_000)]
+        {
+            let policy = Policy::default()
+                .with_value(PolicyKey::RevocationStalenessMs, revocation_staleness)
+                .unwrap();
+            assert_eq!(
+                policy.get(PolicyKey::WriteDeadlineMs),
+                expected_write_deadline
+            );
+        }
+        let explicit = Policy::default()
+            .with_value(PolicyKey::WriteDeadlineMs, 300)
+            .unwrap()
+            .with_value(PolicyKey::RevocationStalenessMs, 1_000)
+            .unwrap();
+        assert_eq!(explicit.get(PolicyKey::WriteDeadlineMs), 300);
     }
 
     #[test]
