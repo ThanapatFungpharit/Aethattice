@@ -76,3 +76,15 @@ jobs:
         env:
           # scripts/e2e.sh creates its database through ysqlsh in this job's YugabyteDB container.
           CS_E2E_YB_CONTAINER: yb
+
+  qa:
+    name: Independent QA suite (cs-qa-tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/dev-services
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.99.1", components: "clippy" }
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/ci.sh --stage qa

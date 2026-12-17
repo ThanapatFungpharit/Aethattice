@@ -2,19 +2,19 @@
 # Local CI, mirrored by .github/workflows/ci.yml.
 #
 # Usage:
-#   scripts/ci.sh [--with-db]           every stage; the db and e2e stages only with --with-db
+#   scripts/ci.sh [--with-db] [--with-qa]
+#                                       every stage; db and e2e only with --with-db, qa only with --with-qa
 #   scripts/ci.sh --stage NAME [...]    only the named stages, in the order below (the CI jobs use this)
 #
-# Stages, in order: fmt clippy unit db e2e wasm web trace
-#   db and e2e need dev/docker-compose.yml up (YugabyteDB on localhost:5433, Valkey on localhost:6379).
+# Stages, in order: fmt clippy unit db e2e qa wasm web trace
+#   db, e2e and qa need dev/docker-compose.yml up (YugabyteDB on localhost:5433, Valkey on localhost:6379).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-all_stages=(fmt clippy unit db e2e wasm web trace)
-db_stages=(db e2e)
+all_stages=(fmt clippy unit db e2e qa wasm web trace)
 
 usage() {
-  echo "usage: scripts/ci.sh [--with-db] | --stage NAME [--stage NAME ...]" >&2
+  echo "usage: scripts/ci.sh [--with-db] [--with-qa] | --stage NAME [--stage NAME ...]" >&2
   echo "stages: ${all_stages[*]}" >&2
   exit 2
 }
@@ -51,6 +51,21 @@ stage_e2e() {
   scripts/e2e.sh
 }
 
+stage_qa() {
+  # The independent QA suite (crates/cs-qa-tests). Its test files are gated behind contract
+  # features, so `cargo test --workspace` compiles and runs none of them; this stage turns them on.
+  # m2-contract implies m1-contract and m0-contract. M2 tests whose adapter is not bound yet stay
+  # #[ignore] (docs/qa/M2-existence-timing.md), so they are compiled and linted but not run.
+  echo "== qa: clippy (cs-qa-tests, m2-contract)"
+  cargo clippy -p cs-qa-tests --features m2-contract --tests -- -D warnings
+  echo "== qa: build cs (the binary tests spawn target/debug/cs)"
+  cargo build -p cs --bin cs
+  echo "== qa: independent QA suite (requires dev/docker-compose.yml up)"
+  CS_REQUIRE_DB=1 CS_TEST_DATABASE_URL="${CS_TEST_DATABASE_URL:-postgres://yugabyte@localhost:5433/yugabyte}" \
+    CS_TEST_VALKEY_URL="${CS_TEST_VALKEY_URL:-redis://localhost:6379}" \
+    cargo test -p cs-qa-tests --features m2-contract --no-fail-fast -- --test-threads=2
+}
+
 stage_wasm() {
   echo "== opaque-wasm pkg freshness"
   # The committed wasm-bindgen output must match the crate (M1 rev 5 §2.1). Needs wasm-bindgen-cli 0.2.130.
@@ -74,10 +89,12 @@ stage_web() {
 stage_trace() { echo "== traceability lint"; scripts/trace-lint.sh; }
 
 with_db=0
+with_qa=0
 selected_stages=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --with-db) with_db=1 ;;
+    --with-qa) with_qa=1 ;;
     --stage)
       [[ $# -ge 2 ]] || usage
       [[ " ${all_stages[*]} " == *" $2 "* ]] || { echo "unknown stage: $2" >&2; usage; }
@@ -93,8 +110,12 @@ stages_to_run=()
 for stage in "${all_stages[@]}"; do
   if [[ ${#selected_stages[@]} -gt 0 ]]; then
     [[ " ${selected_stages[*]} " == *" $stage "* ]] && stages_to_run+=("$stage")
-  elif [[ $with_db -eq 1 || " ${db_stages[*]} " != *" $stage "* ]]; then
-    stages_to_run+=("$stage")
+  else
+    case "$stage" in
+      db | e2e) [[ $with_db -eq 1 ]] && stages_to_run+=("$stage") ;;
+      qa) [[ $with_qa -eq 1 ]] && stages_to_run+=("$stage") ;;
+      *) stages_to_run+=("$stage") ;;
+    esac
   fi
 done
 
