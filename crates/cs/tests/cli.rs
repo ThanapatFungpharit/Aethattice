@@ -232,6 +232,25 @@ async fn serve_never_migrates_and_readyz_tracks_migrate() {
     assert!(body.contains("/barriers/domain.identity.migrations"));
     assert!(body.contains("/barriers/domain.operations.migrations"));
     assert!(body.to_ascii_lowercase().contains("x-request-id"));
+    // The OpenAPI document is public (no token) and is exactly the one built from the route
+    // tables, which `tests/openapi_drift.rs` checks against the frozen contract file.
+    let (status, response) = http_get(port, "/api/v2/openapi.json").await.unwrap();
+    assert_eq!(status, 200, "{response}");
+    assert!(
+        response
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "{response}"
+    );
+    let (_, served_body) = response.split_once("\r\n\r\n").unwrap();
+    let served_document: serde_json::Value = serde_json::from_str(served_body).unwrap();
+    let identity_routes = cs_identity::http::route_table();
+    let expected_document = cs_api::openapi::api_document(
+        identity_routes
+            .iter()
+            .map(cs_api::openapi::Route::operation),
+    );
+    assert_eq!(served_document, expected_document);
     // metrics only on the admin listener
     assert_eq!(http_get(port, "/metrics").await.unwrap().0, 404);
     assert_eq!(http_get(admin, "/metrics").await.unwrap().0, 200);

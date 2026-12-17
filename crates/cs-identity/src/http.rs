@@ -26,19 +26,24 @@ use crate::auth::{AuthService, LoginResult, RequestCtx, source_of};
 use crate::idem::{IdemRequest, Out, Reply};
 use crate::jws::AccessClaims;
 use crate::me::Revoked;
+use crate::me::SessionItem;
+use crate::recovery::RecoveryRequestItem;
 use crate::recovery::StatusBy;
 use crate::webauthn::AssertOutcome;
+use crate::webauthn::PasskeyItem;
 use crate::wire::{self, CeremonyField};
+use axum::Json;
 use axum::extract::{
     ConnectInfo, Extension, FromRequest, FromRequestParts, MatchedPath, OriginalUri, Path,
     RawPathParams, Request,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use cs_api::openapi::schemars::generate::SchemaGenerator;
+use cs_api::openapi::schemars::{JsonSchema, Schema, json_schema};
+use cs_api::openapi::{self, Operation, Response as RouteResponse, Route, Security, endpoint};
 use cs_api::{ApiError, ApiState, IdempotencyKeyHeader, body_bytes};
 use cs_common::error::{Code, Error, ErrorCode};
 use cs_db::DbError;
@@ -51,55 +56,288 @@ use std::sync::Arc;
 
 pub use crate::wire::{REFRESH_COOKIE, REFRESH_COOKIE_PATH, clear_refresh_cookie, refresh_cookie};
 
+/// The identity routes (built from [`route_table`]) with the service they share.
 pub fn routes(auth: Arc<AuthService>) -> axum::Router<ApiState> {
-    Router::new()
-        .route("/api/v2/auth/opaque/login/start", post(login_start))
-        .route("/api/v2/auth/opaque/login/finish", post(login_finish))
-        .route("/api/v2/auth/opaque/register/start", post(register_start))
-        .route("/api/v2/auth/opaque/register/finish", post(register_finish))
-        .route("/api/v2/auth/token/refresh", post(refresh))
-        .route("/api/v2/auth/logout", post(logout))
-        .route("/api/v2/auth/jwks", get(jwks))
-        .route("/api/v2/auth/opaque/reauth/start", post(reauth_start))
-        .route("/api/v2/auth/opaque/reauth/finish", post(reauth_finish))
-        .route("/api/v2/me", get(me))
-        // rev 10/11: WebAuthn, MFA, sessions, passkeys, recovery.
-        .route(
-            "/api/v2/auth/webauthn/register/start",
-            post(wa_register_start),
-        )
-        .route(
-            "/api/v2/auth/webauthn/register/finish",
-            post(wa_register_finish),
-        )
-        .route("/api/v2/auth/webauthn/login/start", post(wa_login_start))
-        .route("/api/v2/auth/webauthn/login/finish", post(wa_login_finish))
-        .route("/api/v2/auth/webauthn/assert/start", post(wa_assert_start))
-        .route(
-            "/api/v2/auth/webauthn/assert/finish",
-            post(wa_assert_finish),
-        )
-        .route("/api/v2/auth/mfa/recovery-code", post(mfa_recovery_code))
-        .route("/api/v2/auth/recovery/start", post(recovery_start))
-        .route("/api/v2/auth/recovery/status", post(recovery_status))
-        .route("/api/v2/me/sessions", get(me_sessions))
-        .route("/api/v2/me/sessions/{sid}", delete(me_session_delete))
-        .route("/api/v2/me/passkeys", get(me_passkeys))
-        .route("/api/v2/me/passkeys/{id}", delete(me_passkey_delete))
-        .route(
-            "/api/v2/me/recovery-codes",
-            get(me_recovery_codes).post(me_recovery_codes_new),
-        )
-        .route("/api/v2/me/recovery-requests", get(me_recovery_requests))
-        .route(
-            "/api/v2/me/recovery-requests/{id}",
-            delete(me_recovery_request_cancel),
-        )
-        .route(
-            "/api/v2/me/recovery-requests/{id}/approve",
-            post(me_recovery_request_approve),
-        )
-        .layer(Extension(auth))
+    openapi::router(route_table()).layer(Extension(auth))
+}
+
+/// Alternatives of the frozen document's `security` lists (M2 §8.8 `m2.yaml`).
+const ANONYMOUS_OR_DPOP: &[&[&str]] = &[&[], &["dpopProof"]];
+const ANONYMOUS_OR_SESSION: &[&[&str]] = &[&[], &["accessToken", "dpopProof"]];
+const ANONYMOUS_DPOP_OR_SESSION: &[&[&str]] = &[&[], &["dpopProof"], &["accessToken", "dpopProof"]];
+const REFRESH_COOKIE_WITH_OPTIONAL_DPOP: &[&[&str]] =
+    &[&["refreshCookie"], &["refreshCookie", "dpopProof"]];
+
+fn jwks_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "object",
+        "required": ["keys"],
+        "properties": { "keys": { "type": "array", "items": { "type": "object" } } }
+    })
+}
+
+fn authenticated_response() -> RouteResponse {
+    RouteResponse::json::<wire::AuthBody<'static>>("200").sets_refresh_cookie()
+}
+
+/// The identity route table (M1 contract §2–§4; the M1 part of the frozen OpenAPI document).
+/// Every route is served from here, and the generated document describes exactly these.
+pub fn route_table() -> Vec<Route<ApiState>> {
+    use openapi::Parameter::IdempotencyKey;
+    let uuid_path = |name| openapi::Parameter::Path {
+        name,
+        schema: openapi::schema_of::<openapi::Uuid>,
+    };
+    vec![
+        endpoint(
+            Operation::post("/auth/opaque/login/start", "opaqueLoginStart")
+                .security(Security::Public)
+                .parameter(IdempotencyKey)
+                .json_body::<LoginStartReq>()
+                .response(RouteResponse::json::<wire::LoginStartBody<'static>>("200"))
+                .errors(&["unauthenticated", "rate_limited"]),
+            login_start,
+        ),
+        endpoint(
+            Operation::post("/auth/opaque/login/finish", "opaqueLoginFinish")
+                .security(Security::AnyOf(ANONYMOUS_OR_DPOP))
+                .parameter(IdempotencyKey)
+                .json_body::<LoginFinishReq>()
+                .response(
+                    RouteResponse::json_one_of(
+                        "200",
+                        vec![
+                            openapi::schema_of::<wire::AuthBody<'static>>,
+                            openapi::schema_of::<wire::MfaRequiredBody<'static>>,
+                        ],
+                    )
+                    .sets_refresh_cookie(),
+                )
+                .errors(&["unauthenticated", "rate_limited"]),
+            login_finish,
+        ),
+        endpoint(
+            Operation::post("/auth/opaque/register/start", "opaqueRegisterStart")
+                .security(Security::AnyOf(ANONYMOUS_OR_SESSION))
+                .parameter(IdempotencyKey)
+                .json_body::<RegisterStartReq>()
+                .response(RouteResponse::json::<wire::RegisterStartBody<'static>>(
+                    "200",
+                ))
+                .step_up_when("with `purpose`")
+                .errors(&[
+                    "unauthenticated",
+                    "unauthenticated/step_up_required",
+                    "invalid_request",
+                ]),
+            register_start,
+        ),
+        endpoint(
+            Operation::post("/auth/opaque/register/finish", "opaqueRegisterFinish")
+                .security(Security::AnyOf(ANONYMOUS_OR_SESSION))
+                .parameter(IdempotencyKey)
+                .json_body::<RegisterFinishReq>()
+                .response(RouteResponse::no_content("204"))
+                .errors(&["unauthenticated"]),
+            register_finish,
+        ),
+        endpoint(
+            Operation::post("/auth/opaque/reauth/start", "opaqueReauthStart")
+                .parameter(IdempotencyKey)
+                .json_body::<ReauthStartReq>()
+                .response(RouteResponse::json::<wire::ReauthStartBody<'static>>("200"))
+                .errors(&["unauthenticated"]),
+            reauth_start,
+        ),
+        endpoint(
+            Operation::post("/auth/opaque/reauth/finish", "opaqueReauthFinish")
+                .parameter(IdempotencyKey)
+                .json_body::<ReauthFinishReq>()
+                .response(RouteResponse::no_content("204"))
+                .errors(&["unauthenticated"]),
+            reauth_finish,
+        ),
+        endpoint(
+            Operation::post("/auth/token/refresh", "tokenRefresh")
+                .security(Security::AnyOf(REFRESH_COOKIE_WITH_OPTIONAL_DPOP))
+                .parameter(openapi::Parameter::IdempotencyKeyRequired)
+                .response(authenticated_response())
+                .errors(&["unauthenticated", "invalid_request"]),
+            refresh,
+        ),
+        endpoint(
+            Operation::post("/auth/logout", "logout")
+                .parameter(IdempotencyKey)
+                .response(RouteResponse::no_content("204").sets_refresh_cookie())
+                .errors(&["unauthenticated"]),
+            logout,
+        ),
+        endpoint(
+            Operation::get("/auth/jwks", "jwks")
+                .security(Security::Public)
+                .response(RouteResponse::with_schema("200", jwks_schema)),
+            jwks,
+        ),
+        endpoint(
+            Operation::post("/auth/webauthn/register/start", "webauthnRegisterStart")
+                .parameter(IdempotencyKey)
+                .json_body::<Empty>()
+                .response(RouteResponse::json::<wire::RegistrationStartBody<'static>>(
+                    "200",
+                ))
+                .step_up()
+                .errors(&["unauthenticated/step_up_required"]),
+            wa_register_start,
+        ),
+        endpoint(
+            Operation::post("/auth/webauthn/register/finish", "webauthnRegisterFinish")
+                .parameter(IdempotencyKey)
+                .json_body::<WaRegisterFinishReq>()
+                .response(RouteResponse::json::<PasskeyItem>("200"))
+                .errors(&["unauthenticated", "invalid_request"]),
+            wa_register_finish,
+        ),
+        endpoint(
+            Operation::post("/auth/webauthn/login/start", "webauthnLoginStart")
+                .security(Security::Public)
+                .parameter(IdempotencyKey)
+                .json_body::<WaLoginStartReq>()
+                .response(RouteResponse::json::<wire::LoginCeremonyBody<'static>>(
+                    "200",
+                ))
+                .errors(&["rate_limited"]),
+            wa_login_start,
+        ),
+        endpoint(
+            Operation::post("/auth/webauthn/login/finish", "webauthnLoginFinish")
+                .security(Security::AnyOf(ANONYMOUS_OR_DPOP))
+                .parameter(IdempotencyKey)
+                .json_body::<WaLoginFinishReq>()
+                .response(authenticated_response())
+                .errors(&["unauthenticated"]),
+            wa_login_finish,
+        ),
+        endpoint(
+            Operation::post("/auth/webauthn/assert/start", "webauthnAssertStart")
+                .security(Security::AnyOf(ANONYMOUS_OR_SESSION))
+                .parameter(IdempotencyKey)
+                .json_body::<WaAssertStartReq>()
+                .response(RouteResponse::json::<wire::AssertStartBody<'static>>("200"))
+                .errors(&["unauthenticated"]),
+            wa_assert_start,
+        ),
+        endpoint(
+            Operation::post("/auth/webauthn/assert/finish", "webauthnAssertFinish")
+                .security(Security::AnyOf(ANONYMOUS_DPOP_OR_SESSION))
+                .parameter(IdempotencyKey)
+                .json_body::<WaAssertFinishReq>()
+                .response(authenticated_response())
+                .response(RouteResponse::no_content("204"))
+                .errors(&["unauthenticated"]),
+            wa_assert_finish,
+        ),
+        endpoint(
+            Operation::post("/auth/mfa/recovery-code", "mfaRecoveryCode")
+                .security(Security::AnyOf(ANONYMOUS_OR_DPOP))
+                .parameter(IdempotencyKey)
+                .json_body::<MfaRecoveryCodeReq>()
+                .response(authenticated_response())
+                .errors(&["unauthenticated", "rate_limited"]),
+            mfa_recovery_code,
+        ),
+        endpoint(
+            Operation::post("/auth/recovery/start", "recoveryStart")
+                .security(Security::Public)
+                .parameter(IdempotencyKey)
+                .json_body::<RecoveryStartReq>()
+                .response(RouteResponse::json::<wire::RecoveryBody<'static>>("200"))
+                .response(RouteResponse::json::<wire::RecoveryBody<'static>>("202"))
+                .errors(&["unauthenticated", "rate_limited"]),
+            recovery_start,
+        ),
+        endpoint(
+            Operation::post("/auth/recovery/status", "recoveryStatus")
+                .security(Security::Public)
+                .parameter(IdempotencyKey)
+                .json_body::<RecoveryStatusReq>()
+                .response(RouteResponse::json::<wire::RecoveryBody<'static>>("200"))
+                .errors(&["unauthenticated", "invalid_request", "rate_limited"]),
+            recovery_status,
+        ),
+        endpoint(
+            Operation::get("/me", "getMe").response(RouteResponse::json::<crate::auth::Me>("200")),
+            me,
+        ),
+        endpoint(
+            Operation::get("/me/sessions", "listMySessions")
+                .response(RouteResponse::json::<Items<SessionItem>>("200")),
+            me_sessions,
+        ),
+        endpoint(
+            Operation::delete("/me/sessions/{sid}", "revokeMySession")
+                .parameter(uuid_path("sid"))
+                .parameter(IdempotencyKey)
+                .response(RouteResponse::no_content("204").sets_refresh_cookie())
+                .step_up_when("for another session")
+                .errors(&["not_found", "unauthenticated/step_up_required"]),
+            me_session_delete,
+        ),
+        endpoint(
+            Operation::get("/me/passkeys", "listMyPasskeys")
+                .response(RouteResponse::json::<Items<PasskeyItem>>("200")),
+            me_passkeys,
+        ),
+        endpoint(
+            Operation::delete("/me/passkeys/{id}", "deleteMyPasskey")
+                .parameter(openapi::Parameter::Path {
+                    name: "id",
+                    schema: openapi::schema_of::<String>,
+                })
+                .parameter(IdempotencyKey)
+                .response(RouteResponse::no_content("204"))
+                .step_up()
+                .errors(&["not_found", "unauthenticated/step_up_required"]),
+            me_passkey_delete,
+        ),
+        endpoint(
+            Operation::get("/me/recovery-codes", "countMyRecoveryCodes")
+                .response(RouteResponse::json::<Remaining>("200")),
+            me_recovery_codes,
+        ),
+        endpoint(
+            Operation::post("/me/recovery-codes", "newMyRecoveryCodes")
+                .parameter(IdempotencyKey)
+                .response(RouteResponse::json::<wire::CodesBody<'static>>("200"))
+                .step_up()
+                .errors(&["unauthenticated/step_up_required"]),
+            me_recovery_codes_new,
+        ),
+        endpoint(
+            Operation::get("/me/recovery-requests", "listMyRecoveryRequests")
+                .response(RouteResponse::json::<Items<RecoveryRequestItem>>("200")),
+            me_recovery_requests,
+        ),
+        endpoint(
+            Operation::delete("/me/recovery-requests/{id}", "cancelMyRecoveryRequest")
+                .parameter(uuid_path("id"))
+                .parameter(IdempotencyKey)
+                .response(RouteResponse::no_content("204"))
+                .errors(&["not_found"]),
+            me_recovery_request_cancel,
+        ),
+        endpoint(
+            Operation::post(
+                "/me/recovery-requests/{id}/approve",
+                "approveMyRecoveryRequest",
+            )
+            .parameter(uuid_path("id"))
+            .parameter(IdempotencyKey)
+            .response(RouteResponse::no_content("204"))
+            .step_up()
+            .errors(&["not_found", "unauthenticated/step_up_required"]),
+            me_recovery_request_approve,
+        ),
+    ]
 }
 
 /// The client source (`[R12]`: IPv4 /32, IPv6 /64) from the connection.
@@ -265,11 +503,13 @@ fn no_store(mut r: Response) -> Response {
     r
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct LoginStartReq {
     tenant: String,
     login: String,
+    #[schemars(with = "cs_api::openapi::Base64Url")]
     credential_request: String,
 }
 
@@ -285,10 +525,12 @@ async fn login_start(
     out(o, |v| wire::login_start(&v))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct LoginFinishReq {
     login_txn: String,
+    #[schemars(with = "cs_api::openapi::Base64Url")]
     credential_finalization: String,
 }
 
@@ -357,16 +599,31 @@ fn user_agent(headers: &HeaderMap) -> Option<String> {
 
 /// Either `{grant, login, registration_request}` (setup link) or, with the session's access
 /// token, `{purpose, registration_request}` (rev 9; a `login` is refused).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct RegisterStartReq {
     #[serde(default)]
+    #[schemars(with = "String")]
     grant: Option<String>,
     #[serde(default)]
+    #[schemars(with = "String")]
     login: Option<String>,
     #[serde(default)]
+    #[schemars(with = "RegistrationPurpose")]
     purpose: Option<String>,
+    #[schemars(with = "cs_api::openapi::Base64Url")]
     registration_request: String,
+}
+
+/// `purpose` values of a session re-registration (M1 rev 9). The service checks them; this
+/// type only states them in the route table.
+#[derive(JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars", rename_all = "snake_case")]
+#[allow(dead_code)]
+enum RegistrationPurpose {
+    PasswordChange,
+    KsfUpgrade,
 }
 
 fn field_invalid(pointer: &str, detail: &str) -> ApiError {
@@ -420,10 +677,12 @@ async fn register_start(
     out(o, |v| wire::register_start(&v))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct RegisterFinishReq {
     registration_txn: String,
+    #[schemars(with = "cs_api::openapi::Base64Url")]
     registration_upload: String,
 }
 
@@ -552,9 +811,11 @@ async fn claims_of(
     Ok(auth.authorize(authorization, &c).await?)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct ReauthStartReq {
+    #[schemars(with = "cs_api::openapi::Base64Url")]
     credential_request: String,
 }
 
@@ -572,10 +833,12 @@ async fn reauth_start(
     out(o, |v| wire::reauth_start(&v))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct ReauthFinishReq {
     reauth_txn: String,
+    #[schemars(with = "cs_api::openapi::Base64Url")]
     credential_finalization: String,
 }
 
@@ -622,7 +885,8 @@ async fn optional_claims(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
@@ -639,14 +903,17 @@ async fn wa_register_start(
     out(o, |s| wire::ceremony_start(CeremonyField::Registration, &s))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct WaRegisterFinishReq {
     registration_txn: String,
+    #[schemars(with = "cs_api::openapi::JsonObject")]
     credential: serde_json::Value,
     /// Missing, empty or > 100 characters (trimmed): `invalid_request` at `/label`, and the
     /// registration txn is not consumed.
     #[serde(default)]
+    #[schemars(with = "String")]
     label: Option<String>,
 }
 
@@ -672,7 +939,8 @@ async fn wa_register_finish(
     out(o, |p| Reply::json(200, &p))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct WaLoginStartReq {
     tenant: String,
@@ -689,10 +957,12 @@ async fn wa_login_start(
     out(o, |s| wire::ceremony_start(CeremonyField::Login, &s))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct WaLoginFinishReq {
     login_txn: String,
+    #[schemars(with = "cs_api::openapi::JsonObject")]
     credential: serde_json::Value,
 }
 
@@ -719,10 +989,12 @@ async fn wa_login_finish(
     out(o, |a| wire::authenticated(&a))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct WaAssertStartReq {
     #[serde(default)]
+    #[schemars(with = "String")]
     auth_txn: Option<String>,
 }
 
@@ -741,10 +1013,12 @@ async fn wa_assert_start(
     out(o, |s| wire::ceremony_start(CeremonyField::Assert, &s))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct WaAssertFinishReq {
     assert_txn: String,
+    #[schemars(with = "cs_api::openapi::JsonObject")]
     credential: serde_json::Value,
 }
 
@@ -776,7 +1050,8 @@ async fn wa_assert_finish(
     })
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct MfaRecoveryCodeReq {
     auth_txn: String,
@@ -799,13 +1074,16 @@ async fn mfa_recovery_code(
     out(o, |a| wire::authenticated(&a))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct RecoveryStartReq {
     tenant: String,
     login: String,
+    #[schemars(extend("enum" = ["recovery_code", "email", "device_approval"]))]
     method: String,
     #[serde(default)]
+    #[schemars(with = "String")]
     code: Option<String>,
 }
 
@@ -830,14 +1108,18 @@ async fn recovery_start(
     out(o, |r| wire::recovery_start(&r))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 #[serde(deny_unknown_fields)]
 struct RecoveryStatusReq {
     #[serde(default)]
+    #[schemars(with = "String")]
     token: Option<String>,
     #[serde(default)]
+    #[schemars(with = "String")]
     code: Option<String>,
     #[serde(default)]
+    #[schemars(with = "String")]
     recovery_txn: Option<String>,
 }
 
@@ -869,7 +1151,8 @@ async fn recovery_status(
     out(o, |s| wire::recovery_status(&s))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
 struct Items<T> {
     items: Vec<T>,
 }
@@ -930,7 +1213,8 @@ async fn me_passkey_delete(
     out(o, |()| Ok(wire::no_content(false)))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars", deny_unknown_fields)]
 struct Remaining {
     remaining: i64,
 }

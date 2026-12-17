@@ -1,0 +1,49 @@
+# M2 operations of the frozen OpenAPI document (m2.yaml) not yet in the route table.
+#
+# Milestone branch only (TL ruling R4): each M2 endpoint slice removes the operations it
+# implements, and the drift check (crates/cs/tests/openapi_drift.rs) fails when a listed
+# operation is generated, when a frozen operation is neither generated nor listed, and when a
+# line names no frozen operation. All M1 routes are in the route table, never here. This list
+# must be empty and this file deleted before the milestone branch merges to main (M2-Q7).
+#
+# One `METHOD /path` per line, path relative to the server URL /api/v2.
+GET /spaces
+POST /spaces
+POST /resources
+GET /resources/{id}
+PATCH /resources/{id}
+POST /resources/{id}/move
+POST /resources/{id}/trash
+POST /resources/{id}/restore
+GET /resources/{id}/children
+GET /trash
+POST /bulk/move
+GET /operations/{id}
+GET /resources/{id}/shares
+POST /resources/{id}/shares
+PATCH /resources/{id}/shares/{share_id}
+DELETE /resources/{id}/shares/{share_id}
+PUT /resources/{id}/inheritance
+GET /resources/{id}/link-shares
+POST /resources/{id}/link-shares
+DELETE /resources/{id}/link-shares/{link_share_id}
+POST /link-shares/open
+POST /authz/check
+GET /directory/users
+GET /directory/groups
+GET /admin/users
+POST /admin/users
+GET /admin/users/{id}
+PATCH /admin/users/{id}
+POST /admin/users/{id}/setup-link
+POST /admin/users/{id}/recovery
+GET /admin/groups
+POST /admin/groups
+GET /admin/groups/{id}/members
+PUT /admin/groups/{id}/members/{member_id}
+DELETE /admin/groups/{id}/members/{member_id}
+GET /admin/roles
+PUT /admin/roles/{role}/members/{subject_id}
+DELETE /admin/roles/{role}/members/{subject_id}
+GET /admin/policy
+PATCH /admin/policy

@@ -329,8 +329,15 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
         Duration::from_millis(api.readiness_timeout_ms),
     );
     let max_body = usize::try_from(api.max_body_bytes).unwrap_or(usize::MAX);
+    // `GET /api/v2/openapi.json` (M2 contract §8.8) serves the document generated from the
+    // route tables, whether or not the identity domain is configured on this node.
+    let api_document = cs_api::openapi::api_document(
+        cs_identity::http::route_table()
+            .iter()
+            .map(cs_api::openapi::Route::operation),
+    );
     // Identity routes (M1 contract §2, §3) need the identity domain and a KMS.
-    let mut routes = cs_api::public_routes();
+    let mut routes = cs_api::public_routes().merge(cs_api::openapi::openapi_router(&api_document));
     match (identity_pool, kms) {
         (Some(pool), Some(kms)) => {
             let auth = cs_identity::auth::AuthService::new(

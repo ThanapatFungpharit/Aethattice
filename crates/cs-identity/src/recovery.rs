@@ -216,12 +216,18 @@ impl RecoveryStatus {
 }
 
 /// One entry of `GET /api/v2/me/recovery-requests`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, cs_api::openapi::schemars::JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars", deny_unknown_fields)]
 pub struct RecoveryRequestItem {
+    #[schemars(with = "cs_api::openapi::Uuid")]
     pub id: Uuid,
+    #[schemars(extend("enum" = ["email", "device_approval"]))]
     pub method: String,
+    #[schemars(extend("enum" = ["pending", "granted"]))]
     pub state: String,
+    #[schemars(with = "cs_api::openapi::Timestamp")]
     pub created_at: String,
+    #[schemars(with = "Option<cs_api::openapi::Timestamp>")]
     pub available_at: Option<String>,
     pub requester_user_agent: Option<String>,
 }

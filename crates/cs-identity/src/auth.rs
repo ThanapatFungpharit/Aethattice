@@ -1825,15 +1825,19 @@ impl AuthService {
 }
 
 /// `GET /api/v2/me` body (contract rev 7). `auth_time` is Unix seconds, as in the token.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, cs_api::openapi::schemars::JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars", deny_unknown_fields)]
 pub struct Me {
+    #[schemars(with = "cs_api::openapi::Uuid")]
     pub user_id: String,
+    #[schemars(with = "cs_api::openapi::Uuid")]
     pub tenant_id: String,
     pub login: String,
     pub display_name: Option<String>,
     pub state: String,
     pub amr: Vec<String>,
     pub auth_time: i64,
+    #[schemars(with = "cs_api::openapi::Uuid")]
     pub sid: String,
 }
 
