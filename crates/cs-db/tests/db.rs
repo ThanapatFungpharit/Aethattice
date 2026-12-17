@@ -360,7 +360,7 @@ async fn migrations_are_idempotent_and_report_status() {
     let s = common_migrations().unwrap();
     let r = Migrator::run(pool, &s).await.unwrap();
     assert!(r.applied.is_empty());
-    assert_eq!(r.already_applied, vec![1, 2, 3]);
+    assert_eq!(r.already_applied, vec![1, 2, 3, 4, 5]);
     let st = Migrator::status(pool, &s).await.unwrap();
     assert!(st.is_current());
     let more = s
@@ -1532,4 +1532,439 @@ async fn harness_forgotten_cleanup_fails_loudly() {
     };
     // The databases are still reset by the fallback before the panic.
     drop(t);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Outbox activity (M0 rev 7; M2 contract §1.1, §2.1, §13.1)
+// ---------------------------------------------------------------------------------------------
+
+use cs_db::outbox::{ACTIVITY_SHARDS, ActivityRow, OutboxActivity};
+
+async fn activity_row(pool: &DomainPool, tenant_id: Uuid, partition: i32) -> Option<ActivityRow> {
+    pool.transaction(move |tx| {
+        Box::pin(async move {
+            Ok(sqlx::query_as::<_, ActivityRow>(
+                "SELECT tenant_id, partition, activity_shard, last_sequence FROM outbox_activity \
+                 WHERE tenant_id = $1 AND partition = $2",
+            )
+            .bind(tenant_id)
+            .bind(partition)
+            .fetch_optional(tx.conn())
+            .await?)
+        })
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn activity_row_commits_with_its_event_or_not_at_all() {
+    let Some(t) = setup().await else { return };
+    let pool = t.pool(&D);
+    let tenant = TenantId::generate().unwrap();
+    let key = Uuid::from_bytes([21; 16]);
+    let partition = Outbox::partition_for(&key);
+
+    // Rolled back: neither the event nor the activity row exists.
+    let rolled_back = pool
+        .transaction(move |tx| {
+            Box::pin(async move {
+                Outbox::append(
+                    tx,
+                    NewEvent {
+                        tenant_id: Some(tenant),
+                        event_type: "test.happened",
+                        event_version: 1,
+                        partition_key: key,
+                        payload: &Ev { n: 0 },
+                    },
+                )
+                .await?;
+                Err::<(), _>(DbError::Invalid("abort after append".into()))
+            })
+        })
+        .await;
+    assert!(rolled_back.is_err());
+    assert_eq!(
+        activity_row(pool, tenant.into_uuid(), partition).await,
+        None
+    );
+
+    // Committed: the row exists with the appended sequence and the BLAKE3 shard.
+    let first = append(pool, tenant, key, 1).await;
+    let row = activity_row(pool, tenant.into_uuid(), partition)
+        .await
+        .expect("activity row committed with the event");
+    assert_eq!(row.last_sequence, first.sequence);
+    assert_eq!(
+        row.activity_shard,
+        Outbox::activity_shard_for(&tenant.into_uuid(), partition)
+    );
+
+    // A later append raises last_sequence; the shard of the existing row never changes.
+    let second = append(pool, tenant, key, 2).await;
+    let row = activity_row(pool, tenant.into_uuid(), partition)
+        .await
+        .unwrap();
+    assert_eq!(row.last_sequence, second.sequence);
+    assert_eq!(
+        row.activity_shard,
+        Outbox::activity_shard_for(&tenant.into_uuid(), partition)
+    );
+
+    // Domain-level events (nil tenant) are tracked too.
+    let domain_event = pool
+        .transaction(move |tx| {
+            Box::pin(async move {
+                Outbox::append(
+                    tx,
+                    NewEvent {
+                        tenant_id: None,
+                        event_type: "domain.ticked",
+                        event_version: 1,
+                        partition_key: key,
+                        payload: &Ev { n: 0 },
+                    },
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        activity_row(pool, Uuid::nil(), domain_event.partition)
+            .await
+            .map(|row| row.last_sequence),
+        Some(domain_event.sequence)
+    );
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn late_delete_with_lower_applied_position_removes_nothing_new() {
+    // Also M2 §13.1 test 20 at the database level: a writer that lost a takeover deletes late,
+    // after a new append; the row survives and is polled again, so the new event is applied.
+    let Some(t) = setup().await else { return };
+    let pool = t.pool(&D);
+    let tenant = TenantId::generate().unwrap();
+    let key = Uuid::from_bytes([22; 16]);
+    let partition = Outbox::partition_for(&key);
+    for n in 0..2 {
+        append(pool, tenant, key, n).await;
+    }
+    // The stale consumer read the head at 2 and applied up to it ...
+    let stale_applied_position =
+        OutboxActivity::partition_head(pool, tenant.into_uuid(), partition)
+            .await
+            .unwrap();
+    assert_eq!(stale_applied_position, 2);
+    // ... then a new event committed ...
+    let newest = append(pool, tenant, key, 2).await;
+    // ... and only then the late delete runs: it removes nothing.
+    let deleted =
+        OutboxActivity::delete_taken(pool, tenant.into_uuid(), partition, stale_applied_position)
+            .await
+            .unwrap();
+    assert!(!deleted, "a delete below last_sequence must remove nothing");
+    let row = activity_row(pool, tenant.into_uuid(), partition)
+        .await
+        .expect("row survives the late delete");
+    assert_eq!(row.last_sequence, newest.sequence);
+    // The surviving row is found by the poll, and the new event is readable from it.
+    let polled = OutboxActivity::poll_shard(pool, row.activity_shard, None, 1000)
+        .await
+        .unwrap();
+    assert!(polled.contains(&row));
+    let unapplied_events = Outbox::read(
+        pool,
+        tenant.into_uuid(),
+        partition,
+        stale_applied_position,
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unapplied_events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        vec![newest.sequence]
+    );
+    // A delete at the new head removes the row.
+    assert!(
+        OutboxActivity::delete_taken(pool, tenant.into_uuid(), partition, newest.sequence)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        activity_row(pool, tenant.into_uuid(), partition).await,
+        None
+    );
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn concurrent_append_and_delete_never_leave_an_event_without_a_row() {
+    let Some(t) = setup().await else { return };
+    let pool = t.pool(&D).clone();
+    let tenant = TenantId::generate().unwrap();
+    let key = Uuid::from_bytes([23; 16]);
+    let partition = Outbox::partition_for(&key);
+    let appends_per_writer = 15u32;
+    let writer_count = 3u32;
+
+    let mut writers = Vec::new();
+    for writer_index in 0..writer_count {
+        let writer_pool = pool.clone();
+        writers.push(tokio::spawn(async move {
+            for n in 0..appends_per_writer {
+                append(&writer_pool, tenant, key, writer_index * 1000 + n).await;
+            }
+        }));
+    }
+    // A consumer that keeps taking the row: read the head, "apply" up to it, delete.
+    let consumer_pool = pool.clone();
+    let stop_consumer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let consumer_stop_flag = stop_consumer.clone();
+    let consumer = tokio::spawn(async move {
+        let mut highest_applied_position = 0i64;
+        while !consumer_stop_flag.load(Ordering::SeqCst) {
+            let head =
+                OutboxActivity::partition_head(&consumer_pool, tenant.into_uuid(), partition)
+                    .await
+                    .unwrap();
+            highest_applied_position = highest_applied_position.max(head);
+            OutboxActivity::delete_taken(
+                &consumer_pool,
+                tenant.into_uuid(),
+                partition,
+                highest_applied_position,
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        highest_applied_position
+    });
+    for writer in writers {
+        writer.await.unwrap();
+    }
+    stop_consumer.store(true, Ordering::SeqCst);
+    let highest_applied_position = consumer.await.unwrap();
+
+    let head = OutboxActivity::partition_head(&pool, tenant.into_uuid(), partition)
+        .await
+        .unwrap();
+    assert_eq!(head, i64::from(appends_per_writer * writer_count));
+    // Invariant: either every event was applied, or a row still points at the unapplied ones.
+    match activity_row(&pool, tenant.into_uuid(), partition).await {
+        Some(row) => assert_eq!(row.last_sequence, head),
+        None => assert_eq!(
+            highest_applied_position, head,
+            "row deleted while events after the applied position exist"
+        ),
+    }
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn activity_poll_reads_the_shard_index_never_a_sequential_scan() {
+    let Some(t) = setup().await else { return };
+    let pool = t.pool(&D);
+    // Some rows so the planner sees a non-empty table.
+    for index in 0..40u8 {
+        append(
+            pool,
+            TenantId::generate().unwrap(),
+            Uuid::from_bytes([index; 16]),
+            0,
+        )
+        .await;
+    }
+    let plans: Vec<String> = pool
+        .transaction(|tx| {
+            Box::pin(async move {
+                let mut plans = Vec::new();
+                for statement in [
+                    "EXPLAIN SELECT tenant_id, partition, activity_shard, last_sequence FROM outbox_activity \
+                     WHERE activity_shard = 5 ORDER BY tenant_id ASC, partition ASC LIMIT 100",
+                    "EXPLAIN SELECT tenant_id, partition, activity_shard, last_sequence FROM outbox_activity \
+                     WHERE activity_shard = 5 AND (tenant_id, partition) > ('00000000-0000-0000-0000-000000000000', 0) \
+                     ORDER BY tenant_id ASC, partition ASC LIMIT 100",
+                ] {
+                    let lines: Vec<String> =
+                        sqlx::query_scalar(statement).fetch_all(tx.conn()).await?;
+                    plans.push(lines.join("\n"));
+                }
+                Ok(plans)
+            })
+        })
+        .await
+        .unwrap();
+    for plan in plans {
+        assert!(
+            plan.contains("outbox_activity_activity_shard_idx"),
+            "poll must read the shard index:\n{plan}"
+        );
+        assert!(
+            !plan.contains("Seq Scan"),
+            "poll must never scan sequentially:\n{plan}"
+        );
+    }
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn poll_all_shards_finds_every_partition_with_new_events() {
+    let Some(t) = setup().await else { return };
+    let pool = t.pool(&D);
+    let tenant = TenantId::generate().unwrap();
+    let mut expected_partitions = std::collections::BTreeSet::new();
+    for index in 0..30u8 {
+        let position = append(pool, tenant, Uuid::from_bytes([index; 16]), 0).await;
+        expected_partitions.insert(position.partition);
+    }
+    let polled = OutboxActivity::poll_all_shards(pool, 1000).await.unwrap();
+    let polled_partitions: std::collections::BTreeSet<i32> = polled
+        .iter()
+        .filter(|row| row.tenant_id == tenant.into_uuid())
+        .map(|row| row.partition)
+        .collect();
+    assert_eq!(polled_partitions, expected_partitions);
+    // Paging within a shard resumes after the last row and never repeats one.
+    let busiest_shard = polled[0].activity_shard;
+    let whole_shard = OutboxActivity::poll_shard(pool, busiest_shard, None, 1000)
+        .await
+        .unwrap();
+    let mut paged = Vec::new();
+    let mut resume_after = None;
+    loop {
+        let page = OutboxActivity::poll_shard(pool, busiest_shard, resume_after, 1)
+            .await
+            .unwrap();
+        let Some(last) = page.last() else { break };
+        resume_after = Some((last.tenant_id, last.partition));
+        paged.extend(page);
+    }
+    assert_eq!(paged, whole_shard);
+    // Out-of-range shards and limits are refused.
+    let shard_count = i32::try_from(ACTIVITY_SHARDS).unwrap();
+    assert!(
+        OutboxActivity::poll_shard(pool, shard_count, None, 1)
+            .await
+            .is_err()
+    );
+    assert!(OutboxActivity::poll_shard(pool, -1, None, 1).await.is_err());
+    assert!(OutboxActivity::poll_shard(pool, 0, None, 0).await.is_err());
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn seeding_creates_one_row_per_counter_and_is_safe_to_rerun() {
+    // Fresh domain with only migrations 0001-0003 (as after M1), holding counters and events.
+    let Some(t) = TestDomains::create_with(&[D], RetryPolicy::default()).await else {
+        return;
+    };
+    let pool = t.pool(&D);
+    let before_activity = set(&[
+        (
+            "0001_outbox.expand.sql",
+            include_str!("../migrations/common/0001_outbox.expand.sql"),
+        ),
+        (
+            "0002_idempotency_records.expand.sql",
+            include_str!("../migrations/common/0002_idempotency_records.expand.sql"),
+        ),
+        (
+            "0003_saga_step_receipts.expand.sql",
+            include_str!("../migrations/common/0003_saga_step_receipts.expand.sql"),
+        ),
+    ]);
+    Migrator::run(pool, &before_activity).await.unwrap();
+    let seeded_tenant = TenantId::generate().unwrap().into_uuid();
+    exec_bound(
+        pool,
+        "INSERT INTO outbox_counters (tenant_id, partition, next_sequence) VALUES \
+         ($1, 0, 4), ($1, 7, 2), ('00000000-0000-0000-0000-000000000000', 3, 6)",
+        seeded_tenant,
+    )
+    .await;
+
+    // The full common set creates the table and runs the seeding step.
+    let report = Migrator::run(pool, &common_migrations().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(report.applied, vec![4, 5]);
+    let expectations = [
+        (seeded_tenant, 0, 3),
+        (seeded_tenant, 7, 1),
+        (Uuid::nil(), 3, 5),
+    ];
+    for (tenant_id, partition, last_sequence) in expectations {
+        let row = activity_row(pool, tenant_id, partition)
+            .await
+            .expect("seeded row");
+        assert_eq!(row.last_sequence, last_sequence);
+        assert!((0..64).contains(&row.activity_shard));
+        let sql_shard: i32 = pool
+            .transaction(move |tx| {
+                Box::pin(async move {
+                    Ok(
+                        sqlx::query_scalar("SELECT (yb_hash_code($1::uuid, $2::int) % 64)::int")
+                            .bind(tenant_id)
+                            .bind(partition)
+                            .fetch_one(tx.conn())
+                            .await?,
+                    )
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(row.activity_shard, sql_shard);
+    }
+    // Seeded rows are found by the poll.
+    let polled = OutboxActivity::poll_all_shards(pool, 1000).await.unwrap();
+    assert_eq!(polled.len(), 3);
+
+    // Re-running the seeding step is harmless: existing rows keep their values, and a row a
+    // consumer already took comes back at most with an already-applied position.
+    assert!(
+        OutboxActivity::delete_taken(pool, seeded_tenant, 7, 1)
+            .await
+            .unwrap()
+    );
+    exec(
+        pool,
+        include_str!("../migrations/common/0005_outbox_activity_seed.migrate.sql"),
+    )
+    .await;
+    assert_eq!(
+        activity_row(pool, seeded_tenant, 7)
+            .await
+            .map(|row| row.last_sequence),
+        Some(1),
+        "re-running seeds the taken partition again from its counter, which is harmless"
+    );
+    assert_eq!(
+        activity_row(pool, seeded_tenant, 0)
+            .await
+            .map(|row| row.last_sequence),
+        Some(3)
+    );
+    t.cleanup().await;
+}
+
+async fn exec_bound(pool: &DomainPool, sql: &'static str, bound_tenant_id: Uuid) {
+    pool.transaction(move |tx| {
+        Box::pin(async move {
+            sqlx::query(sql)
+                .bind(bound_tenant_id)
+                .execute(tx.conn())
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
 }
