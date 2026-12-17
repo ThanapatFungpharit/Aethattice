@@ -8,7 +8,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 |---|---|
 | M0 Foundations | Gate passed. Merged to `main`. `docs/qa/M0-gate.md` |
 | M1 Identity | Gate passed 2026-11-26. Merged to `main` (5c34fea). `docs/qa/M1-gate.md` §7.5 |
-| M2 Resources and authorization | Contract frozen 2026-12-17 (`docs/contracts/M2-resources-authz.md` rev 8, PR #1). Implementation **not started** |
+| M2 Resources and authorization | Contract frozen 2026-12-17 (`docs/contracts/M2-resources-authz.md` rev 9, PR #1). Implementation **not started** |
 | M3 Object storage (single node) | Approved, not started |
 | M4–M9 | Planned, **not approved**. The owner must approve the scope first |
 
@@ -16,7 +16,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 - **Contracts:**
   - `docs/contracts/M0-foundations.md` is at rev 7 (M2 amendments: partial `control` role, authz and listing-cursor keys, `outbox_activity`).
   - `docs/contracts/M1-identity.md` is at rev 17 (`av` is the epoch pair, `disable_user`, `identity.setup_link.completed`).
-  - `docs/contracts/M2-resources-authz.md` is at rev 8, frozen. Its HTTP surface, with M1's, is `docs/contracts/openapi/m2.yaml`.
+  - `docs/contracts/M2-resources-authz.md` is at rev 9, frozen. Its HTTP surface, with M1's, is `docs/contracts/openapi/m2.yaml`.
   - Every ruling made during the milestone is in the contract's changelog and inline as "(rev N)".
 - **Traceability:** `docs/traceability.md`. No M1 row is open. Rows outside the M1 scope were moved to the milestone that delivers them (commit 326e08b). The M2 freeze added 26-6 … 26-8 and split the rows that have an M2 portion and a later one (M2 contract §12, §15.4).
 
@@ -83,8 +83,8 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 
 ## Next step: M2 implementation
 
-1. The M2 contract is frozen (rev 8). Start the slice agents on `milestone/m2-resources-authz` from it: spaces, resource registry, hierarchy and lifecycle, journal shards, tuples and the authz projection, ADS with signed consistency contexts, the revocation feed and heartbeat, sharing and link shares, trash and restore, HMAC cursors and listings, directory and admin API, frontend (shell, share dialog, pickers, listings, admin pages). During implementation, rulings become contract revisions as before.
-2. M0 code changes that M0 rev 7 lists come first, since M2 builds on them: migration `0004_outbox_activity` (key `((tenant_id, partition) HASH)`, poll index, seeding), the `Outbox::append` upsert, the partial `control` role and the new KMS keys.
+1. The M2 contract is frozen (rev 9). Start the slice agents on `milestone/m2-resources-authz` from it: spaces, resource registry, hierarchy and lifecycle, journal shards, tuples and the authz projection, ADS with signed consistency contexts, the revocation feed and heartbeat, sharing and link shares, trash and restore, HMAC cursors and listings, directory and admin API, frontend (shell, share dialog, pickers, listings, admin pages). During implementation, rulings become contract revisions as before.
+2. M0 code changes that M0 rev 7 lists come first, since M2 builds on them: migration `0004_outbox_activity` (key `((tenant_id, partition) HASH)`, poll index, SQL seeding with `yb_hash_code(tenant_id, partition) % 64`), the `Outbox::append` upsert, the partial `control` role and the new KMS keys.
 3. The first M2 backend change that adds a route also adds the CI check that generates the OpenAPI document from the routes and compares it with `docs/contracts/openapi/m2.yaml` (M2 §8.8).
 4. The M2 gate (plan §5, M2 contract §13) covers:
    - a cross-tenant suite (L.5 subset);

@@ -3,7 +3,7 @@ info:
   title: Cloud System API (/api/v2), M1 and M2 surface
   version: "m2-frozen-2026-12-17"
   description: |
-    Frozen with `docs/contracts/M2-resources-authz.md` (rev 8, §8.8) and
+    Frozen with `docs/contracts/M2-resources-authz.md` (rev 9, §8.8) and
     `docs/contracts/M1-identity.md` (rev 17). Written by hand at the M2 freeze from
     M2 §8.1–§8.7 and the M1 wire shapes (M1 §2–§4 and the implemented routes in
     `crates/cs-identity/src/http.rs`). M1 had no frozen OpenAPI document before this one.
