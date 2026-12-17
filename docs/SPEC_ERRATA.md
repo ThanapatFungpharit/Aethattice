@@ -67,16 +67,16 @@ Owner decision `N8` (2026-12-17): these M2 policies are frozen with provisional 
 |---|---|---|---|
 | Heartbeat interval h | 250 ms | 100–500 ms, and h + p ≤ 500 ms | M2 contract §2.3, §11 (provisional, N8) |
 | Consumer poll interval q | 100 ms | 50–500 ms | M2 contract §11 (provisional, N8) |
-| Tenant sampling interval H / projection lag bound L_p | 100 ms / S/2 | H + L_p ≤ S − q | M2 contract §2.5, §11 (provisional, N8) |
+| Tenant sampling interval H / projection lag bound L_p | 100 ms / S/2 (when unset) | H 50 ms–1 s, L_p 200 ms–29 s, and H + L_p ≤ S − q | M2 contract §2.5, §11 (provisional, N8); ranges M2 contract rev 10 (owner D1 2026-12-17) |
 | Heartbeat publish budget p | 200 ms | 50–500 ms, with the §2.3 inequalities | M2 contract §2.3, §11 (provisional, N8) |
 | Takeover jitter margin m | 100 ms | 50–500 ms | M2 contract §11 (provisional, N8) |
 | Takeover start budget c | 100 ms | 50–500 ms, with the §2.3 inequalities | M2 contract §2.3, §11 (provisional, N8) |
-| Sequencer takeover delay T_t | h + p + q + m | derived; `check-config` enforces T_t ≥ h + p + q + m and 3q + T_t + c + p < S | M2 contract §2.3 (provisional, N8) |
+| Sequencer takeover delay T_t | h + p + q + m (when unset) | 250 ms–29 s; `check-config` also enforces T_t ≥ h + p + q + m and 3q + T_t + c + p < S | M2 contract §2.3 (provisional, N8); range M2 contract rev 10 (owner D1 2026-12-17) |
 | Write deadline D_w | min(1 s, S/2) | 100 ms to below S | M2 contract §4.5, §11 (provisional, N8) |
 | Folder size sub-rows K | 16 | 4–64 | M2 contract §11 (provisional, N8) |
 | Folder bucketing threshold (size) | 100,000 entries | 10,000–1,000,000 | §19.3 default; range M2 contract §11 (provisional, N8) |
 | Write-rate bucketing threshold / window | 1,000 inserts/s / 10 s | 100–10,000 inserts/s / 5–60 s | M2 contract §11 (provisional, N8) |
-| Bucket count B_new | next power of two ≥ 4 × tablet count, capped at 64 | 2–64 | M2 contract §1.3, §11 (TL pick 2026-12-16; provisional, N8) |
+| Bucket count B_new | next power of two ≥ 4 × tablet count, capped at the bucket cap (default 64) | cap: a power of two, 2–64 | M2 contract §1.3, §11 (TL pick 2026-12-16; provisional, N8); power of two M2 contract rev 10 |
 | Listing page size | 100 | 1–1000 | M2 contract §11 (provisional, N8) |
 | Listing scan budget per page | 1,000 entries | 100–10,000 | M2 contract §11 (provisional, N8) |
 | Listing cursor lifetime | 1 h | 5 min–24 h | M2 contract §11 (provisional, N8) |
@@ -91,7 +91,7 @@ Owner decision `N8` (2026-12-17): these M2 policies are frozen with provisional 
 | Link password attempts (per link and per source) | 10 per 15 min | 3–100 per 15 min | M2 contract §5.2, §11 (provisional, N8) |
 | Share and link expiry reconciler period | 1 s | 1 s–S | M2 contract §11 (provisional, N8) |
 | Projection reconciler full pass | 24 h | 1–168 h | M2 contract §2.7, §11 (provisional, N8) |
-| Revocation record retention | 24 h and at least the recovery window | 24 h–30 d | M2 contract §11 (provisional, N8) |
+| Revocation record retention | 24 h and at least the recovery window | 24 h–30 d; the recovery-window floor is checked from M8, when that policy exists | M2 contract §11 (provisional, N8); floor timing M2 contract rev 10 |
 | Trash retention | 30 d | 1–365 d | §4.4 default; range M2 contract §11 (provisional, N8) |
 | External sharing / link sharing (tenant) | per tenant | `allow`, `deny` (`require_admin_approval` in M4) | M2 contract §11 (provisional, N8) |
 
