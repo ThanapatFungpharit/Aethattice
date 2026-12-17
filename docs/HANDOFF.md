@@ -12,7 +12,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 | M3 Object storage (single node) | Approved, not started |
 | M4–M9 | Planned, **not approved**. The owner must approve the scope first |
 
-- **Spec:** v2.4.2 (errata C1–C13). C13 is the table of policy safe ranges. Add to it whenever a new policy without a spec range appears, and get owner approval for each addition.
+- **Spec:** v2.4.3 (errata C1–C16). C13 is the table of policy safe ranges. Add to it whenever a new policy without a spec range appears, and get owner approval for each addition.
 - **Contracts:**
   - `docs/contracts/M0-foundations.md` is at rev 6.
   - `docs/contracts/M1-identity.md` is at rev 16.
