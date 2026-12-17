@@ -2191,3 +2191,133 @@ async fn reregister_signal_and_ksf_upgrade() {
     assert_ne!(s, StatusCode::NO_CONTENT);
     e.cleanup().await;
 }
+
+/// M1 contract §1 rev 17: completing a first-administrator setup link writes
+/// `identity.setup_link.completed` (tenant, user, purpose) in the transaction that consumes the
+/// link, once; the payload never carries the link token or its hash.
+#[tokio::test]
+async fn setup_link_completion_writes_one_completed_event() {
+    let Some(e) = env().await else { return };
+    let ten = e.admin.create_tenant("Acme").await.unwrap().tenant_id;
+    let grant = invited(&e, ten, "admin@acme.test").await;
+    assert_eq!(
+        scalar_i64(
+            e.pool(),
+            "SELECT count(*) FROM outbox WHERE event_type = 'identity.setup_link.completed'"
+        )
+        .await,
+        0,
+        "issuing a link does not complete it"
+    );
+    assert_eq!(
+        register(&e, ten, &grant, "admin@acme.test", "correct horse").await,
+        StatusCode::NO_CONTENT
+    );
+    // A second use of the consumed link is refused and writes nothing more.
+    let second_attempt =
+        ClientRegistration::<Suite>::start(&mut rand_core_06::OsRng, b"other horse").unwrap();
+    let (status, _, _) = e
+        .post(
+            "/api/v2/auth/opaque/register/start",
+            json!({"grant": grant, "login": "admin@acme.test", "registration_request": b64(&second_attempt.message.serialize())}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let completed_payloads: Vec<Vec<u8>> = e
+        .pool()
+        .read_snapshot(|tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "SELECT payload FROM outbox WHERE event_type = 'identity.setup_link.completed'",
+                )
+                .fetch_all(tx.conn())
+                .await?)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(completed_payloads.len(), 1);
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct SetupLinkCompleted {
+        tenant_id: TenantId,
+        user_id: cs_common::id::UserId,
+        purpose: String,
+    }
+    let completed: SetupLinkCompleted =
+        cs_crypto::cbor::from_canonical(&completed_payloads[0], 65536).unwrap();
+    let admin_user_id: uuid::Uuid = e
+        .pool()
+        .read_snapshot(|tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "SELECT user_id FROM users WHERE login = 'admin@acme.test' AND status = 'active'",
+                )
+                .fetch_one(tx.conn())
+                .await?)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(completed.tenant_id, ten);
+    assert_eq!(completed.user_id.as_uuid(), &admin_user_id);
+    assert_eq!(completed.purpose, "first_admin");
+    // The event commits with the consumption: the used link, the activation and the event are
+    // all there together.
+    assert_eq!(
+        scalar_i64(
+            e.pool(),
+            "SELECT count(*) FROM setup_links WHERE state = 'used'"
+        )
+        .await,
+        1
+    );
+    let token_hash = cs_identity::token::TokenHash::of(&grant);
+    assert!(
+        !completed_payloads[0]
+            .windows(32)
+            .any(|window| window == token_hash.as_bytes().as_slice()),
+        "the event must not carry the link's hash"
+    );
+    assert!(
+        !completed_payloads[0]
+            .windows(grant.len())
+            .any(|window| window == grant.as_bytes()),
+        "the event must not carry the link token"
+    );
+    e.cleanup().await;
+}
+
+/// M1 contract §1 rev 17: a disabled user can no longer sign in.
+#[tokio::test]
+async fn disabled_user_cannot_sign_in() {
+    let Some(e) = env().await else { return };
+    let ten = e.admin.create_tenant("Acme").await.unwrap().tenant_id;
+    let grant = invited(&e, ten, "alice@acme.test").await;
+    assert_eq!(
+        register(&e, ten, &grant, "alice@acme.test", "pw").await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, refresh_token, _) = login(&e, ten, "alice@acme.test", "pw").await.unwrap();
+    let alice_user_id: uuid::Uuid = e
+        .pool()
+        .read_snapshot(|tx| {
+            Box::pin(async move {
+                Ok(
+                    sqlx::query_scalar("SELECT user_id FROM users WHERE login = 'alice@acme.test'")
+                        .fetch_one(tx.conn())
+                        .await?,
+                )
+            })
+        })
+        .await
+        .unwrap();
+    let alice = cs_common::id::UserId::from_uuid(alice_user_id).unwrap();
+    let disabled = e.admin.disable_user(ten, alice, None).await.unwrap();
+    assert!(disabled.changed);
+    assert!(login(&e, ten, "alice@acme.test", "pw").await.is_err());
+    // Refresh of the session opened before the disable is not checked here: M1 refresh does not
+    // read the user's status and the contract (M1 §1 rev 17) leaves sessions to M2's revocation
+    // path, so the behaviour is waiting on the TL (PR note) rather than fixed by this test.
+    let _ = refresh_token;
+    e.cleanup().await;
+}
