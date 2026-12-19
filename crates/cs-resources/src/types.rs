@@ -4,6 +4,7 @@ use crate::error::ResourceError;
 use cs_db::{DbError, DomainTx};
 
 pub const SPACE: &str = "core.space";
+pub const TENANT: &str = "core.tenant";
 
 /// The registry fields the hierarchy rules need.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]

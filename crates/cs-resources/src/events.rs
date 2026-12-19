@@ -4,7 +4,7 @@
 use crate::journal::{JournalPosition, Operation};
 use crate::model::{Resource, ResourceState, SpaceKind};
 use crate::space::MoveRule;
-use cs_common::id::{ResourceId, TenantId};
+use cs_common::id::{OperationId, ResourceId, TenantId};
 use cs_db::outbox::{NewEvent, Outbox, OutboxPosition};
 use cs_db::{DbError, DomainTx};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ pub const EVENT_VERSION: i32 = 1;
 
 pub const SPACE_CREATED: &str = "resources.space.created";
 pub const SPACE_POLICY_CHANGED: &str = "resources.space.policy_changed";
+pub const SAGA_STEP: &str = "resources.saga.step";
 pub const BUCKETING_CANDIDATE: &str = "resources.folder.bucketing_candidate";
 
 /// The event of a resource mutation.
@@ -98,10 +99,21 @@ pub struct SpaceCreated {
 pub struct SpacePolicyChanged {
     pub tenant_id: TenantId,
     pub space_id: ResourceId,
-    pub actor: Uuid,
+    pub actor: Option<Uuid>,
     pub moves_in: MoveRule,
     pub moves_out: MoveRule,
     pub version: i64,
+}
+
+/// Payload of `resources.saga.step`: a saga step that changed nothing a consumer may see (contract
+/// §7.6). Consumers only advance past it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SagaStep {
+    pub tenant_id: TenantId,
+    pub operation_id: OperationId,
+    pub saga_type: String,
+    pub step: String,
+    pub resource_id: ResourceId,
 }
 
 pub(crate) async fn append<P: Serialize + Sync>(

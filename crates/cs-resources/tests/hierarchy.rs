@@ -47,7 +47,7 @@ async fn setup() -> Option<(TestDomains, Tree)> {
         pool,
         ctx: WriteContext {
             tenant: TenantId::generate().unwrap(),
-            actor: id().into_uuid(),
+            actor: Some(id().into_uuid()),
             bucketing: BucketingPolicy::from_policy(&Policy::default()),
         },
     };
@@ -413,7 +413,7 @@ async fn creation_is_invisible_until_the_pivot_and_compensates_to_purged() {
         cs_crypto::cbor::from_canonical(&created[1].payload, 64 * 1024).unwrap();
     assert_eq!(
         (payload.kind, payload.owner),
-        (SpaceKind::Shared, tree.ctx.actor)
+        (SpaceKind::Shared, tree.ctx.actor.unwrap())
     );
 
     // Reserved: nobody can use it, and it is in no folder, journal or outbox.
@@ -456,7 +456,7 @@ async fn creation_is_invisible_until_the_pivot_and_compensates_to_purged() {
             event.tuples_added[0].relation.as_str(),
             event.tuples_added[0].subject_id
         ),
-        ("owner", tree.ctx.actor)
+        ("owner", tree.ctx.actor.unwrap())
     );
     let entry = journal::read(
         &tree.pool,
@@ -589,7 +589,7 @@ async fn rename_move_trash_and_restore_follow_f1() {
     let trashed = tree.trash(a).await.unwrap().resource;
     assert_eq!(
         (trashed.state, trashed.trashed_by),
-        (ResourceState::Trashed, Some(tree.ctx.actor))
+        (ResourceState::Trashed, tree.ctx.actor)
     );
     assert!(trashed.trashed_at_us.is_some());
     assert_eq!(trashed.generation, moved.resource.generation + 1);

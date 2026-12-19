@@ -29,7 +29,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy)]
 pub struct WriteContext {
     pub tenant: TenantId,
-    pub actor: Uuid,
+    /// `None` for system actions.
+    pub actor: Option<Uuid>,
     pub bucketing: BucketingPolicy,
 }
 
@@ -38,11 +39,11 @@ pub struct WriteContext {
 pub struct NewResource {
     pub resource_id: ResourceId,
     pub type_name: String,
-    /// `None` only for a space.
+    /// `None` only for a space and the tenant resource.
     pub parent_id: Option<ResourceId>,
     pub name: ResourceName,
-    /// The user who gets the `owner` tuple.
-    pub owner: Uuid,
+    /// The user who gets the `owner` tuple. `None` only for the tenant resource.
+    pub owner: Option<Uuid>,
 }
 
 /// A resource after a write.
@@ -65,8 +66,13 @@ pub async fn reserve(
         let parent = destination(tx, ctx.tenant, parent).await?;
         check_accepts(tx, &parent, &new.type_name).await?;
         parent.check_depth(resource_type.container.then_some(0))?;
-    } else if new.type_name != types::SPACE {
+    } else if new.type_name != types::SPACE && new.type_name != types::TENANT {
         return Err(ResourceError::TypeNotAccepted.into());
+    }
+    if new.owner.is_none() != (new.type_name == types::TENANT) {
+        return Err(DbError::Invalid(
+            "every resource but the tenant resource needs an owner".into(),
+        ));
     }
     sqlx::query(
         "INSERT INTO resources (tenant_id, resource_id, type_name, parent_id, name, sort_key, \
@@ -82,13 +88,16 @@ pub async fn reserve(
     .bind(ctx.actor)
     .execute(tx.conn())
     .await?;
+    let Some(owner) = new.owner else {
+        return Ok(());
+    };
     sqlx::query(
         "INSERT INTO tuples (tenant_id, resource_id, relation, subject_kind, subject_id) \
          VALUES ($1, $2, 'owner', 'user', $3)",
     )
     .bind(ctx.tenant.as_uuid())
     .bind(new.resource_id.as_uuid())
-    .bind(new.owner)
+    .bind(owner)
     .execute(tx.conn())
     .await?;
     Ok(())
@@ -109,7 +118,7 @@ pub async fn activate(
     if before.state != ResourceState::Creating {
         return Err(ResourceError::InvalidTransition.into());
     }
-    if space.is_some() != before.parent_id.is_none() {
+    if space.is_some() != (before.type_name == types::SPACE) {
         return Err(DbError::Invalid(
             "a space needs a kind, and only a space".into(),
         ));
@@ -259,6 +268,9 @@ pub async fn trash(
     resource: ResourceId,
     expected_version: Option<i64>,
 ) -> Result<Written, DbError> {
+    let actor = ctx
+        .actor
+        .ok_or_else(|| DbError::Invalid("a trashed resource records who trashed it".into()))?;
     let (before, space_id) = lock_visible(tx, ctx.tenant, resource).await?;
     check_version(&before, expected_version)?;
     let resource_type = types::require(tx, &before.type_name).await?;
@@ -274,7 +286,7 @@ pub async fn trash(
     }
     let mut after = before.clone();
     after.state = ResourceState::Trashed;
-    after.trashed_by = Some(ctx.actor);
+    after.trashed_by = Some(actor);
     after.generation += 1;
     folder::delete_entry(tx, &before).await?;
     folder::put_entry(tx, &after, resource_type.container).await?;
@@ -536,7 +548,7 @@ async fn record(
     )
     .await?;
     update_row(tx, before.version, &mut after, position).await?;
-    let event = ResourceEvent::new(&after, Some(ctx.actor), position, tuples_added);
+    let event = ResourceEvent::new(&after, ctx.actor, position, tuples_added);
     Ok((after, event))
 }
 
