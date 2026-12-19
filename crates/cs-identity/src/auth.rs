@@ -160,6 +160,13 @@ struct UserUpdated {
     status: &'static str,
 }
 
+#[derive(Serialize)]
+struct SetupLinkCompleted<'a> {
+    tenant_id: TenantId,
+    user_id: UserId,
+    purpose: &'a str,
+}
+
 pub(crate) fn unauthenticated() -> AuthError {
     // One detail for wrong password, unknown account, disabled user and bad txn (§6).
     Error::new(ErrorCode::Unauthenticated)
@@ -2006,18 +2013,17 @@ async fn register_finish_in_tx(
     let (uid, grant) = (t.user.ok_or_else(fail)?, t.grant.ok_or_else(fail)?);
     let user = UserId::from_uuid(uid).map_err(|e| DbError::Invalid(e.to_string()))?;
     // Setup link: consume it (CAS on state).
-    let used = sqlx::query(
+    let used_link_purpose: Option<String> = sqlx::query_scalar(
         "UPDATE setup_links SET state = 'used', used_at = now(), version = version + 1 \
          WHERE tenant_id = $1 AND token_hash = $2 AND user_id = $3 \
-           AND state = 'active' AND expires_at > now()",
+           AND state = 'active' AND expires_at > now() RETURNING purpose",
     )
     .bind(tenant.as_uuid())
     .bind(&grant)
     .bind(uid)
-    .execute(tx.conn())
-    .await?
-    .rows_affected();
-    if used == 1 {
+    .fetch_optional(tx.conn())
+    .await?;
+    if let Some(setup_link_purpose) = used_link_purpose {
         let activated = sqlx::query(
             "UPDATE users SET status = 'active', version = version + 1, updated_at = now() \
              WHERE tenant_id = $1 AND user_id = $2 AND status = 'invited'",
@@ -2058,6 +2064,26 @@ async fn register_finish_in_tx(
                     tenant_id: tenant,
                     user_id: user,
                     status: "active",
+                },
+            },
+        )
+        .await?;
+        // M1 contract §1 rev 17: completing a first-administrator setup link is announced in the
+        // transaction that consumes it; M2's control role writes the first `admin` tuple from it
+        // (M2 contract §7.6.2). The link has no identifier other than its token hash, which no
+        // event carries (as for `identity.setup_link.issued`); at most one link per user is
+        // active, so tenant, user and purpose name it.
+        Outbox::append(
+            tx,
+            NewEvent {
+                tenant_id: Some(tenant),
+                event_type: "identity.setup_link.completed",
+                event_version: 1,
+                partition_key: uid,
+                payload: &SetupLinkCompleted {
+                    tenant_id: tenant,
+                    user_id: user,
+                    purpose: &setup_link_purpose,
                 },
             },
         )

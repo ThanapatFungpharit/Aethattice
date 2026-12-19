@@ -148,6 +148,17 @@ enum UserCmd {
         #[arg(long)]
         verified: bool,
     },
+    /// Disable a user (M1 contract §1 rev 17, `disable_user`): sign-in and refresh stop, and
+    /// `identity.user.disabled` is written for M2's authorization. `--expected-version` makes the
+    /// change conditional on the user's current version.
+    Disable {
+        #[arg(long)]
+        tenant: TenantId,
+        #[arg(long)]
+        user: UserId,
+        #[arg(long)]
+        expected_version: Option<i64>,
+    },
     /// Create an invited user.
     Create {
         #[arg(long)]
@@ -514,6 +525,21 @@ async fn admin_run(
                 .await
                 .map_err(err)?;
             println!("user_id={user} email_verified={verified}");
+        }
+        AdminCmd::User(UserCmd::Disable {
+            tenant,
+            user,
+            expected_version,
+        }) => {
+            let disabled = a
+                .disable_user(tenant, user, expected_version)
+                .await
+                .map_err(err)?;
+            println!("user_id={user}");
+            println!("status=disabled");
+            println!("version={}", disabled.version);
+            println!("changed={}", disabled.changed);
+            println!("revoked_sessions={}", disabled.revoked_sessions);
         }
         AdminCmd::Recovery(RecoveryCmd::Start { tenant, user }) => {
             let link = a.start_recovery(tenant, user).await.map_err(err)?;

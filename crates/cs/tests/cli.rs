@@ -393,6 +393,40 @@ async fn admin_cli_manages_tenants_users_groups_and_setup_links() {
         .unwrap();
     assert_eq!((state.as_str(), u.to_string()), ("active", user.clone()));
 
+    // `cs admin user disable` (M1 contract §1 rev 17): a stale expected version is refused, the
+    // matching one disables, and a repeat changes nothing.
+    let (code, _, err) = admin(&[
+        "user",
+        "disable",
+        "--tenant",
+        &tenant,
+        "--user",
+        &user,
+        "--expected-version",
+        "99",
+    ]);
+    assert_ne!(code, 0);
+    assert!(err.contains("precondition_failed"), "{err}");
+    let (code, out, err) = admin(&[
+        "user",
+        "disable",
+        "--tenant",
+        &tenant,
+        "--user",
+        &user,
+        "--expected-version",
+        "1",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(kv(&out, "status"), "disabled");
+    assert_eq!(kv(&out, "version"), "2");
+    assert_eq!(kv(&out, "changed"), "true");
+    // The user never signed in, so there was no session to end.
+    assert_eq!(kv(&out, "revoked_sessions"), "0");
+    let (code, out, err) = admin(&["user", "disable", "--tenant", &tenant, "--user", &user]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(kv(&out, "changed"), "false");
+
     drop(held);
     t.cleanup().await;
 }

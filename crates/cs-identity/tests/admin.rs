@@ -778,3 +778,124 @@ async fn setup_link_lifetime_and_group_limits_follow_policy() {
     drop(l);
     t.cleanup().await;
 }
+
+/// M1 contract §1 rev 17 `disable_user`: conditional on the user's version, one
+/// `identity.user.disabled` event in the same identity transaction, a repeat changes nothing,
+/// and replaying the user's outbox partition from the start shows created → disabled with the
+/// new version.
+#[tokio::test]
+async fn disable_user_is_conditional_and_writes_one_event() {
+    let Some((t, a)) = setup().await else { return };
+    let p = t.pool(&ID).clone();
+    let ten = a.create_tenant("Acme").await.unwrap().tenant_id;
+    let alice = a.create_user(ten, user("alice@acme.test")).await.unwrap();
+
+    // A stale expected version is refused and writes nothing.
+    let stale = a
+        .disable_user(ten, alice.user_id, Some(alice.version + 1))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&stale), ErrorCode::PreconditionFailed);
+    assert_eq!(
+        a.user(ten, alice.user_id).await.unwrap().unwrap().status,
+        UserStatus::Invited
+    );
+    assert!(
+        events(&p, ten)
+            .await
+            .iter()
+            .all(|(event_type, _)| event_type != "identity.user.disabled")
+    );
+
+    // The matching version disables the user and bumps the version.
+    let disabled = a
+        .disable_user(ten, alice.user_id, Some(alice.version))
+        .await
+        .unwrap();
+    assert!(disabled.changed);
+    assert_eq!(disabled.previous_status, UserStatus::Invited);
+    assert_eq!(disabled.version, alice.version + 1);
+    let stored = a.user(ten, alice.user_id).await.unwrap().unwrap();
+    assert_eq!(stored.status, UserStatus::Disabled);
+    assert_eq!(stored.version, disabled.version);
+
+    // Disabling again (a retry or replay of the command) changes nothing and writes no event;
+    // the old version is now stale.
+    let repeat = a.disable_user(ten, alice.user_id, None).await.unwrap();
+    assert!(!repeat.changed);
+    assert_eq!(repeat.version, disabled.version);
+    assert_eq!(
+        code(
+            &a.disable_user(ten, alice.user_id, Some(alice.version))
+                .await
+                .unwrap_err()
+        ),
+        ErrorCode::PreconditionFailed
+    );
+
+    #[derive(serde::Deserialize)]
+    struct UserDisabledPayload {
+        tenant_id: TenantId,
+        user_id: UserId,
+        previous_status: String,
+        status: String,
+        version: i64,
+    }
+    let disabled_events: Vec<UserDisabledPayload> = events(&p, ten)
+        .await
+        .into_iter()
+        .filter(|(event_type, _)| event_type == "identity.user.disabled")
+        .map(|(_, payload)| cs_crypto::cbor::from_canonical(&payload, 65536).unwrap())
+        .collect();
+    assert_eq!(disabled_events.len(), 1);
+    assert_eq!(disabled_events[0].tenant_id, ten);
+    assert_eq!(disabled_events[0].user_id, alice.user_id);
+    assert_eq!(disabled_events[0].previous_status, "invited");
+    assert_eq!(disabled_events[0].status, "disabled");
+    assert_eq!(disabled_events[0].version, disabled.version);
+
+    // Replay: reading the user's partition from the start gives created, then disabled.
+    let user_partition_events: Vec<String> = p
+        .read_snapshot(move |tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "SELECT event_type FROM outbox WHERE tenant_id = $1 AND event_type LIKE 'identity.user.%' \
+                     ORDER BY partition, sequence",
+                )
+                .bind(ten.as_uuid())
+                .fetch_all(tx.conn())
+                .await?)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        user_partition_events,
+        ["identity.user.created", "identity.user.disabled"]
+    );
+
+    // Unknown user and suspended tenant.
+    assert_eq!(
+        code(
+            &a.disable_user(ten, UserId::generate().unwrap(), None)
+                .await
+                .unwrap_err()
+        ),
+        ErrorCode::NotFound
+    );
+    let other = a.create_tenant("Other").await.unwrap().tenant_id;
+    let bob = a.create_user(other, user("bob@other.test")).await.unwrap();
+    exec(
+        &p,
+        format!(
+            "UPDATE tenants SET state = 'suspended', version = version + 1 WHERE tenant_id = '{other}'"
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code(&a.disable_user(other, bob.user_id, None).await.unwrap_err()),
+        ErrorCode::Conflict
+    );
+    t.cleanup().await;
+}
