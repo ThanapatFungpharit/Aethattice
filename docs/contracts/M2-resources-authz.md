@@ -1,6 +1,6 @@
-# M2 Contracts: Resources and authorization (FROZEN rev 12)
+# M2 Contracts: Resources and authorization (FROZEN rev 13)
 
-- Status: **frozen**, revision 12 (2026-12-19). Changes now go through the TL as a new revision (CLAUDE.md). Rev 7 is the freeze commit: it carries the errata, the M0 and M1 revisions, the OpenAPI document and the traceability rows listed in §15.4, and changes no design. Rev 8 applies the TL's check of the freeze commit: the `outbox_activity` key leads with `tenant_id` (§1.1, §2.1), erratum C17 (§1.1), and two wording fixes (§8.3, §12). Rev 9 says how the seeding step fills `activity_shard` (§2.1, QA finding M2-R47). Rev 10 applies the TL's rulings on the first slice PRs and the owner's decisions D1 and D2 (2026-12-17, §15.5): the two `outbox_activity` migration files and the shard input bytes (§2.1), configurable H, L_p and T_t with C13 ranges (§2.3, §2.5, §11), the retention floor checked from M8 (§2.5, §11), a power-of-two bucket cap (§6, §11), how the cursor key bytes are made (§6), `disable_user` ending sessions (§8.6), and the OpenAPI pending list (§8.8). Rev 11 corrects two transcription errors in `openapi/m2.yaml` found by the drift check (TL ruling on PR #11, §8.8): the passkey `label` is required, and an unbound first-party token without a proof is allowed. Rev 12 records the owner's decision D3: the reconcilers read the source domains as their own restricted user (§0.4, §2.7, §15.5). Rev 2 resolved the eight blocking findings of the QA review on PR #1 (M2-R1 … M2-R8); each resolution is tagged `[R<n>]`, as are the important and minor findings resolved along the way. The rest are listed in §16. Rev 3 records the owner's decisions on all 26 open points (§15). Rev 4 adds the two findings of the N1 placement check (§1.3). Rev 5 answers the QA re-review of revs 2–4 (M2-R29 … M2-R36, tagged the same way), writes up the open findings M2-R10, R11, R14, R15, R21, R23, R24 and R25, records owner points N6–N8 (2026-12-17), and applies the TL's wording note on the N1 check. Rev 6 answers the QA and TL check of rev 5 (M2-R37 … M2-R46) and records owner point N9 (2026-12-17).
+- Status: **frozen**, revision 13 (2026-12-19). Changes now go through the TL as a new revision (CLAUDE.md). Rev 7 is the freeze commit: it carries the errata, the M0 and M1 revisions, the OpenAPI document and the traceability rows listed in §15.4, and changes no design. Rev 8 applies the TL's check of the freeze commit: the `outbox_activity` key leads with `tenant_id` (§1.1, §2.1), erratum C17 (§1.1), and two wording fixes (§8.3, §12). Rev 9 says how the seeding step fills `activity_shard` (§2.1, QA finding M2-R47). Rev 10 applies the TL's rulings on the first slice PRs and the owner's decisions D1 and D2 (2026-12-17, §15.5): the two `outbox_activity` migration files and the shard input bytes (§2.1), configurable H, L_p and T_t with C13 ranges (§2.3, §2.5, §11), the retention floor checked from M8 (§2.5, §11), a power-of-two bucket cap (§6, §11), how the cursor key bytes are made (§6), `disable_user` ending sessions (§8.6), and the OpenAPI pending list (§8.8). Rev 11 corrects two transcription errors in `openapi/m2.yaml` found by the drift check (TL ruling on PR #11, §8.8): the passkey `label` is required, and an unbound first-party token without a proof is allowed. Rev 12 records the owner's decision D3: the reconcilers read the source domains as their own restricted user (§0.4, §2.7, §15.5). Rev 13 settles what building the hierarchy writes showed to be open (D4–D8, §15.6): the space move policy, personal spaces that cannot be trashed, and the rules of §7.5. Rev 2 resolved the eight blocking findings of the QA review on PR #1 (M2-R1 … M2-R8); each resolution is tagged `[R<n>]`, as are the important and minor findings resolved along the way. The rest are listed in §16. Rev 3 records the owner's decisions on all 26 open points (§15). Rev 4 adds the two findings of the N1 placement check (§1.3). Rev 5 answers the QA re-review of revs 2–4 (M2-R29 … M2-R36, tagged the same way), writes up the open findings M2-R10, R11, R14, R15, R21, R23, R24 and R25, records owner points N6–N8 (2026-12-17), and applies the TL's wording note on the N1 check. Rev 6 answers the QA and TL check of rev 5 (M2-R37 … M2-R46) and records owner point N9 (2026-12-17).
 - Owner points are marked `OQ-M2-n` (from rev 1) and `N1`–`N5` (new from the QA review). On 2026-12-16 the owner accepted the recommended option for all 26, and on 2026-12-17 the QA suggestion for N6–N8 and N9 (§15). The N1 placement check is done and the TL signed it off (§1.3); the OQ-M2-20 method is approved (§9.1). A value still marked "proposed" is a design proposal for TL and QA review, not an owner point.
 - Spec: §4 (all), §5.1, §5.5, §5.7, §6 (all), §14.1, §14.3, §15.2, §18.3, §18.4, §18.5, §19.1, §19.3, §26 R2 and R7, App. C (C.1–C.3), D, E, F.1, H.5, I.2–I.3, L.5, L.6. Errata: C8, C13, C14–C17 (spec v2.4.3).
 - Builds on `M0-foundations.md` (rev 8) and `M1-identity.md` (rev 18). HTTP surface: `openapi/m2.yaml` (§8.8).
@@ -57,13 +57,13 @@ All tables follow App. E: `tenant_id` first, CAS `version` columns, database-set
 | `resource_types` | `(type_name) HASH` | registered type: container flag, accepted child types, content binding kind, trashable, visibility, schema reference `(type_name, schema_version)`, `declared_by`, version (§0.6). Global, not tenant-scoped |
 | `resources` | `((tenant_id, resource_id) HASH)` | type, `parent_id` (null only for spaces and the tenant resource), name, `sort_key` (normalized name), owner, creator, state CHECK (`creating`,`active`,`trashed`,`purging`,`purged`), `trashed_at`, `trashed_by`, retention and legal-hold flags, `acl_version` bigint, `inherit` bool, `generation` bigint (resource generation, §6.6), `container_height` smallint (§7.4), `last_journal_shard`, `last_journal_seq`, core metadata JSONB (no authz or join fields), created_at, modified_at, version |
 | `resources_trash_idx` | `((tenant_id, trashed_by) HASH, trashed_at DESC, resource_id)` WHERE state = `trashed` | the trash view (§8.3) without a scan |
-| `spaces` | `((tenant_id, space_id) HASH)` | kind CHECK (`personal`,`shared`,`app_private`), owner principal, version. Each space is also a `resources` row of type `core.space` with the same ID. `spaces_personal_idx` UNIQUE `((tenant_id, owner) HASH)` WHERE kind = `personal` makes personal-space provisioning idempotent (§7.6) |
+| `spaces` | `((tenant_id, space_id) HASH)` | kind CHECK (`personal`,`shared`,`app_private`), owner principal, `moves_in` and `moves_out` CHECK (`allow`,`deny`) (§7.4, rev 13), version. Each space is also a `resources` row of type `core.space` with the same ID. `spaces_personal_idx` UNIQUE `((tenant_id, owner) HASH)` WHERE kind = `personal` makes personal-space provisioning idempotent (§7.6) |
 | `tuples` | `((tenant_id, resource_id) HASH, relation, subject_kind, subject_id, subject_relation)` | relationship tuples on a resource (§6.1). `subject_kind` CHECK (`user`, `group`, `link`); a `link` subject is a link share (§5.2) `[R31]`. Tuples written by a share or link carry its `expires_at`. Written in the same resources-domain transaction as the `acl_version` bump and the journal entry |
 | `shares` | `((tenant_id, resource_id) HASH, share_id)` | role, subject, shared_by, optional message, optional expiry, created_at, state CHECK (`active`,`revoked`,`expired`). Written with its tuples (§5) |
 | `link_shares` | `((tenant_id, token_hash) HASH)` | SHA-256 of the whole link token (§5.2), resource_id, share_id, role, audience CHECK (`tenant`,`anyone`), optional password verifier (`OQ-M2-12`), optional expiry, state CHECK (`active`,`revoked`,`expired`), version. Written with its `link` tuple (§5.2) `[R31]`. `link_shares_resource_idx ((tenant_id, resource_id) HASH, share_id)` lists a resource's links |
 | `folder_entries` | `((tenant_id, parent_id, bucket) HASH, sort_key ASC, entry_id ASC)` `[R8]` | one row per child, state copied for filtering, container flag. Key decided in `N1`, placement confirmed; presplit and bucket count per §1.3. Secondary indexes for other sort orders (19.3-7) use the same leading columns: `((tenant_id, parent_id, bucket) HASH, <order key> ASC, entry_id ASC)`. See §1.3 and `N1` |
-| `folder_layout` | `((tenant_id, parent_id) HASH)` | bucket count B (1 below the threshold), migration state during a rebucket (`B_old`, `B_new`, operation reference), version. Read on every listing; written only by the rebucket saga (§7.6), never by entry inserts |
-| `folder_size_counters` | `((tenant_id, parent_id, sub_row) HASH)` | size estimate split over K sub-rows; an insert increments one sub-row chosen at random, which also counts inserts in the current rate window (`window_start`, `window_inserts`) for the write-rate trigger (§6) `[R23]` (`OQ-M2-4`, decided 2026-12-16; K provisional, §11) |
+| `folder_layout` | `((tenant_id, parent_id) HASH)` | bucket count B (1 below the threshold), migration state during a rebucket (`B_old`, `B_new`, operation reference), version. Every container gets its row, with B = 1, in the transaction that activates it; after that only the rebucket saga (§7.6) writes it. Read on every listing. Entry writes read it `FOR SHARE`, so the saga cannot switch or finish a layout while a write that used the old one is open (rev 13) |
+| `folder_size_counters` | `((tenant_id, parent_id, sub_row) HASH)` | size estimate split over K sub-rows; an insert increments one sub-row chosen at random, which also counts inserts in the current rate window (`window_start`, `window_inserts`) for the write-rate trigger (§6) `[R23]`; `candidate_window` is the window that last reported a candidate, so each sub-row reports at most once per window (rev 13) (`OQ-M2-4`, decided 2026-12-16; K provisional, §11) |
 | `journal_shard_counters` | `((tenant_id, shard) HASH)` | next sequence, low watermark, routing generation, version (§19.1). J = 64 default (§11) |
 | `journal_entries` | `((tenant_id, shard) HASH, sequence ASC)` | resource_id, operation, before image, after image (CBOR, bounded so the row stays ≤ 64 KiB), created_at |
 | `bulk_operations` | `((tenant_id, operation_id) HASH)` | per-item plan and per-batch progress of a bulk move or a rebucket (§7.6). The saga record itself lives in the operations domain (M0 §5.4) |
@@ -72,7 +72,7 @@ All tables follow App. E: `tenant_id` first, CAS `version` columns, database-set
 
 Rev 2 removes `space_id` from `resources` (`[R7]`). A cross-space move would otherwise have to rewrite every descendant's `space_id`, which §4.3 forbids ("descendant rows are not rewritten merely because an ancestor moves"). A resource's space is its root ancestor, found by the bounded ancestor walk every write already does (§4.5). Responses still return `space_id`, computed from that walk.
 
-Outbox events (§4.6), each carrying the resource ID, type, new `acl_version` and `generation`, and the journal position: `resources.resource.created|updated|moved|renamed|trashed|restored|purged`, `resources.resource.permissions_changed`, `resources.space.created`, `resources.share.created|revoked`, `resources.link_share.created|revoked` (an expiry is a `revoked` event with reason `expired`). `version_published` is reserved for M3. Every event that can narrow access (permissions_changed, moved, trashed, share revoked or expired, link revoked or expired) is a revocation source for §2. The outbox partition key is the resource ID (M0 §5.2), so all events of one resource are ordered.
+Outbox events (§4.6), each carrying the resource ID, type, new `acl_version` and `generation`, and the journal position: `resources.resource.created|updated|moved|renamed|trashed|restored|purged`, `resources.resource.permissions_changed`, `resources.space.created`, `resources.space.policy_changed` (§7.4, rev 13; it carries the space, both policy values and the policy version, and has no journal entry because no resource changes), `resources.share.created|revoked`, `resources.link_share.created|revoked` (an expiry is a `revoked` event with reason `expired`). `version_published` is reserved for M3. Every event that can narrow access (permissions_changed, moved, trashed, share revoked or expired, link revoked or expired) is a revocation source for §2. The outbox partition key is the resource ID (M0 §5.2), so all events of one resource are ordered.
 
 Hot-spot rules (§4.3, R7, row 26-3):
 - No tenant-wide counter and no exclusive parent-row lock on the write path. Folder entry inserts touch only the `(parent, bucket)` range, one size sub-row and the child's own rows.
@@ -348,18 +348,18 @@ Any identity revocation committed before step 1 is therefore in the decision. A 
 
 ### 7.3 Trash and restore
 
-- Trash (F.1-3, F.1-7): `active → trashed` when the caller is authorized and no lock applies. Trashing a folder marks only the folder; descendants keep their state and are hidden through the trashed ancestor. Trash is a revocation source (narrows visibility). Trashing under a lock returns `locked` (423) `[R26]`.
-- Restore (F.1-4): `trashed → active` when the parent is active, or to a new parent given in the request. Restoring to a new parent runs the §7.4 move checks.
+- Trash (F.1-3, F.1-7): `active → trashed` when the caller is authorized and no lock applies. Trashing a folder marks only the folder; descendants keep their state and are hidden through the trashed ancestor. Trash is a revocation source (narrows visibility). Trashing under a lock returns `locked` (423) `[R26]`. A personal or application-private space, and a resource whose type is not trashable, cannot be trashed: `conflict` with `invalid_transition` (D5, rev 13).
+- Restore (F.1-4): `trashed → active` when the parent is active, or to a new parent given in the request. Restoring to a new parent runs the §7.4 move checks, the space policies included. Restore takes `If-Match` like every other change of a resource (§8.1): shares can change while a resource is trashed, and a restore must not bring it back under sharing the caller has not seen (D6, rev 13).
 - Purge (F.1-5, F.1-6) is M3, with objects. M2 records trash retention (policy default 30 days) but runs no purge.
 
 ### 7.4 Moves `[R7]`
 
-Moves and renames never change state (F.1-8). Move needs permission on source and destination (4.3-8); cross-space moves need both spaces' types and policies to allow it.
+Moves and renames never change state (F.1-8). Move needs permission on source and destination (4.3-8); cross-space moves need both spaces' types and policies to allow it (the space policies below).
 
 A move of resource x under destination d is one resources-domain transaction (READ COMMITTED):
 1. Lock x with `SELECT … FOR UPDATE` and check its expected version and state.
 2. Walk d's ancestor chain hop by hop with `SELECT … FOR SHARE`, one statement per hop, from d up to its space root, at most 256 hops. If x is d or appears on the chain, reject with `invalid_request` and `move_cycle`. This walk is also the §4.5 fence for the destination.
-3. Depth: the §7.2 rule with p = d and depth(d) the chain length. A breach is `invalid_request` with `depth_limit`.
+3. When the source and destination chains end in different space roots, lock both `spaces` rows `FOR SHARE`, one statement per row, and check the space policies (below). Then depth: the §7.2 rule with p = d and depth(d) the chain length. A breach is `invalid_request` with `depth_limit`.
 4. Write x's new parent, the folder entries, the journal entry and the outbox event, and raise `container_height` on d's chain where step 3 shows it is now too low (see below).
 
 Why concurrent moves cannot form a cycle: two moves that would together create a cycle (A under B and B under A, or longer chains through ancestors) each find the other's locked row on their own destination chain, because the moved resource of one is an ancestor of the other's destination before either commits. The shared lock in step 2 then conflicts with the exclusive lock in step 1, so one transaction gets a serialization or deadlock error and is retried by the M0 §5 retry, and the retry sees the committed move and rejects the cycle. The same argument holds for any number of concurrent moves, because each move's chain contains the next move's resource.
@@ -369,6 +369,20 @@ Why concurrent moves cannot form a cycle: two moves that would together create a
 - It never decreases on move-out or trash, so it may overstate. That can only make a move be refused too early, never let the tree exceed 256. Recomputing exact heights is not needed for correctness and is left to a later milestone `[R35]`.
 - A height raise changes only `container_height`: it does not change the row's `version` or `modified_at`, emits no event and is not a revocation, so concurrent `If-Match` edits of that folder never fail because of it `[R34]`. It does take the row's exclusive lock briefly, which the hot-spot test covers.
 - QA found the mechanism sound as an upper bound (re-review of revs 2–4).
+
+**Space policies** (D4, rev 13). Spec §4.3 allows a cross-space move only when the policies of both spaces permit it. Each space has two: `moves_out` (resources may leave the space) and `moves_in` (resources may arrive from another space), each `allow` or `deny`.
+- A move, a restore to a new parent and each item of a bulk move need `moves_out = allow` on the source space and `moves_in = allow` on the destination space, when the two differ. Otherwise the result is `permission_denied` with `cross_space_move_denied`. A move inside one space reads no policy.
+- Defaults: `allow` for personal and shared spaces, `deny` for application-private ones.
+- The holder of `own` on the space reads and changes them (§8.3). The change locks the `spaces` row `FOR UPDATE`, checks and raises that row's `version`, and emits `resources.space.policy_changed`. It changes nobody's access, so it bumps no `acl_version` or `generation` and is not a revocation source.
+- The locks conflict, so a move commits either before the change or under the new value: no move commits after a `deny` on the old one. Moves take only shared locks and do not wait on each other.
+
+### 7.5 Rules common to these writes (rev 13)
+
+- **Order of errors**, after the authorization decision (§9.1): `not_found` (missing, another tenant, or in `creating`, `purging` or `purged`); `resource_trashed` (an ancestor is trashed; for rename and move also the resource itself); `precondition_failed`; `invalid_transition`; `locked`; then for the destination `not_found`, `move_cycle`, `resource_trashed`, `type_not_accepted`, `cross_space_move_denied`, `depth_limit`. A restore checks its own parent only when no new parent is given, so a resource can be restored out of a trashed folder.
+- **Trash and restore on the wrong state:** trashing a trashed resource and restoring an active one are `invalid_transition`.
+- **No-op writes:** a rename to the current name, a move to the current parent and a policy change to the current values succeed and write nothing: no new version, journal entry or event. The version check still applies.
+- **`generation`** rises with a move, a restore to a new parent and a trash, because these can narrow access to the whole subtree. A rename and a restore in place leave it.
+- **System-created resources** (D7): the personal space is named `Personal` and the tenant resource `Tenant`. The names are not taken from the identity domain. The UI shows its own translated label for a personal space that still has this name; its owner can rename it. Their creator and the actor of their events are empty.
 
 ### 7.6 Sagas `[R6]`
 
@@ -475,8 +489,9 @@ Field names are JSON. `id` fields are UUID text (M0 §1). Timestamps are RFC 333
 
 | Type | Fields |
 |---|---|
-| `Resource` | `id`, `urn`, `type`, `name`, `parent_id` (null for spaces), `space_id`, `state`, `owner_id`, `created_at`, `modified_at`, `version`, `inherit`, `trashed_at` (null unless trashed), `capabilities` (list of permissions the caller holds, for action enablement) |
+| `Resource` | `id`, `urn`, `type`, `name`, `parent_id` (null for spaces), `space_id`, `state`, `owner_id`, `created_at`, `modified_at`, `version`, `inherit`, `trashed_at` (null unless trashed), `capabilities` (list of permissions the caller holds, for action enablement; without those the resource can never use: `move` on a space, `trash` on a personal or application-private space, rev 13) |
 | `Space` | `Resource` fields plus `kind` (`personal` \| `shared`) |
+| `SpacePolicy` | `space_id`, `moves_in`, `moves_out` (`allow` \| `deny`), `version` (of the policy, not of the space resource) (rev 13) |
 | `Page<T>` | `items: T[]`, `next_cursor: string \| null` |
 | `Subject` | `{kind: "user" \| "group", id}`; a guest is a `user` whose directory entry has `kind: "guest"` |
 | `Share` | `id`, `resource_id`, `subject: Subject`, `role` (`viewer` \| `commenter` \| `editor` \| `manager` \| `owner`), `shared_by`, `message` (nullable), `expires_at` (nullable), `created_at`, `state` |
@@ -495,12 +510,14 @@ Names: 1–255 Unicode scalar values after NFC normalization, no control charact
 |---|---|---|---|---|---|
 | `GET /spaces` | `?cursor&page_size` | `200 Page<Space>` (caller's personal space and shared spaces they can view) | view, per item | ctx | — |
 | `POST /spaces` | `{name}` (kind `shared`) | `201 Space` or `202 {operation_id, state}`; ctx out | `create_space` on `core.tenant` | saga | `permission_denied` |
+| `GET /spaces/{id}/policy` | — | `200 SpacePolicy` | `own` | ctx | `not_found`, `permission_denied`, `resource_trashed` |
+| `PATCH /spaces/{id}/policy` | `{moves_in?, moves_out?}`, `If-Match` (the policy version) | `200 SpacePolicy` | `own` | — | `not_found` (also when the resource is not a space), `permission_denied`, `resource_trashed`, `precondition_failed` |
 | `GET /resources/{id}` | — | `200 Resource` | `view` | ctx | `not_found`, `resource_trashed` |
-| `POST /resources` | `{parent_id, type, name}` | `201 Resource` or `202 {operation_id, state}`; ctx out | `create_child` on parent | saga | `not_found`, `permission_denied`, `resource_trashed`, `depth_limit`, `invalid_request` (type not accepted by parent) |
+| `POST /resources` | `{parent_id, type, name}` | `201 Resource` or `202 {operation_id, state}`; ctx out | `create_child` on parent | saga | `not_found`, `permission_denied`, `resource_trashed`, `depth_limit`, `type_not_accepted` |
 | `PATCH /resources/{id}` | `{name}`, `If-Match` | `200 Resource` | `edit` | — | `not_found`, `permission_denied`, `resource_trashed`, `precondition_failed` |
-| `POST /resources/{id}/move` | `{parent_id}`, `If-Match` | `200 Resource`; ctx out | `move` on the resource and `create_child` on the destination | — | `not_found`, `permission_denied`, `resource_trashed`, `precondition_failed`, `move_cycle`, `depth_limit`, `invalid_request` (type or cross-space policy) |
+| `POST /resources/{id}/move` | `{parent_id}`, `If-Match` | `200 Resource`; ctx out | `move` on the resource and `create_child` on the destination | — | `not_found`, `permission_denied`, `resource_trashed`, `precondition_failed`, `move_cycle`, `type_not_accepted`, `cross_space_move_denied`, `depth_limit` |
 | `POST /resources/{id}/trash` | `If-Match` | `200 Resource`; ctx out | `trash` | — | `not_found`, `permission_denied`, `resource_trashed`, `precondition_failed`, `locked`, `invalid_transition` |
-| `POST /resources/{id}/restore` | `{parent_id?}` | `200 Resource`; ctx out | `trash` on the resource; `create_child` on a new parent | — | `not_found`, `permission_denied`, `invalid_transition`, `resource_trashed` (parent trashed, no new parent given), `move_cycle`, `depth_limit` |
+| `POST /resources/{id}/restore` | `{parent_id?}`, `If-Match` | `200 Resource`; ctx out | `trash` on the resource; `create_child` on a new parent | — | `not_found`, `permission_denied`, `invalid_transition`, `resource_trashed` (parent or destination trashed), `precondition_failed`, `move_cycle`, `type_not_accepted`, `cross_space_move_denied`, `depth_limit` |
 | `GET /resources/{id}/children` | `?order=name\|modified&direction&cursor&page_size` | `200 Page<Resource>` | `view` on the folder; each item filtered by `view` | ctx | `not_found`, `resource_trashed`, `cursor_invalid` |
 | `GET /trash` | `?cursor&page_size` | `200 Page<Resource>` (resources the caller trashed and can still restore) | `trash`, per item | ctx | `cursor_invalid` |
 | `POST /bulk/move` | `{items: id[] (1–1000), parent_id}` | `202 {operation_id, state}` | per item as move | saga | `not_found` (destination), `permission_denied` (destination). Per-item failures are reported in `Operation.result`, not as the response |
@@ -616,7 +633,9 @@ M1 reserved `av`. M2 defines it as the authorization epoch pair `(global, tenant
 | `cursor_invalid` | `invalid_request` | malformed cursor, HMAC failure, or expired cursor of the same tenant, principal and folder (§6) |
 | `move_cycle` | `invalid_request` | the destination is the resource or one of its descendants (§7.4) |
 | `depth_limit` | `invalid_request` | the result would be deeper than 256 (§7.2, §7.4) |
-| `invalid_transition` | `conflict` | lifecycle transition not in F.1 |
+| `type_not_accepted` | `invalid_request` | the parent does not accept this resource type, or the type is not registered (§4.3, rev 13) |
+| `cross_space_move_denied` | `permission_denied` | the policy of the source or the destination space forbids the move (§7.4, rev 13) |
+| `invalid_transition` | `conflict` | lifecycle transition not in F.1, or not allowed for this type or kind of space (§7.3) |
 | `external_sharing_disabled` | `permission_denied` | tenant policy forbids the share target |
 | `link_sharing_disabled` | `permission_denied` | tenant policy forbids link shares |
 | `link_password_required` | `unauthenticated` | the link needs a password, or the password was wrong |
@@ -669,6 +688,7 @@ The owner accepted the decided values on 2026-12-16. On 2026-12-17 the owner dec
 | Revocation record retention | 24 h and at least the recovery window | 24 h – 30 days; the recovery-window floor is checked from M8, when that policy exists | proposed (`[R24]`), floor timing rev 10 |
 | Trash retention | 30 days (§4.4) | 1–365 days | `OQ-M2-16` |
 | External sharing / link sharing (tenant) | per tenant | `allow`, `deny` (`require_admin_approval` in M4) | `OQ-M2-14` |
+| Space move policy `moves_in` / `moves_out` (space) | `allow`; `deny` for application-private spaces | `allow`, `deny` | D4 (rev 13) |
 
 **Fixed format constants.** These are not policies: changing one changes stored layout, so they are not configurable, M0 config does not take them, and they are not C13 policy rows `[R46]`. Each is recorded in the contract and in the M0 rev 7 entry where it touches M0.
 
@@ -744,6 +764,10 @@ From the QA review, each must fail closed:
 21. Start the M2 control role against an identity domain that already holds M1 events: every partition is found and applied, and no tenant stays stale (§2.1) `[R39]`.
 22. `check-config` refuses h + p > 500 ms, D_w ≥ S, and a configuration that breaks 3q + T_t + c + p < S (§2.3, §4.5) `[R37]` `[R40]` `[R41]`.
 23. A read with no consistency token is answered at the current projection; the same read with the token of a just-committed revoke is denied (§3.4) `[R42]`.
+24. Set `moves_out = deny` on a space, or `moves_in = deny` on another, while moves between them are in flight: no move commits after the change; a restore to a parent in the other space and a bulk-move item are refused the same way, and a move inside one space is not (§7.4, rev 13).
+25. Trash a personal space, as its owner and as a manager: `invalid_transition`, and the space stays in `GET /spaces` (§7.3, rev 13).
+26. Change a share on a trashed resource, then restore it with the version read before: `precondition_failed` (§7.3, rev 13).
+27. Create, rename and move entries while a folder switches and finishes its layout: every entry is listed exactly once (§1.1, rev 13).
 
 The M0 outbox tests in `cs-qa-tests` gain, with the M0 rev 7 entry: the activity row commits with its event or not at all; a concurrent append and delete never leave an event without a row; a late delete with a lower applied position removes nothing new `[R38]`; the poll's query plan reads `outbox_activity_activity_shard_idx`, never a sequential scan (rev 8).
 
@@ -840,6 +864,16 @@ From the TL's rulings on the first slice PRs (milestone branch PRs #4, #5 and #9
 - **D2** (PR #9): `disable_user` revokes every session and refresh family of the user in the same identity transaction, writing `identity.session.revoked` for each, and refresh refuses a user or tenant that is not `active` with `unauthenticated` (M1 rev 18, §8.6).
 - **D3** (decided 2026-12-19): the reconcilers read the source domains as a second restricted database user with `SELECT` only on the tables they compare, not as the updater's user, whose rights stay as in §0.4 (§0.4, §2.7).
 
+### 15.6 Decisions from building the hierarchy writes (2026-12-19, rev 13)
+
+On 2026-12-19 the owner told the TL to resolve the contract's open points by what is best, not by what is easiest to build. The options and reasons are in `docs/design/M2-ADR-spaces-and-moves.md`.
+
+- **D4**: each space has the policies `moves_in` and `moves_out`, checked under lock inside the move and changed by the holder of `own` (§1.1, §7.4, §8.3, §11; C13 row).
+- **D5**: personal and application-private spaces cannot be trashed (§7.3, §8.2).
+- **D6**: restore takes `If-Match` (§7.3, §8.3).
+- **D7**: error order, no-op writes, `generation` and the names of system-created resources (§7.5); the codes `type_not_accepted` and `cross_space_move_denied` (§9.2).
+- **D8**: every container has a `folder_layout` row from activation, which entry writes lock `FOR SHARE` (§1.1).
+
 ## 16. QA findings not yet resolved
 
 All blocking and must-fix findings (M2-R1 … R8, R29 … R31, R37 … R42) are addressed above, and so are the findings the re-review listed for rev 5 and the rest of the rev 5 check (R43 … R46). The freeze commit (rev 7) did the freeze items; what is left is at the gate or a TL review item:
@@ -878,6 +912,7 @@ Review items for the TL and QA:
 - The per-tick batching of freshness sampling (§2.5) and the gate budgets for sampling load and activity churn (§13).
 - Earlier items QA has already accepted: `container_height`, removing `space_id` from `resources`, one active writer per cluster, the ADS reading `outbox_counters`. `disable_user` and `identity.setup_link.completed` are in M1 rev 17; M1 rev 18 adds session revocation to `disable_user`, the refresh status check, and the event payload (tenant, user, purpose).
 - Owner point D3 (the reconcilers' database user) is decided, see §15.5 (rev 12).
+- Rev 13 (D4–D8, §15.6) awaits its QA review.
 
 ## Changelog
 - 2026-12-15: draft rev 1, from the owner decisions of 2026-12-15 (v1 one server M0–M5, v2 cluster in M8, minimal `control` role in M2). Committed as PR #1 for QA review.
@@ -892,3 +927,4 @@ Review items for the TL and QA:
 - 2026-12-17: **frozen rev 10**, from the TL's rulings on the first slice PRs and the owner's decisions D1 and D2 (2026-12-17, §15.5). `outbox_activity` arrives in two migration files, `0004_outbox_activity` (`expand`) and `0005_outbox_activity_seed` (`migrate`), and the BLAKE3 shard input is the 16 tenant ID bytes followed by the partition as 4 bytes big-endian (§2.1). H, L_p and T_t are configurable with C13 ranges (§2.3, §2.5, §11). The revocation retention floor of the recovery window is checked from M8 (§2.5, §11). The bucket cap must be a power of two (§6, §11). Cursor key versions are 32 CSPRNG bytes wrapped under `hmac-kek`, because `generate_key` returns no bytes (§6). `disable_user` also ends the user's sessions and refresh refuses an inactive user or tenant (§8.6, M1 rev 18). The OpenAPI check may use a pending list on the milestone branch only, empty before `main` (§8.8). Owner point D3 is listed for M2-19 (§16). M0 rev 8 and M1 rev 18 carry the matching entries.
 - 2026-12-17: **frozen rev 11**, from the TL's ruling on the four contract-vs-code points listed by the M2-10 OpenAPI drift check (PR #11). `openapi/m2.yaml`: `webauthn/register/finish` requires `label` (1–100 characters, M1 §2, §4), and the top-level `security` and the five operations that override it also accept the access token without a `DPoP` proof, for an unbound first-party token (M1 §3); the `accessToken` scheme description says when each form applies (§8.8). No spec, erratum, M0 or M1 change: the code and M1 already agree.
 - 2026-12-19: **frozen rev 12**, from the owner's decision D3. The reconcilers read the source domains as a second restricted user with `SELECT` only on the tables they compare and on `outbox_counters`; the updater's user is unchanged (§0.4, §2.7, §15.5, §16). No other change.
+- 2026-12-19: **frozen rev 13**, D4–D8 (§15.6), decided by the TL under the owner's instruction of the same day. Space policies `moves_in` and `moves_out` with `GET` and `PATCH /spaces/{id}/policy` (§1.1, §7.4, §8.2, §8.3, §11); personal and application-private spaces cannot be trashed (§7.3, §8.2); restore takes `If-Match` (§7.3, §8.3); common write rules in the new §7.5; error codes `type_not_accepted` and `cross_space_move_denied`, the latter under `permission_denied` instead of `invalid_request` (§9.2); `folder_layout` rows from activation and `candidate_window` (§1.1); tests 24–27 (§13.1). `openapi/m2.yaml` and the C13 table carry the matching entries. Not yet reviewed by QA.
