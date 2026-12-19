@@ -82,10 +82,25 @@ fn unknown_nested_key_rejected() {
 fn revocation_staleness_s_range_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let b = base(free_port(), &["api"], dir.path());
-    for ok in [spec::S_DEFAULT_SECS, 1.0, spec::S_MAX_SECS] {
+    for ok in [spec::S_DEFAULT_SECS, spec::S_MAX_SECS] {
         c::config_validate(&c::config_set_revocation_s(&b, ok))
             .unwrap_or_else(|e| panic!("S = {ok}s rejected: {e}"));
     }
+    // S = 1 s stays in range, but since M2 (contract §2.3, §13.1 test 16) the default heartbeat
+    // timings cannot meet it: refused by name with the defaults, accepted once h and p are lowered.
+    let at_minimum = c::config_set_revocation_s(&b, 1.0);
+    let refusal = c::config_validate(&at_minimum).expect_err("S = 1s accepted with M2 defaults");
+    assert!(
+        refusal.contains("3q + T_t + c + p < S") && !refusal.contains("outside the safe range"),
+        "S = 1s must be refused by the takeover inequality, not by its range: {refusal}"
+    );
+    let lowered = at_minimum.replacen(
+        "[policy]\n",
+        "[policy]\nheartbeat_interval_ms = 100\nheartbeat_publish_budget_ms = 100\n",
+        1,
+    );
+    c::config_validate(&lowered)
+        .unwrap_or_else(|e| panic!("S = 1s with h = p = 100 ms rejected: {e}"));
     for bad in [spec::S_MAX_SECS + 1.0, 3600.0, 0.0, -1.0] {
         assert!(
             c::config_validate(&c::config_set_revocation_s(&b, bad)).is_err(),
