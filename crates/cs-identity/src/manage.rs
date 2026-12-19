@@ -391,6 +391,16 @@ pub fn not_found() -> Error {
     Error::new(ErrorCode::NotFound)
 }
 
+async fn user_exists(tx: &mut DomainTx, tenant: TenantId, user: UserId) -> Result<bool, DbError> {
+    let row: Option<(i32,)> =
+        sqlx::query_as("SELECT 1 FROM users WHERE tenant_id = $1 AND user_id = $2")
+            .bind(tenant.as_uuid())
+            .bind(user.as_uuid())
+            .fetch_optional(tx.conn())
+            .await?;
+    Ok(row.is_some())
+}
+
 /// The transaction of [`IdentityAdmin::disable_user`].
 pub async fn disable_user_in_tx(
     tx: &mut DomainTx,
@@ -407,10 +417,12 @@ pub async fn disable_user_in_tx(
     .fetch_optional(tx.conn())
     .await?;
     let Some(row) = row else {
-        return Err(app(
-            ErrorCode::Conflict,
-            "the user is unknown or already disabled",
-        ));
+        // rev 16 (2) M2-F2: an unknown or foreign user is `not_found`; `conflict` only for a
+        // known user already in the target state.
+        if !user_exists(tx, tenant, user).await? {
+            return Err(DbError::app(not_found()));
+        }
+        return Err(app(ErrorCode::Conflict, "the user is already disabled"));
     };
     let v = user_of(row);
     revoke_user_sessions(tx, tenant, user).await?;
@@ -452,10 +464,12 @@ pub async fn enable_user_in_tx(
     .fetch_optional(tx.conn())
     .await?;
     let Some(row) = row else {
-        return Err(app(
-            ErrorCode::Conflict,
-            "the user is unknown or not disabled",
-        ));
+        // rev 16 (2) M2-F2: an unknown or foreign user is `not_found`; `conflict` only for a
+        // known user already in the target state.
+        if !user_exists(tx, tenant, user).await? {
+            return Err(DbError::app(not_found()));
+        }
+        return Err(app(ErrorCode::Conflict, "the user is not disabled"));
     };
     let v = user_of(row);
     let pos = Outbox::append(

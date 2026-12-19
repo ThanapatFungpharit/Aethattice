@@ -593,7 +593,7 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/CreateShare'}
       x-cs-codes: ["conflict", "idempotency_mismatch", "internal", "invalid_request", "locked", "not_found", "outcome_unknown", "permission_denied", "precondition_failed", "resource_trashed", "unauthenticated", "unavailable"]
-      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "external_sharing_disabled", "group_complexity_limit", "idempotency_key_required", "invalid", "projection_behind", "projection_rebuilding", "revocation_stale", "role_above_own"]
+      x-cs-error-details: ["authz_complexity", "consistency_token_invalid", "external_sharing_disabled", "group_complexity_limit", "guest_restricted", "idempotency_key_required", "invalid", "projection_behind", "projection_rebuilding", "revocation_stale", "role_above_own"]
       responses:
         '201':
           description: Success.

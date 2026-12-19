@@ -918,6 +918,9 @@ async fn set_role(
     let stored = reauth_loop(|| async {
         let started = Instant::now();
         let d = require_admin(api, c, true).await?;
+        if grant {
+            crate::sharing::require_live_principal(api, c, subject).await?;
+        }
         // [R21]: admins counted as direct `admin` tuples of active users.
         let (expected, active) = if !grant && role == "admin" {
             let (subs, v) = api

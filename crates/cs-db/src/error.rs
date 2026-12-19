@@ -38,6 +38,11 @@ pub enum DbError {
     Invalid(String),
     #[error(transparent)]
     Rand(#[from] cs_crypto::rand::RandError),
+    /// A transient condition outside the database (for example a paused journal shard,
+    /// M2 §4.3): nothing was written; the caller or a saga executor retries later. Never a
+    /// permanent business failure.
+    #[error("busy: {0}")]
+    Busy(String),
 }
 
 impl DbError {
@@ -80,6 +85,9 @@ impl From<DbError> for CsError {
                 .with_cause(e),
             DbError::OutcomeUnknown(_) => CsError::new(ErrorCode::OutcomeUnknown)
                 .with_detail("The write may have committed. Retry with the same Idempotency-Key.")
+                .with_cause(e),
+            DbError::Busy(_) => CsError::new(ErrorCode::Unavailable)
+                .with_retry_after_ms(1000)
                 .with_cause(e),
             DbError::Sqlx(ref s) if is_connection_error(s) => {
                 CsError::new(ErrorCode::Unavailable).with_cause(e)

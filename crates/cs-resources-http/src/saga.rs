@@ -23,8 +23,11 @@ use cs_common::id::{OperationId, ResourceId, UserId};
 use cs_common::secret::Secret;
 use cs_common::vector::DomainId;
 use cs_db::{DbError, DomainTx};
+use cs_db::DomainPool;
+use cs_db::idempotency::{IdempotencyRecords, IdempotencyScope, StoredResponse};
 use cs_ops::saga::{
-    OutboxRef, ReconcileContext, ReconcileVerdict, SagaDefinition, StepContext, StepDef, StepDone,
+    OutboxRef, ReconcileContext, ReconcileVerdict, SagaDefinition, SagaDoc, SagaState,
+    StepContext, StepDef, StepDone, TerminalContext,
 };
 use cs_resources::fence::{FenceEntry, ResourceFence};
 use cs_resources::routing::Router;
@@ -53,6 +56,21 @@ pub struct GuestShareInput {
     pub expires_at_us: Option<i64>,
     pub pending_approval: bool,
     pub fence: Vec<FenceEntry>,
+    /// The request's idempotency claim (rev 16 (5)): whichever node completes the saga
+    /// resolves it. Absent on operations started before rev 16.
+    #[serde(default)]
+    pub idem: Option<IdemClaim>,
+}
+
+/// Where the claim of the request lives and what its response needs (no secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdemClaim {
+    /// The client's `Idempotency-Key` (scope = tenant, saga actor, key).
+    pub key: String,
+    /// Epoch pair of the authorizing decisions.
+    pub epoch: cs_authz::requirement::Epoch,
+    pub resources_cluster: Uuid,
+    pub identity_cluster: Uuid,
 }
 
 impl GuestShareInput {
@@ -366,6 +384,21 @@ impl SagaDefinition for GuestShareSaga {
         })
     }
 
+    fn on_terminal<'a>(
+        &'a self,
+        ctx: &'a TerminalContext<'a>,
+    ) -> BoxFuture<'a, Result<(), DbError>> {
+        Box::pin(async move {
+            let Some(pool) = ctx.pools.get(&DomainId::Resources) else {
+                return Ok(());
+            };
+            resolve_claim(pool, ctx.tenant_id, ctx.actor, ctx.state, ctx.doc)
+                .await
+                .map_err(DbError::app)?;
+            Ok(())
+        })
+    }
+
     fn reconcile<'a>(
         &'a self,
         _ctx: &'a ReconcileContext<'a>,
@@ -374,4 +407,103 @@ impl SagaDefinition for GuestShareSaga {
         // pivot's own record; there is no derived state to compare.
         Box::pin(async move { Ok(ReconcileVerdict::Consistent) })
     }
+}
+
+/// The response the original share-to-email request returns for a terminal guest-share saga
+/// (rev 16 (5)): the uniform [R14] shape for `completed`, the `conflict` problem for
+/// `compensated`, `None` otherwise (the outcome is not known yet). Never a secret [R1].
+pub(crate) fn terminal_response(
+    state: SagaState,
+    doc: &SagaDoc,
+) -> Result<Option<(GuestShareInput, StoredResponse)>, cs_common::Error> {
+    let input: GuestShareInput =
+        cs_crypto::cbor::from_canonical(&doc.input, 64 * 1024).map_err(cs_common::Error::internal)?;
+    let Some(idem) = input.idem.clone() else {
+        return Ok(None);
+    };
+    let stored = match state {
+        SagaState::Completed => {
+            let mut share_state = "active".to_owned();
+            let mut invite = "sent".to_owned();
+            let mut outbox = Vec::new();
+            for s in &doc.steps {
+                let Some(d) = &s.done else { continue };
+                outbox.extend(d.outbox.iter().cloned());
+                if s.name == STEP_SHARE
+                    && let Ok(r) = cs_crypto::cbor::from_canonical::<ShareStepResult>(&d.result, 4096)
+                {
+                    share_state = r.state;
+                }
+                if s.name == STEP_INVITE
+                    && let Ok(r) =
+                        cs_crypto::cbor::from_canonical::<InviteStepResult>(&d.result, 4096)
+                {
+                    invite = r.invite;
+                }
+            }
+            // An active guest needs no invitation; the answer stays the uniform "sent".
+            if invite == "none" {
+                invite = "sent".to_owned();
+            }
+            let w = crate::sharing::written_from(
+                idem.resources_cluster,
+                idem.identity_cluster,
+                &outbox,
+                idem.epoch,
+            )?;
+            crate::handlers::store(
+                axum::http::StatusCode::CREATED,
+                &serde_json::json!({
+                    "share_id": input.share_id.to_string(),
+                    "subject": { "email": input.email },
+                    "role": input.role,
+                    "state": share_state,
+                    "invite": invite,
+                }),
+                &w,
+                None,
+            )?
+        }
+        SagaState::Compensated => crate::handlers::store_problem(&compensated_error())?,
+        _ => return Ok(None),
+    };
+    Ok(Some((input, stored)))
+}
+
+/// The answer to a share-to-email whose saga was compensated.
+pub(crate) fn compensated_error() -> cs_common::Error {
+    cs_common::Error::new(cs_common::error::ErrorCode::Conflict)
+        .with_detail("The share could not be created; retry with a new Idempotency-Key.")
+}
+
+/// Resolve the request's idempotency claim from a terminal saga, in one resources-domain
+/// transaction (any node). Returns the stored response (the first resolution wins), or `None`
+/// when the saga is not terminal or carries no claim.
+pub(crate) async fn resolve_claim(
+    pool: &DomainPool,
+    tenant: cs_common::id::TenantId,
+    actor: cs_common::id::PrincipalId,
+    state: SagaState,
+    doc: &SagaDoc,
+) -> Result<Option<StoredResponse>, cs_common::Error> {
+    let Some((input, stored)) = terminal_response(state, doc)? else {
+        return Ok(None);
+    };
+    let Some(idem) = input.idem else {
+        return Ok(None);
+    };
+    let scope = IdempotencyScope {
+        tenant_id: tenant,
+        principal_id: actor,
+        key: cs_common::idempotency::IdempotencyKey::parse(&idem.key)
+            .map_err(cs_common::Error::internal)?,
+    };
+    let r = pool
+        .transaction(move |tx| {
+            let (scope, stored) = (scope.clone(), stored.clone());
+            Box::pin(async move { IdempotencyRecords::resolve(tx, &scope, &stored).await })
+        })
+        .await
+        .map_err(cs_common::Error::from)?;
+    Ok(r)
 }

@@ -42,7 +42,7 @@ fn user_json(u: &UserView) -> Value {
 }
 
 /// `None`: the full directory; `Some((users, groups))`: the guest filter.
-async fn scope_of(api: &ResourcesApi, c: &Caller) -> Result<Option<(Vec<Uuid>, Vec<Uuid>)>, Error> {
+pub(crate) async fn scope_of(api: &ResourcesApi, c: &Caller) -> Result<Option<(Vec<Uuid>, Vec<Uuid>)>, Error> {
     let user = c.require_user()?;
     let guest = api
         .sharing

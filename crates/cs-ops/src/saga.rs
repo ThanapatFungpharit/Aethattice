@@ -228,6 +228,29 @@ pub trait SagaDefinition: Send + Sync + 'static {
         &'a self,
         ctx: &'a ReconcileContext<'a>,
     ) -> BoxFuture<'a, Result<ReconcileVerdict, DbError>>;
+
+    /// Called once by the executor that moved the operation to `completed` or `compensated`
+    /// (an HTTP node or the reconciler), after that transition committed and outside every
+    /// transaction. Best effort: an error is logged and never undoes the transition, so the
+    /// work must also be reachable from a later read of the terminal record (M2 rev 16 (5):
+    /// resolving the request's idempotency claim). The default does nothing.
+    fn on_terminal<'a>(
+        &'a self,
+        _ctx: &'a TerminalContext<'a>,
+    ) -> BoxFuture<'a, Result<(), DbError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Inputs to [`SagaDefinition::on_terminal`].
+#[derive(Debug)]
+pub struct TerminalContext<'a> {
+    pub operation_id: OperationId,
+    pub tenant_id: TenantId,
+    pub actor: PrincipalId,
+    pub state: SagaState,
+    pub doc: &'a SagaDoc,
+    pub pools: &'a BTreeMap<DomainId, DomainPool>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1071,7 +1094,9 @@ impl SagaExecutor {
                         .find(|i| doc.steps[*i].status == StepStatus::Pending)
                     else {
                         let result = doc.steps[pivot_idx].done.as_ref().map(|d| d.result.clone());
-                        self.cas(&rec, SagaState::Completed, &doc, result).await?;
+                        if self.cas(&rec, SagaState::Completed, &doc, result).await? {
+                            self.terminal(&def, &rec, SagaState::Completed, &doc).await;
+                        }
                         continue;
                     };
                     match self.run_apply(&def, &rec, &steps[i]).await {
@@ -1119,8 +1144,13 @@ impl SagaExecutor {
                     }) else {
                         let result = cs_crypto::cbor::to_canonical(&doc.failure)
                             .map_err(|e| OpsError::Encoding(e.to_string()))?;
-                        self.cas(&rec, SagaState::Compensated, &doc, Some(result))
-                            .await?;
+                        if self
+                            .cas(&rec, SagaState::Compensated, &doc, Some(result))
+                            .await?
+                        {
+                            self.terminal(&def, &rec, SagaState::Compensated, &doc)
+                                .await;
+                        }
                         continue;
                     };
                     match self.run_compensation(&def, &rec, &steps[i]).await {
@@ -1150,6 +1180,27 @@ impl SagaExecutor {
                     return Ok(rec.state);
                 }
             }
+        }
+    }
+
+    /// Run the definition's terminal hook after this executor won the terminal transition.
+    async fn terminal(
+        &self,
+        def: &Arc<dyn SagaDefinition>,
+        rec: &SagaRecord,
+        state: SagaState,
+        doc: &SagaDoc,
+    ) {
+        let ctx = TerminalContext {
+            operation_id: rec.operation_id,
+            tenant_id: rec.tenant_id,
+            actor: rec.actor,
+            state,
+            doc,
+            pools: &self.pools,
+        };
+        if let Err(e) = def.on_terminal(&ctx).await {
+            tracing::warn!(operation_id = %rec.operation_id, error = %e, "saga terminal hook failed");
         }
     }
 

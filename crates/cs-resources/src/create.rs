@@ -412,6 +412,7 @@ impl SagaDefinition for CreationSaga {
                 STEP_ACTIVATE => self.activate(ctx, tx).await,
                 other => Err(DbError::Invalid(format!("unknown creation step {other}"))),
             }
+            .map_err(ResourceError::paused_is_transient)
         })
     }
 
@@ -428,6 +429,7 @@ impl SagaDefinition for CreationSaga {
                     "creation step {other} is not compensable"
                 ))),
             }
+            .map_err(ResourceError::paused_is_transient)
         })
     }
 
@@ -567,7 +569,22 @@ impl crate::service::ResourceService {
                 input: bytes,
             })
             .await?;
-        let state = match exec.drive(tenant, op).await {
+        // §4.3 step 1 (rev 16 (4)): a step routed to a paused shard waits up to the policy
+        // bound for the new routing generation, then answers `unavailable` (retryable); the
+        // operation stays pending and a retry with the same key resumes it.
+        let paused_until = std::time::Instant::now() + self.policy().paused_shard_wait;
+        let drove = loop {
+            match exec.drive(tenant, op).await {
+                Err(cs_ops::saga::OpsError::Db(DbError::Busy(_))) => {
+                    if std::time::Instant::now() >= paused_until {
+                        return Err(ResourceError::ShardPaused);
+                    }
+                    tokio::time::sleep(crate::service::PAUSED_POLL).await;
+                }
+                other => break other,
+            }
+        };
+        let state = match drove {
             Ok(s) => s,
             Err(cs_ops::saga::OpsError::Db(DbError::App(e))) => {
                 return Err(ResourceError::from_platform(*e));

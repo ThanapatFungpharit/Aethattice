@@ -132,6 +132,19 @@ impl ResourceError {
         ResourceError::Platform(Box::new(e))
     }
 
+    /// For saga steps: a paused journal shard is transient ([`DbError::Busy`]), so the step is
+    /// retried after the split publishes the new routing instead of failing the saga
+    /// (rev 16 (4)). Every other error is unchanged.
+    pub fn paused_is_transient(e: DbError) -> DbError {
+        match e {
+            DbError::App(cs) => match Self::from_platform(*cs) {
+                ResourceError::ShardPaused => DbError::Busy("journal shard paused".into()),
+                other => other.into_db(),
+            },
+            other => other,
+        }
+    }
+
     /// Wrap into a `DbError` for returning from a transaction closure.
     pub fn into_db(self) -> DbError {
         DbError::app(CsError::from(self))

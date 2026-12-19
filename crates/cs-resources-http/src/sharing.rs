@@ -28,7 +28,7 @@ use cs_api::{ApiError, ApiState, IdempotencyKeyHeader};
 use cs_authz::requirement::{Epoch, Requirement};
 use cs_authz::schema::Role;
 use cs_common::error::{Error, ErrorCode, FieldError};
-use cs_common::id::{ResourceId, TenantId, UserId};
+use cs_common::id::{GroupId, ResourceId, TenantId, UserId};
 use cs_common::idempotency::IdempotencyKey;
 use cs_common::vector::{ConsistencyVector, DomainId, VectorComponent};
 use cs_db::idempotency::{IdempotencyRecords, IdempotencyScope, RequestDigest, StoredResponse};
@@ -48,8 +48,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// `errors[].code` (§18).
-pub const EXTERNAL_SHARING_DISABLED: &str = "external_sharing_disabled";
 pub const LINK_SHARING_DISABLED: &str = "link_sharing_disabled";
+pub const GUEST_RESTRICTED: &str = "guest_restricted";
 /// Route templates digested for idempotency.
 const R_SHARES: &str = "/api/v2/resources/{id}/shares";
 const R_SHARE: &str = "/api/v2/resources/{id}/shares/{share_id}";
@@ -195,25 +195,6 @@ pub(crate) async fn claim(
         .map_err(Error::from)
 }
 
-/// Complete a claimed record with the operation's response.
-pub(crate) async fn complete(
-    api: &ResourcesApi,
-    sc: &IdempotencyScope,
-    stored: StoredResponse,
-) -> Result<StoredResponse, Error> {
-    let sc = sc.clone();
-    let s2 = stored.clone();
-    api.svc
-        .pool()
-        .transaction(move |tx| {
-            let (sc, s2) = (sc.clone(), s2.clone());
-            Box::pin(async move { IdempotencyRecords::complete(tx, &sc, &s2).await })
-        })
-        .await
-        .map_err(Error::from)?;
-    Ok(stored)
-}
-
 /// Record a response whose operation has no other effect (a rejected share-to-email) in one
 /// resources transaction.
 pub(crate) async fn record_after(
@@ -339,6 +320,63 @@ async fn is_guest(api: &ResourcesApi, c: &Caller) -> Result<bool, Error> {
         .is_some_and(|(k, _)| k == "guest"))
 }
 
+/// rev 16 (1) M2-F1: a share or tenant-role grant must name a principal of the caller's tenant.
+/// An unknown or foreign user or group answers `not_found`, byte-identical to an unknown ID.
+/// The identity domain is read in its own transaction, before any resources/authz write
+/// (App. C rule C1); a principal deleted after this check is handled by the deletion
+/// reconcilers, which remove its tuples.
+pub(crate) async fn require_live_principal(
+    api: &ResourcesApi,
+    c: &Caller,
+    s: &TupleSubject,
+) -> Result<(), Error> {
+    let live = match s.kind {
+        SubjectKind::User => match UserId::from_uuid(s.id) {
+            Ok(u) => api
+                .sharing
+                .admin
+                .user(c.tenant, u)
+                .await
+                .map_err(|e| e.into_inner())?
+                .is_some(),
+            Err(_) => false,
+        },
+        SubjectKind::Group => match GroupId::from_uuid(s.id) {
+            Ok(g) => api
+                .sharing
+                .admin
+                .group(c.tenant, g)
+                .await
+                .map_err(|e| e.into_inner())?
+                .is_some(),
+            Err(_) => false,
+        },
+        _ => false,
+    };
+    if live { Ok(()) } else { Err(not_found()) }
+}
+
+/// rev 16 (6): guests share only with principals they can see by ID (their filtered
+/// directory, §10). Anything else is `not_found`, like an unknown ID.
+async fn require_visible_to_guest(
+    api: &ResourcesApi,
+    c: &Caller,
+    s: &TupleSubject,
+) -> Result<(), Error> {
+    if !is_guest(api, c).await? {
+        return Ok(());
+    }
+    let Some((users, groups)) = crate::directory::scope_of(api, c).await? else {
+        return Ok(());
+    };
+    let seen = match s.kind {
+        SubjectKind::User => users.contains(&s.id),
+        SubjectKind::Group => groups.contains(&s.id),
+        _ => false,
+    };
+    if seen { Ok(()) } else { Err(not_found()) }
+}
+
 async fn tenant_policy(api: &ResourcesApi, tenant: TenantId) -> Result<TenantPolicy, Error> {
     Ok(api
         .sharing
@@ -448,11 +486,20 @@ async fn create_share(
         expires_at_us: b.expires_at_us,
         pending_approval: false,
     };
+    // A replay returns the original result even if the principal changed since (D.3).
+    if let Some(s) = IdempotencyRecords::peek(api.svc.pool(), &scope(&c, &key)?, dg)
+        .await
+        .map_err(Error::from)?
+    {
+        return render(&api, &c, &s);
+    }
     let (rc, ic) = (api.resources_cluster, api.sharing.identity_cluster);
     let stored = reauth_loop(|| async {
         let started = Instant::now();
         let a = api.authorize(&c, &t, "share", false).await?;
         require_role_within_own(&api, &c, t.id, &role).await?;
+        require_live_principal(&api, &c, &new.subject).await?;
+        require_visible_to_guest(&api, &c, &new.subject).await?;
         let fence = ResourcesApi::fence(&a.decisions, started)?;
         let epoch = epoch_of(&a.decisions);
         let spec = idem_of(&api, &c, &key, dg, StatusCode::CREATED, epoch, share_view)?;
@@ -487,10 +534,10 @@ async fn share_to_email(
     b: &CreateShareBody,
 ) -> Result<Response, ApiError> {
     let sc = scope(c, key)?;
-    if let Some(s) = IdempotencyRecords::peek(api.svc.pool(), &sc, dg)
-        .await
-        .map_err(Error::from)?
-    {
+    // An `in_progress` claim (a guest-share saga whose request did not finish) is taken over
+    // below: the saga is idempotent on its key, so this request drives the same operation and
+    // resolves the claim once it is terminal (rev 16 (5)).
+    if let Some(s) = taken_over(IdempotencyRecords::peek(api.svc.pool(), &sc, dg).await)? {
         return render(api, c, &s);
     }
     let email = cs_identity::invitations::normalize_email(raw_email)?;
@@ -498,6 +545,16 @@ async fn share_to_email(
     let started = Instant::now();
     let a = api.authorize(c, t, "share", false).await?;
     require_role_within_own(api, c, t.id, role).await?;
+    // rev 16 (6): guests have no `read_directory`, so share-to-email by a guest is refused
+    // before any address lookup, whatever the address (§8.2, 5.1-1).
+    if is_guest(api, c).await? {
+        return Err(coded(
+            ErrorCode::PermissionDenied,
+            GUEST_RESTRICTED,
+            "Guests can share only with people they can see.",
+        )
+        .into());
+    }
     let epoch = epoch_of(&a.decisions);
     let existing = api
         .sharing
@@ -567,15 +624,6 @@ async fn share_to_email(
         let stored = stored_of(r, |x| view(x))?;
         return render(api, c, &stored);
     }
-    // External path: guests may not share externally (§8.2, 5.1-1).
-    if is_guest(api, c).await? {
-        return Err(coded(
-            ErrorCode::PermissionDenied,
-            EXTERNAL_SHARING_DISABLED,
-            "Guests cannot share with external addresses.",
-        )
-        .into());
-    }
     let policy = tenant_policy(api, c.tenant).await?;
     if policy.external_sharing == ExternalSharing::Disabled || !policy.guest_domain_allowed(&email)
     {
@@ -607,11 +655,21 @@ async fn share_to_email(
         expires_at_us: b.expires_at_us,
         pending_approval: pending,
         fence: fence.entries.clone(),
+        idem: Some(crate::saga::IdemClaim {
+            key: key.as_str().to_owned(),
+            epoch,
+            resources_cluster: api.resources_cluster,
+            identity_cluster: api.sharing.identity_cluster,
+        }),
     };
-    // Multi-step operation: the record is claimed (`in_progress`) before the saga and completed
-    // after it; a retry meanwhile, or after a crash, is `outcome_unknown` (M0 rule).
-    if let Some(s) = claim(api, &sc, dg).await? {
-        return render(api, c, &s);
+    // Multi-step operation: the record is claimed (`in_progress`) before the saga; whichever
+    // node brings the saga to a terminal state resolves it (rev 16 (5)). A retry while the
+    // saga is not terminal is `outcome_unknown` (M0 rule).
+    match claim(api, &sc, dg).await {
+        Ok(Some(s)) => return render(api, c, &s),
+        Ok(None) => {}
+        Err(e) if *e.code() == ErrorCode::OutcomeUnknown.into() => {}
+        Err(e) => return Err(e.into()),
     }
     // Saga key: scoped to the caller (the saga table is unique per tenant and key).
     let saga_key = IdempotencyKey::parse(
@@ -633,50 +691,37 @@ async fn share_to_email(
         .map_err(Error::from)?;
     let state = exec.drive(c.tenant, op).await.map_err(Error::from)?;
     let rec = exec.load(c.tenant, op).await.map_err(Error::from)?;
-    match state {
-        SagaState::Completed => {}
-        SagaState::Compensated => {
-            return Err(Error::new(ErrorCode::Conflict)
-                .with_detail("The share could not be created; retry with a new Idempotency-Key.")
-                .into());
-        }
-        _ => return Err(Error::new(ErrorCode::OutcomeUnknown).into()),
-    }
-    let doc_input: crate::saga::GuestShareInput =
-        cs_crypto::cbor::from_canonical(&rec.doc.input, 64 * 1024).map_err(Error::internal)?;
-    let mut share_state = "active".to_owned();
-    let mut invite = "sent".to_owned();
-    let mut outbox = Vec::new();
-    for s in &rec.doc.steps {
-        let Some(d) = &s.done else { continue };
-        outbox.extend(d.outbox.iter().cloned());
-        if s.name == "share"
-            && let Ok(r) =
-                cs_crypto::cbor::from_canonical::<crate::saga::ShareStepResult>(&d.result, 4096)
-        {
-            share_state = r.state;
-        }
-        if s.name == "invite"
-            && let Ok(r) =
-                cs_crypto::cbor::from_canonical::<crate::saga::InviteStepResult>(&d.result, 4096)
-        {
-            invite = r.invite;
-        }
+    if !matches!(state, SagaState::Completed | SagaState::Compensated) {
+        return Err(Error::new(ErrorCode::OutcomeUnknown).into());
     }
     // [R1]: the node that minted the link hands it to its notifier after commit (saga.rs).
-    // An active guest needs no invitation; the answer stays the uniform "sent".
-    if invite == "none" {
-        invite = "sent".to_owned();
+    // The executor's terminal hook may already have resolved the claim; the first resolution
+    // wins and this returns it.
+    match crate::saga::resolve_claim(api.svc.pool(), c.tenant, rec.actor, state, &rec.doc).await? {
+        Some(stored) => render(api, c, &stored),
+        // An operation started before rev 16 carries no claim reference.
+        None => match crate::saga::terminal_response(state, &rec.doc)? {
+            Some((_, stored)) => render(api, c, &stored),
+            None => Err(Error::new(ErrorCode::OutcomeUnknown).into()),
+        },
     }
-    let w = api.written(&outbox, epoch)?;
-    let stored = store(
-        StatusCode::CREATED,
-        &uniform(doc_input.share_id, &share_state, &invite),
-        &w,
-        None,
-    )?;
-    let stored = complete(api, &sc, stored).await?;
-    render(api, c, &stored)
+}
+
+/// `peek` with an `in_progress` record treated as absent (taken over by this request).
+fn taken_over(
+    r: Result<Option<StoredResponse>, cs_db::DbError>,
+) -> Result<Option<StoredResponse>, Error> {
+    match r {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            let e = Error::from(e);
+            if *e.code() == ErrorCode::OutcomeUnknown.into() {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]

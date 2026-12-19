@@ -43,7 +43,7 @@ pub const PURGE_BATCH: usize = 100;
 /// Number of purge-schedule buckets ([R17]).
 pub const PURGE_BUCKETS: u32 = 64;
 /// Poll interval while waiting for a paused journal shard (outside any transaction).
-const PAUSED_POLL: Duration = Duration::from_millis(50);
+pub(crate) const PAUSED_POLL: Duration = Duration::from_millis(50);
 
 /// Who is writing, in which tenant. The tenant comes only from the authenticated token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

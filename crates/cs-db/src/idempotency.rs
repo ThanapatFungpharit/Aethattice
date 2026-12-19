@@ -212,6 +212,54 @@ impl IdempotencyRecords {
         Ok(())
     }
 
+    /// Resolve an `in_progress` record that a multi-step operation claimed earlier, from any
+    /// node (M2 rev 16 (5)): the first resolution wins and every later one returns the stored
+    /// response. `None` when no record exists any more (expired or never claimed).
+    pub async fn resolve(
+        tx: &mut DomainTx,
+        scope: &IdempotencyScope,
+        response: &StoredResponse,
+    ) -> Result<Option<StoredResponse>, DbError> {
+        let bytes =
+            cs_crypto::cbor::to_canonical(response).map_err(|e| DbError::Invalid(e.to_string()))?;
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            return Err(DbError::Invalid(format!(
+                "stored response of {} bytes exceeds {MAX_RESPONSE_BYTES}; the operation must return a reference",
+                bytes.len()
+            )));
+        }
+        let row: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT state, response FROM idempotency_records \
+             WHERE tenant_id = $1 AND principal_id = $2 AND key = $3 FOR UPDATE",
+        )
+        .bind(scope.tenant_id.as_uuid())
+        .bind(scope.principal_id.as_uuid())
+        .bind(scope.key.as_str())
+        .fetch_optional(tx.conn())
+        .await?;
+        match row {
+            None => Ok(None),
+            Some((state, _)) if state == "in_progress" => {
+                sqlx::query(
+                    "UPDATE idempotency_records SET state = 'completed', response = $4 \
+                     WHERE tenant_id = $1 AND principal_id = $2 AND key = $3",
+                )
+                .bind(scope.tenant_id.as_uuid())
+                .bind(scope.principal_id.as_uuid())
+                .bind(scope.key.as_str())
+                .bind(&bytes)
+                .execute(tx.conn())
+                .await?;
+                Ok(Some(response.clone()))
+            }
+            Some((_, Some(stored))) => Ok(Some(
+                cs_crypto::cbor::from_canonical(&stored, MAX_RESPONSE_BYTES)
+                    .map_err(|e| DbError::Invalid(format!("stored response: {e}")))?,
+            )),
+            Some(_) => Err(DbError::Invalid("inconsistent idempotency record".into())),
+        }
+    }
+
     /// Read-only look at a key (multi-transaction operations such as resumable bulk jobs, M2
     /// slice B4a): `None` for a new or expired key; the stored response of a completed request
     /// with the same digest; `idempotency_mismatch` for a different digest; `outcome_unknown`

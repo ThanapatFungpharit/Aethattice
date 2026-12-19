@@ -175,6 +175,10 @@ struct StoredMutation {
     vec: Vec<WireComponent>,
     epoch: [u64; 2],
     etag: Option<i64>,
+    /// A stored error outcome of a multi-step operation (App. D code and detail), replayed
+    /// as the same problem (rev 16 (5)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    problem: Option<(String, Option<String>)>,
 }
 
 pub(crate) fn store(
@@ -189,9 +193,31 @@ pub(crate) fn store(
         vec: vector_to_wire(&written.vector),
         epoch: written.epoch.to_wire(),
         etag,
+        problem: None,
     };
     Ok(StoredResponse {
         status: status.as_u16(),
+        body: serde_json::to_vec(&s).map_err(Error::internal)?,
+    })
+}
+
+/// The stored form of an error outcome (a core App. D code only).
+pub(crate) fn store_problem(e: &Error) -> Result<StoredResponse, Error> {
+    let cs_common::error::Code::Core(code) = e.code() else {
+        return Err(Error::internal(std::io::Error::other(
+            "only core codes are stored",
+        )));
+    };
+    let s = StoredMutation {
+        status: e.status(),
+        view: Value::Null,
+        vec: Vec::new(),
+        epoch: [0, 0],
+        etag: None,
+        problem: Some((code.as_str().to_owned(), e.detail().map(str::to_owned))),
+    };
+    Ok(StoredResponse {
+        status: e.status(),
         body: serde_json::to_vec(&s).map_err(Error::internal)?,
     })
 }
@@ -204,6 +230,17 @@ pub(crate) fn render(
     stored: &StoredResponse,
 ) -> Result<Response, ApiError> {
     let s: StoredMutation = serde_json::from_slice(&stored.body).map_err(Error::internal)?;
+    if let Some((code, detail)) = s.problem {
+        let code: ErrorCode = code
+            .parse()
+            .map_err(|_| Error::internal(std::io::Error::other("stored problem code")))?;
+        let e = Error::new(code);
+        return Err(match detail {
+            Some(d) => e.with_detail(d),
+            None => e,
+        }
+        .into());
+    }
     let written = Requirement::new(
         vector_from_wire(&s.vec).map_err(Error::internal)?,
         Epoch::from_wire(s.epoch),
