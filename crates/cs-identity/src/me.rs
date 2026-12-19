@@ -22,10 +22,14 @@ use uuid::Uuid;
 pub const MAX_SESSIONS: i64 = 100;
 
 /// One listed session.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, cs_api::openapi::schemars::JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars", deny_unknown_fields)]
 pub struct SessionItem {
+    #[schemars(with = "cs_api::openapi::Uuid")]
     pub sid: Uuid,
+    #[schemars(with = "cs_api::openapi::Timestamp")]
     pub created_at: String,
+    #[schemars(with = "Option<cs_api::openapi::Timestamp>")]
     pub last_seen_at: Option<String>,
     pub amr: Vec<String>,
     pub user_agent: Option<String>,

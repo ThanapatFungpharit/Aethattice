@@ -11,6 +11,7 @@
 //! - W3C trace context (`traceparent`) is extracted into the request span.
 //! - The admin listener serves Prometheus `/metrics` separately from the public listener.
 
+pub mod openapi;
 mod readiness;
 
 pub use readiness::{DomainReachable, MigrationsCurrent, ReadinessBarrier};

@@ -8,6 +8,7 @@ use crate::recovery::{RecoveryStart, RecoveryStatus};
 use crate::webauthn::CeremonyStart;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use cs_api::openapi::schemars::JsonSchema;
 use cs_common::secret::Secret;
 use cs_db::DbError;
 use cs_identity_wire::{KSF_ALGORITHM, KsfParams};
@@ -34,8 +35,10 @@ pub fn clear_refresh_cookie() -> String {
     )
 }
 
-#[derive(Debug, Serialize)]
-struct KsfWire {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
+#[schemars(deny_unknown_fields)]
+pub(crate) struct KsfWire {
     algorithm: &'static str,
     m_kib: u32,
     t: u32,
@@ -53,11 +56,15 @@ impl From<KsfParams> for KsfWire {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct AuthBody<'a> {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
+#[schemars(deny_unknown_fields)]
+pub(crate) struct AuthBody<'a> {
+    #[schemars(extend("const" = "authenticated"))]
     state: &'static str,
     access_token: &'a str,
     expires_in: i64,
+    #[schemars(with = "cs_api::openapi::Uuid")]
     session_id: String,
     /// rev 9: present (and `true`) only when the client should re-register (`ksf_upgrade`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -82,8 +89,11 @@ pub fn authenticated(a: &Authenticated) -> Result<Reply, DbError> {
     ))))
 }
 
-#[derive(Debug, Serialize)]
-struct MfaRequiredBody<'a> {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
+#[schemars(deny_unknown_fields)]
+pub(crate) struct MfaRequiredBody<'a> {
+    #[schemars(extend("const" = "mfa_required"))]
     state: &'static str,
     auth_txn: &'a str,
     methods: &'a [&'static str],
@@ -101,9 +111,12 @@ pub fn mfa_required(auth_txn: &Secret<String>, methods: &[&'static str]) -> Resu
     )
 }
 
-#[derive(Debug, Serialize)]
-struct LoginStartBody<'a> {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
+#[schemars(deny_unknown_fields)]
+pub(crate) struct LoginStartBody<'a> {
     login_txn: &'a str,
+    #[schemars(with = "cs_api::openapi::Base64Url")]
     credential_response: String,
     ksf_params: KsfWire,
 }
@@ -119,9 +132,12 @@ pub fn login_start(r: &LoginStart) -> Result<Reply, DbError> {
     )
 }
 
-#[derive(Debug, Serialize)]
-struct ReauthStartBody<'a> {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
+#[schemars(deny_unknown_fields)]
+pub(crate) struct ReauthStartBody<'a> {
     reauth_txn: &'a str,
+    #[schemars(with = "cs_api::openapi::Base64Url")]
     credential_response: String,
     ksf_params: KsfWire,
 }
@@ -137,9 +153,12 @@ pub fn reauth_start(r: &LoginStart) -> Result<Reply, DbError> {
     )
 }
 
-#[derive(Debug, Serialize)]
-struct RegisterStartBody<'a> {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
+#[schemars(deny_unknown_fields)]
+pub(crate) struct RegisterStartBody<'a> {
     registration_txn: &'a str,
+    #[schemars(with = "cs_api::openapi::Base64Url")]
     registration_response: String,
     ksf_params: KsfWire,
 }
@@ -163,21 +182,27 @@ pub enum CeremonyField {
     Assert,
 }
 
-#[derive(Debug, Serialize)]
-struct RegistrationStartBody<'a> {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
+pub(crate) struct RegistrationStartBody<'a> {
     registration_txn: &'a str,
+    #[schemars(with = "cs_api::openapi::JsonObject")]
     public_key: &'a serde_json::Value,
 }
 
-#[derive(Debug, Serialize)]
-struct LoginCeremonyBody<'a> {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
+pub(crate) struct LoginCeremonyBody<'a> {
     login_txn: &'a str,
+    #[schemars(with = "cs_api::openapi::JsonObject")]
     public_key: &'a serde_json::Value,
 }
 
-#[derive(Debug, Serialize)]
-struct AssertStartBody<'a> {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
+pub(crate) struct AssertStartBody<'a> {
     assert_txn: &'a str,
+    #[schemars(with = "cs_api::openapi::JsonObject")]
     public_key: &'a serde_json::Value,
 }
 
@@ -208,16 +233,23 @@ pub fn ceremony_start(field: CeremonyField, s: &CeremonyStart) -> Result<Reply, 
     }
 }
 
-#[derive(Debug, Serialize)]
-struct RecoveryBody<'a> {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
+#[schemars(deny_unknown_fields)]
+pub(crate) struct RecoveryBody<'a> {
+    #[schemars(extend("enum" = ["pending", "granted", "completed", "cancelled", "expired"]))]
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
     recovery_txn: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "cs_api::openapi::Timestamp")]
     available_at: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
     grant: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "i64")]
     grant_expires_in: Option<i64>,
 }
 
@@ -265,8 +297,10 @@ pub fn recovery_status(s: &RecoveryStatus) -> Result<Reply, DbError> {
     )
 }
 
-#[derive(Debug, Serialize)]
-struct CodesBody<'a> {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars")]
+#[schemars(deny_unknown_fields)]
+pub(crate) struct CodesBody<'a> {
     codes: Vec<&'a str>,
 }
 

@@ -117,12 +117,15 @@ fn json_bytes<T: Serialize>(v: &T) -> AuthResult<Vec<u8>> {
 
 /// A registered passkey as listed (`GET /api/v2/me/passkeys`) or returned by
 /// `register/finish` (rev 10; timestamps RFC 3339 UTC).
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, cs_api::openapi::schemars::JsonSchema)]
+#[schemars(crate = "cs_api::openapi::schemars", deny_unknown_fields)]
 pub struct PasskeyItem {
     pub id: String,
     pub label: Option<String>,
+    #[schemars(with = "cs_api::openapi::Timestamp")]
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<cs_api::openapi::Timestamp>")]
     pub last_used_at: Option<Option<String>>,
     pub prf: bool,
 }
