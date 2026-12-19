@@ -81,13 +81,13 @@ It stays on the backup branch and is not ported. The milestone is where the cont
 
 ## 6. Proposed order
 
-1. **Foundations:** PRs #4, #5, #9 and #11. PR #5's QA job was failing when this was written.
+1. **Foundations:** PRs #4, #9 and #11 were merged into the milestone branch on 2026-12-19. PR #5 follows once its outdated QA test is corrected and CI is green.
 2. **Resources schema and service:** new migrations (2.7, 2.9, 2.10, 2.17), lifecycle, moves, creation saga.
 3. **Authz core:** schemas, `control` role, updater, feed, heartbeat, takeover (2.1–2.3).
 4. **Decisions:** ADS, sampling, write fence, contexts, epochs (2.4, 2.5, 2.11, 2.12).
 5. **Listings and bulk:** cursors, re-bucketing, bulk move (2.6, 2.8, 2.16).
 6. **HTTP, sharing, links, admin** (2.13–2.15, 2.18). Each slice shortens `m2-pending.txt`.
-7. **Reconcilers.** Needs owner point D3 first (§16).
+7. **Reconcilers**, with their own restricted database user (D3, decided 2026-12-19, contract rev 12).
 8. **Frontend**, then **QA** rebinding and the gate (§13).
 
 Slices 2 and 3 can run in parallel once slice 1 is in. No local database is migrated: M2 never shipped, so the local M2 migrations are replaced.
