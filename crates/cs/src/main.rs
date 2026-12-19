@@ -221,6 +221,9 @@ fn migration_set(domain: &DomainId) -> Result<MigrationSet, String> {
         DomainId::Identity => common
             .merge(cs_identity::migrations().map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string()),
+        DomainId::Resources => common
+            .merge(cs_resources::migrations().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string()),
         _ => Ok(common),
     }
 }

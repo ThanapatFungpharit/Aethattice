@@ -17,6 +17,7 @@ cs-db.workspace = true
 cs-identity.workspace = true
 cs-kms.workspace = true
 cs-ops.workspace = true
+cs-resources.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

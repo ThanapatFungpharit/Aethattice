@@ -15,6 +15,7 @@ cs-crypto = { path = "crates/cs-crypto" }
 cs-kms = { path = "crates/cs-kms" }
 cs-db = { path = "crates/cs-db" }
 cs-ops = { path = "crates/cs-ops" }
+cs-resources = { path = "crates/cs-resources" }
 cs-api = { path = "crates/cs-api" }
 cs-identity = { path = "crates/cs-identity" }
 # external (pinned minor versions; Cargo.lock pins exact versions)

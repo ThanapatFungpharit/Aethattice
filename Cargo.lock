@@ -864,6 +864,7 @@ dependencies = [
  "cs-identity",
  "cs-kms",
  "cs-ops",
+ "cs-resources",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1080,6 +1081,7 @@ dependencies = [
  "cs-identity-wire",
  "cs-kms",
  "cs-ops",
+ "cs-resources",
  "ed25519-dalek 3.0.0",
  "futures",
  "hex",
@@ -1105,6 +1107,13 @@ dependencies = [
 [[package]]
 name = "cs-resources"
 version = "0.0.0"
+dependencies = [
+ "cs-common",
+ "cs-db",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "cs-storage-node"
