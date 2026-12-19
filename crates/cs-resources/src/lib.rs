@@ -3,6 +3,8 @@
 //! Spec: §4, §19, §17.5. Contract: `docs/contracts/M2-resources-authz.md` §1.1, §7. Status: M2 in
 //! progress (schema); versions and upload sessions are M3.
 
+pub mod name;
+
 use cs_db::migrate::{MigrationError, MigrationSet};
 
 /// Migrations of the resources domain owned by this crate (in addition to

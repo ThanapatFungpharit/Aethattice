@@ -7,6 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 cs-db.workspace = true
+thiserror.workspace = true
+unicase.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 cs-common.workspace = true
