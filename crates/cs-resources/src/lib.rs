@@ -1,8 +1,10 @@
 //! Resources domain: spaces, registry, hierarchy, journal, listings, sharing, versions, upload sessions.
 //!
 //! Spec: §4, §19, §17.5. Contract: `docs/contracts/M2-resources-authz.md` §1.1, §7. Status: M2 in
-//! progress (schema); versions and upload sessions are M3.
+//! progress (schema, names, resource rows, journal); versions and upload sessions are M3.
 
+pub mod journal;
+pub mod model;
 pub mod name;
 
 use cs_db::migrate::{MigrationError, MigrationSet};

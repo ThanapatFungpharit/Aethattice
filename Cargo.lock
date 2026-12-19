@@ -1108,8 +1108,11 @@ dependencies = [
 name = "cs-resources"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "cs-common",
+ "cs-crypto",
  "cs-db",
+ "serde",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
