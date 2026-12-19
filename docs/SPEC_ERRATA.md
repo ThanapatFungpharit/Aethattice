@@ -94,6 +94,7 @@ Owner decision `N8` (2026-12-17): these M2 policies are frozen with provisional 
 | Revocation record retention | 24 h and at least the recovery window | 24 h–30 d; the recovery-window floor is checked from M8, when that policy exists | M2 contract §11 (provisional, N8); floor timing M2 contract rev 10 |
 | Trash retention | 30 d | 1–365 d | §4.4 default; range M2 contract §11 (provisional, N8) |
 | External sharing / link sharing (tenant) | per tenant | `allow`, `deny` (`require_admin_approval` in M4) | M2 contract §11 (provisional, N8) |
+| Space move policy `moves_in` / `moves_out` (per space) | `allow`; `deny` for application-private spaces | `allow`, `deny` | §4.3; M2 contract rev 13 (D4, TL under the owner's instruction of 2026-12-19) |
 
 ## Process for future errata
 
