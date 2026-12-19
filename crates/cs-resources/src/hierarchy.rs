@@ -6,9 +6,10 @@
 //! **Authorization is the caller's.** Until the §4.5 write fence exists, no API route may call these
 //! functions.
 //!
-//! Lock order: the changed resource `FOR UPDATE`, then ancestor chains `FOR SHARE`, then folder
-//! rows, then the journal and outbox counters as late as possible. Two moves that would form a cycle
-//! lock each other's chain, so the database aborts one; its retry sees the other move (§7.4).
+//! Lock order: the changed resource `FOR UPDATE`, then ancestor chains `FOR SHARE`, then `spaces`
+//! and folder rows, then the journal and outbox counters as late as possible. Two moves that would
+//! form a cycle lock each other's chain, so the database aborts one; its retry sees the other move
+//! (§7.4).
 
 use crate::ancestors::Chain;
 use crate::error::ResourceError;
@@ -17,6 +18,7 @@ use crate::folder::{self, BucketingPolicy};
 use crate::journal::{self, JournalPosition, Operation};
 use crate::model::{self, Lock, Resource, ResourceImage, ResourceState, SpaceKind};
 use crate::name::ResourceName;
+use crate::space::{self, MoveRule};
 use crate::types::{self, ResourceType};
 use cs_common::id::{ResourceId, TenantId};
 use cs_db::outbox::OutboxPosition;
@@ -136,12 +138,14 @@ pub async fn activate(
             .owner_id
             .ok_or_else(|| DbError::Invalid("a space needs an owner".into()))?;
         sqlx::query(
-            "INSERT INTO spaces (tenant_id, space_id, kind, owner) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO spaces (tenant_id, space_id, kind, owner, moves_in, moves_out) \
+             VALUES ($1, $2, $3, $4, $5, $5)",
         )
         .bind(ctx.tenant.as_uuid())
         .bind(resource.as_uuid())
         .bind(kind.as_str())
         .bind(owner)
+        .bind(MoveRule::default_for(kind).as_str())
         .execute(tx.conn())
         .await?;
         let payload = SpaceCreated {
@@ -217,10 +221,8 @@ pub async fn rename(
 }
 
 /// Move under `new_parent` (§7.4). Descendants are not rewritten; the new `generation` revokes the
-/// whole subtree.
-///
-/// M2 has no per-space move policy, so for a cross-space move the types decide: the destination has
-/// to accept the resource.
+/// whole subtree. A move to another space needs the types and the policies of both spaces to allow
+/// it.
 pub async fn move_to(
     tx: &mut DomainTx,
     ctx: &WriteContext,
@@ -242,13 +244,15 @@ pub async fn move_to(
         Operation::Moved,
         &before,
         before.clone(),
+        space_id,
         new_parent,
     )
     .await
 }
 
 /// Trash: `active → trashed`. Marks only this resource; its descendants keep their state and are
-/// hidden through it. The new `generation` revokes the whole subtree.
+/// hidden through it. The new `generation` revokes the whole subtree. Only shared spaces can be
+/// trashed (§7.3).
 pub async fn trash(
     tx: &mut DomainTx,
     ctx: &WriteContext,
@@ -258,7 +262,11 @@ pub async fn trash(
     let (before, space_id) = lock_visible(tx, ctx.tenant, resource).await?;
     check_version(&before, expected_version)?;
     let resource_type = types::require(tx, &before.type_name).await?;
-    if !before.state.can_become(ResourceState::Trashed) || !resource_type.trashable {
+    if !before.state.can_become(ResourceState::Trashed)
+        || !resource_type.trashable
+        || (before.type_name == types::SPACE
+            && !space::is_trashable(tx, ctx.tenant, resource).await?)
+    {
         return Err(ResourceError::InvalidTransition.into());
     }
     if before.locked {
@@ -295,7 +303,24 @@ pub async fn restore(
     if let Some(new_parent) = new_parent
         && before.parent_id != Some(new_parent)
     {
-        return relocate(tx, ctx, Operation::Restored, &before, after, new_parent).await;
+        // The old parent may itself be trashed: only its space matters here.
+        let source_space = match before.parent_id {
+            Some(parent) => Chain::lock(tx, ctx.tenant, parent)
+                .await?
+                .ok_or_else(|| DbError::Invalid("corrupt hierarchy: missing parent".into()))?
+                .space(),
+            None => resource,
+        };
+        return relocate(
+            tx,
+            ctx,
+            Operation::Restored,
+            &before,
+            after,
+            source_space,
+            new_parent,
+        )
+        .await;
     }
     let space_id = match before.parent_id {
         Some(parent) => destination(tx, ctx.tenant, parent).await?.space(),
@@ -307,13 +332,15 @@ pub async fn restore(
     finish(tx, ctx, Operation::Restored, &before, after, space_id, None).await
 }
 
-/// Put `after` under `new_parent`: cycle, type and depth checks, entries, counters and heights.
+/// Put `after`, so far in `source_space`, under `new_parent`: cycle, type, policy and depth checks,
+/// entries, counters and heights.
 async fn relocate(
     tx: &mut DomainTx,
     ctx: &WriteContext,
     operation: Operation,
     before: &Resource,
     mut after: Resource,
+    source_space: ResourceId,
     new_parent: ResourceId,
 ) -> Result<Written, DbError> {
     let Some(old_parent) = before.parent_id else {
@@ -328,6 +355,7 @@ async fn relocate(
     }
     chain.check_visible()?;
     check_accepts(tx, &chain, &before.type_name).await?;
+    space::check_move(tx, ctx.tenant, source_space, chain.space()).await?;
     let resource_type = types::require(tx, &before.type_name).await?;
     let height = container_height(before, &resource_type);
     chain.check_depth(height)?;

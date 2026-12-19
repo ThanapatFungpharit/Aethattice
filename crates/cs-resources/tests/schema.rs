@@ -152,7 +152,8 @@ async fn one_personal_space_per_owner_and_links_stop_at_editor() {
     let (tenant, owner) = (new_id(), new_id());
     let space = |kind: &str| {
         format!(
-            "INSERT INTO spaces (tenant_id, space_id, kind, owner) VALUES ('{tenant}', '{}', '{kind}', '{owner}')",
+            "INSERT INTO spaces (tenant_id, space_id, kind, owner, moves_in, moves_out) \
+             VALUES ('{tenant}', '{}', '{kind}', '{owner}', 'allow', 'allow')",
             new_id()
         )
     };

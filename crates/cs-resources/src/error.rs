@@ -33,6 +33,9 @@ pub enum ResourceError {
     TypeNotAccepted,
     #[error("unknown resource type")]
     UnknownType,
+    /// The policy of the source or the destination space forbids the move (§7.4).
+    #[error("a space policy forbids this move")]
+    CrossSpaceMoveDenied,
     #[error("spaces have no parent")]
     SpaceHasNoParent,
     #[error(transparent)]
@@ -77,11 +80,18 @@ impl From<ResourceError> for PlatformError {
             ResourceError::DepthLimit => {
                 invalid().with_field_error(field("/parent_id", "depth_limit"))
             }
+            ResourceError::TypeNotAccepted => {
+                invalid().with_field_error(field("/parent_id", "type_not_accepted"))
+            }
+            ResourceError::UnknownType => {
+                invalid().with_field_error(field("/type", "type_not_accepted"))
+            }
+            ResourceError::CrossSpaceMoveDenied => PlatformError::new(ErrorCode::PermissionDenied)
+                .with_field_error(field("/parent_id", "cross_space_move_denied")),
             // §9.2 has no errors[] code for these.
-            ResourceError::TypeNotAccepted
-            | ResourceError::UnknownType
-            | ResourceError::SpaceHasNoParent
-            | ResourceError::InvalidName(_) => invalid().with_detail(error.to_string()),
+            ResourceError::SpaceHasNoParent | ResourceError::InvalidName(_) => {
+                invalid().with_detail(error.to_string())
+            }
         };
         platform.with_cause(error)
     }
@@ -126,6 +136,21 @@ mod tests {
             ),
             (
                 ResourceError::TypeNotAccepted,
+                ErrorCode::InvalidRequest,
+                Some("type_not_accepted"),
+            ),
+            (
+                ResourceError::UnknownType,
+                ErrorCode::InvalidRequest,
+                Some("type_not_accepted"),
+            ),
+            (
+                ResourceError::CrossSpaceMoveDenied,
+                ErrorCode::PermissionDenied,
+                Some("cross_space_move_denied"),
+            ),
+            (
+                ResourceError::SpaceHasNoParent,
                 ErrorCode::InvalidRequest,
                 None,
             ),

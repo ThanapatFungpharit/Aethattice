@@ -9,6 +9,8 @@
 # One `METHOD /path` per line, path relative to the server URL /api/v2.
 GET /spaces
 POST /spaces
+GET /spaces/{id}/policy
+PATCH /spaces/{id}/policy
 POST /resources
 GET /resources/{id}
 PATCH /resources/{id}

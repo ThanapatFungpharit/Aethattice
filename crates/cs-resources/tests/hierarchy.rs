@@ -11,12 +11,13 @@ use cs_db::outbox::Outbox;
 use cs_db::testing::TestDomains;
 use cs_db::{DbError, DomainPool, DomainTx, TxFuture};
 use cs_resources::error::ResourceError;
-use cs_resources::events::{self, ResourceEvent, SpaceCreated};
+use cs_resources::events::{self, ResourceEvent, SpaceCreated, SpacePolicyChanged};
 use cs_resources::folder::{BucketingPolicy, bucket_of};
 use cs_resources::hierarchy::{self, NewResource, WriteContext, Written};
 use cs_resources::journal::{self, Operation};
 use cs_resources::model::{self, Lock, Resource, ResourceState, SpaceKind};
 use cs_resources::name::ResourceName;
+use cs_resources::space::{self, MoveRule, SpacePolicy};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -114,10 +115,68 @@ impl Tree {
     }
 
     async fn space(&self, text: &str) -> ResourceId {
+        self.space_of(SpaceKind::Shared, text).await
+    }
+
+    async fn space_of(&self, kind: SpaceKind, text: &str) -> ResourceId {
         let space = id();
         self.reserve(space, "core.space", None, text).await.unwrap();
-        self.activate(space, Some(SpaceKind::Shared)).await.unwrap();
+        self.activate(space, Some(kind)).await.unwrap();
         space
+    }
+
+    async fn policy(&self, space: ResourceId) -> Result<SpacePolicy, ResourceError> {
+        let tenant = self.ctx.tenant;
+        self.run(move |tx| Box::pin(space::policy(tx, tenant, space)))
+            .await
+    }
+
+    /// Returns the new policy and whether it was written.
+    async fn set_policy(
+        &self,
+        space: ResourceId,
+        moves_in: Option<MoveRule>,
+        moves_out: Option<MoveRule>,
+        version: Option<i64>,
+    ) -> Result<(SpacePolicy, bool), ResourceError> {
+        let ctx = self.ctx;
+        self.run(move |tx| {
+            Box::pin(async move {
+                let (policy, event) =
+                    space::change_policy(tx, &ctx, space, moves_in, moves_out, version).await?;
+                Ok((policy, event.is_some()))
+            })
+        })
+        .await
+    }
+
+    /// Whether another open transaction holds a lock on the row.
+    async fn is_locked(&self, table: &str, key: &str, row: ResourceId) -> bool {
+        let sql = format!(
+            "SELECT 1 FROM {table} WHERE tenant_id = '{}' AND {key} = '{row}' FOR UPDATE NOWAIT",
+            self.ctx.tenant.as_uuid()
+        );
+        let probe = self
+            .pool
+            .transaction(move |tx| {
+                let sql = sql.clone();
+                Box::pin(async move {
+                    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .execute(tx.conn())
+                        .await?
+                        .rows_affected();
+                    assert_eq!(rows, 1);
+                    Ok(())
+                })
+            })
+            .await;
+        match probe {
+            Ok(()) => false,
+            Err(error) => {
+                assert_eq!(error.sqlstate().as_deref(), Some("55P03"), "{error:?}");
+                true
+            }
+        }
     }
 
     async fn create(
@@ -719,25 +778,7 @@ async fn a_move_waits_for_an_open_crossing_move_and_then_sees_the_cycle() {
     });
     moved.notified().await;
     for ancestor in [high, space] {
-        let tenant = tree.ctx.tenant;
-        let probe = tree
-            .pool
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    sqlx::query(
-                        "SELECT 1 FROM resources WHERE tenant_id = $1 AND resource_id = $2 \
-                         FOR UPDATE NOWAIT",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(ancestor.as_uuid())
-                    .execute(tx.conn())
-                    .await?;
-                    Ok(())
-                })
-            })
-            .await;
-        let state = probe.expect_err("the ancestor is not locked").sqlstate();
-        assert_eq!(state.as_deref(), Some("55P03"), "lock not available");
+        assert!(tree.is_locked("resources", "resource_id", ancestor).await);
     }
     let second = tokio::spawn({
         let tree = tree.clone();
@@ -906,5 +947,222 @@ async fn entries_follow_the_bucket_layout_and_full_folders_are_reported_once_per
     }
     assert_eq!(candidates(&tree, busy).await, 2);
     tree.check_invariants().await;
+    domains.cleanup().await;
+}
+
+#[tokio::test]
+async fn cross_space_moves_need_both_space_policies() {
+    use MoveRule::{Allow, Deny};
+    let Some((domains, tree)) = setup().await else {
+        return;
+    };
+    let (home, team) = (
+        tree.space_of(SpaceKind::Personal, "Personal").await,
+        tree.space("Team").await,
+    );
+    let folder = tree.folder(home, "folder").await;
+    let file = tree.create(FILE, folder, "file").await.unwrap();
+    assert_eq!(
+        tree.policy(home).await.unwrap(),
+        SpacePolicy {
+            space_id: home,
+            moves_in: Allow,
+            moves_out: Allow,
+            version: 1
+        }
+    );
+
+    // Each side can refuse, and only in its own direction.
+    let (closed, _) = tree
+        .set_policy(home, None, Some(Deny), Some(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        (closed.moves_in, closed.moves_out, closed.version),
+        (Allow, Deny, 2)
+    );
+    let before = tree.load(file).await;
+    assert_refused!(
+        tree.move_to(file, team, None).await,
+        ResourceError::CrossSpaceMoveDenied
+    );
+    assert_eq!(tree.load(file).await, before);
+    let incoming = tree.create(FILE, team, "incoming").await.unwrap();
+    tree.move_to(incoming, home, None).await.unwrap();
+    tree.move_to(file, home, None).await.unwrap();
+    tree.set_policy(home, None, Some(Allow), None)
+        .await
+        .unwrap();
+    tree.set_policy(team, Some(Deny), None, None).await.unwrap();
+    assert_refused!(
+        tree.move_to(file, team, None).await,
+        ResourceError::CrossSpaceMoveDenied
+    );
+
+    // A restore to another space is a move too, also out of a trashed folder.
+    let buried = tree.create(FILE, folder, "buried").await.unwrap();
+    tree.trash(buried).await.unwrap();
+    tree.trash(folder).await.unwrap();
+    assert_refused!(
+        tree.restore(buried, Some(team)).await,
+        ResourceError::CrossSpaceMoveDenied
+    );
+    tree.set_policy(team, Some(Allow), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        tree.restore(buried, Some(team)).await.unwrap().space_id,
+        team
+    );
+
+    // Application-private spaces start closed in both directions.
+    let private = tree.space_of(SpaceKind::AppPrivate, "Mail").await;
+    let policy = tree.policy(private).await.unwrap();
+    assert_eq!((policy.moves_in, policy.moves_out), (Deny, Deny));
+
+    // Versions, no-op changes and events.
+    let before = tree.load(home).await;
+    assert_refused!(
+        tree.set_policy(home, Some(Deny), None, Some(1)).await,
+        ResourceError::PreconditionFailed
+    );
+    let (same, written) = tree
+        .set_policy(home, Some(Allow), None, Some(3))
+        .await
+        .unwrap();
+    assert_eq!((same.version, written), (3, false));
+    assert_eq!(
+        tree.load(home).await,
+        before,
+        "the space resource is unchanged"
+    );
+    let changes: Vec<SpacePolicyChanged> = tree
+        .events(home)
+        .await
+        .iter()
+        .filter(|e| e.event_type == events::SPACE_POLICY_CHANGED)
+        .map(|e| cs_crypto::cbor::from_canonical(&e.payload, 64 * 1024).unwrap())
+        .collect();
+    assert_eq!(
+        changes
+            .iter()
+            .map(|c| (c.moves_in, c.moves_out, c.version))
+            .collect::<Vec<_>>(),
+        [(Allow, Deny, 2), (Allow, Allow, 3)]
+    );
+
+    // Only visible spaces have a policy.
+    assert_refused!(tree.policy(file).await, ResourceError::NotFound);
+    assert_refused!(tree.policy(id()).await, ResourceError::NotFound);
+    tree.trash(team).await.unwrap();
+    assert_refused!(
+        tree.set_policy(team, Some(Deny), None, None).await,
+        ResourceError::Trashed
+    );
+    tree.check_invariants().await;
+    domains.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_move_and_a_policy_change_wait_for_each_other() {
+    let Some((domains, tree)) = setup().await else {
+        return;
+    };
+    let (from, to) = (tree.space("From").await, tree.space("To").await);
+    let (first, second) = (
+        tree.create(FILE, from, "first").await.unwrap(),
+        tree.create(FILE, from, "second").await.unwrap(),
+    );
+    let ctx = tree.ctx;
+
+    // An open move holds both policy rows.
+    let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let open_move = tokio::spawn({
+        let (tree, reached, release) = (tree.clone(), reached.clone(), release.clone());
+        async move {
+            tree.run(move |tx| {
+                let (reached, release) = (reached.clone(), release.clone());
+                Box::pin(async move {
+                    hierarchy::move_to(tx, &ctx, first, to, None).await?;
+                    reached.notify_one();
+                    release.notified().await;
+                    Ok(())
+                })
+            })
+            .await
+        }
+    });
+    reached.notified().await;
+    for space in [from, to] {
+        assert!(tree.is_locked("spaces", "space_id", space).await);
+    }
+    release.notify_one();
+    open_move.await.unwrap().unwrap();
+
+    // A move that starts during an open change waits for it and is refused.
+    let open_change = tokio::spawn({
+        let (tree, reached, release) = (tree.clone(), reached.clone(), release.clone());
+        async move {
+            tree.run(move |tx| {
+                let (reached, release) = (reached.clone(), release.clone());
+                Box::pin(async move {
+                    space::change_policy(tx, &ctx, from, None, Some(MoveRule::Deny), None).await?;
+                    reached.notify_one();
+                    release.notified().await;
+                    Ok(())
+                })
+            })
+            .await
+        }
+    });
+    reached.notified().await;
+    let late_move = tokio::spawn({
+        let tree = tree.clone();
+        async move { tree.move_to(second, to, None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!late_move.is_finished(), "the move did not wait");
+    release.notify_one();
+    open_change.await.unwrap().unwrap();
+    assert_refused!(
+        late_move.await.unwrap(),
+        ResourceError::CrossSpaceMoveDenied
+    );
+    tree.check_invariants().await;
+    domains.cleanup().await;
+}
+
+#[tokio::test]
+async fn only_shared_spaces_can_be_trashed_and_a_restore_checks_the_version() {
+    let Some((domains, tree)) = setup().await else {
+        return;
+    };
+    for kind in [SpaceKind::Personal, SpaceKind::AppPrivate] {
+        let space = tree.space_of(kind, "Kept").await;
+        let file = tree.create(FILE, space, "file").await.unwrap();
+        assert_refused!(tree.trash(space).await, ResourceError::InvalidTransition);
+        assert_eq!(tree.load(space).await.state, ResourceState::Active);
+        tree.trash(file).await.unwrap();
+    }
+    let shared = tree.space("Team").await;
+    let trashed = tree.trash(shared).await.unwrap().resource;
+
+    // Something changed the trashed resource since the caller read it, as a share change does.
+    tree.execute(&format!(
+        "UPDATE resources SET acl_version = acl_version + 1, version = version + 1 \
+         WHERE tenant_id = $T AND resource_id = '{shared}'"
+    ))
+    .await;
+    let ctx = tree.ctx;
+    let restore = |version: i64| {
+        tree.run(move |tx| {
+            Box::pin(async move { hierarchy::restore(tx, &ctx, shared, None, Some(version)).await })
+        })
+    };
+    assert_refused!(
+        restore(trashed.version).await,
+        ResourceError::PreconditionFailed
+    );
+    restore(trashed.version + 1).await.unwrap();
     domains.cleanup().await;
 }

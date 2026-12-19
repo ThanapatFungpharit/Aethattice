@@ -11,6 +11,7 @@ pub mod hierarchy;
 pub mod journal;
 pub mod model;
 pub mod name;
+pub mod space;
 pub mod types;
 
 use cs_db::migrate::{MigrationError, MigrationSet};

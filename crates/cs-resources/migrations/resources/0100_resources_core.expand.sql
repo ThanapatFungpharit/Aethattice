@@ -70,6 +70,9 @@ CREATE TABLE IF NOT EXISTS spaces (
   space_id   uuid        NOT NULL,
   kind       text        NOT NULL CHECK (kind IN ('personal', 'shared', 'app_private')),
   owner      uuid        NOT NULL,
+  -- Whether resources may move in from, and out to, another space (§7.4).
+  moves_in   text        NOT NULL CHECK (moves_in IN ('allow', 'deny')),
+  moves_out  text        NOT NULL CHECK (moves_out IN ('allow', 'deny')),
   created_at timestamptz NOT NULL DEFAULT now(),
   version    bigint      NOT NULL DEFAULT 1 CHECK (version >= 1),
   PRIMARY KEY ((tenant_id, space_id) HASH)

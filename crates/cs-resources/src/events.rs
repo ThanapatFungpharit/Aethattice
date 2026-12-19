@@ -3,6 +3,7 @@
 
 use crate::journal::{JournalPosition, Operation};
 use crate::model::{Resource, ResourceState, SpaceKind};
+use crate::space::MoveRule;
 use cs_common::id::{ResourceId, TenantId};
 use cs_db::outbox::{NewEvent, Outbox, OutboxPosition};
 use cs_db::{DbError, DomainTx};
@@ -12,6 +13,7 @@ use uuid::Uuid;
 pub const EVENT_VERSION: i32 = 1;
 
 pub const SPACE_CREATED: &str = "resources.space.created";
+pub const SPACE_POLICY_CHANGED: &str = "resources.space.policy_changed";
 pub const BUCKETING_CANDIDATE: &str = "resources.folder.bucketing_candidate";
 
 /// The event of a resource mutation.
@@ -89,6 +91,17 @@ pub struct SpaceCreated {
     pub kind: SpaceKind,
     pub owner: Uuid,
     pub resource: ResourceEvent,
+}
+
+/// Payload of `resources.space.policy_changed`: the policy after the change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpacePolicyChanged {
+    pub tenant_id: TenantId,
+    pub space_id: ResourceId,
+    pub actor: Uuid,
+    pub moves_in: MoveRule,
+    pub moves_out: MoveRule,
+    pub version: i64,
 }
 
 pub(crate) async fn append<P: Serialize + Sync>(

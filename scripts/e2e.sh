@@ -3,10 +3,13 @@
 # Usage: scripts/e2e.sh            (called by scripts/ci.sh --with-db)
 #
 # Needs the dev YugabyteDB (localhost:5433) and Valkey (localhost:6379) of dev/docker-compose.yml; it never
-# starts or restarts them. The identity domain is one dedicated database, `cs_e2e_identity`, created once and
-# reused: every run migrates it (a no-op when current) and works in a new tenant, so runs are isolated without
-# CREATE/DROP DATABASE per run. It is dropped and recreated only when the KMS root key under target/e2e/ is
-# new (its signing keys would be unreadable otherwise), or with CS_E2E_RESET=1.
+# starts or restarts them. The identity domain is one dedicated database per KMS root key,
+# `cs_e2e_identity_<first 12 hex of SHA-256(root.key)>`, created once and reused: every run migrates it (a
+# no-op when current) and works in a new tenant, so runs are isolated without CREATE/DROP DATABASE per run.
+# Each checkout (main or worktree) has its own root key under target/e2e/, so checkouts never share a
+# database whose rows another key wrapped (M2 TL fix 2026-11-27; it replaces "copy root.key from the main
+# checkout"). CS_E2E_RESET=1 drops and recreates this checkout's database (WITH (FORCE), so an idle
+# connection does not block it).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -14,7 +17,7 @@ root=$PWD
 YB="${CS_E2E_YB_CONTAINER:-${CS_DEV_YB_CONTAINER:-cs-dev-yugabyte-1}}"
 DB_HOST_URL="${CS_E2E_DB_URL:-postgres://yugabyte@localhost:5433}"
 VALKEY_URL="${CS_E2E_VALKEY_URL:-redis://localhost:6379}"
-DB=cs_e2e_identity
+DB_PREFIX=cs_e2e_identity
 DOMAIN=cs-e2e.test
 
 for hp in localhost:5433 localhost:6379; do
@@ -47,7 +50,7 @@ id = "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 roles = ["api"]
 
 [domains.identity]
-url = "$DB_HOST_URL/$DB"
+url = "$DB_HOST_URL/__E2E_DB__"
 pool = { max_connections = 8 }
 
 [kms]
@@ -78,14 +81,13 @@ dpop_first_party_required = 1
 EOF
 
 reset="${CS_E2E_RESET:-0}"
-if [[ ! -f "$work/kms/root.key" ]]; then
-  "$CS" init-kms --config "$cfg" >/dev/null
-  reset=1
-fi
+[[ -f "$work/kms/root.key" ]] || "$CS" init-kms --config "$cfg" >/dev/null
+DB="${DB_PREFIX}_$(sha256sum "$work/kms/root.key" | cut -c1-12)"
+sed -i "s|$DB_HOST_URL/__E2E_DB__|$DB_HOST_URL/$DB|" "$cfg"
 exists=$(ysql "SELECT 1 FROM pg_database WHERE datname = '$DB'")
 if [[ "$reset" == "1" && "$exists" == "1" ]]; then
-  echo "== e2e: reset database $DB (new KMS root key or CS_E2E_RESET=1)"
-  ysql "DROP DATABASE $DB"
+  echo "== e2e: reset database $DB (CS_E2E_RESET=1)"
+  ysql "DROP DATABASE $DB WITH (FORCE)"
   exists=""
 fi
 [[ "$exists" == "1" ]] || ysql "CREATE DATABASE $DB"
