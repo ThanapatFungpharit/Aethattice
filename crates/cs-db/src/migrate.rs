@@ -507,7 +507,8 @@ impl Migrator {
     }
 }
 
-/// Migrations every domain receives (outbox, outbox counters, idempotency records, saga step receipts).
+/// Migrations every domain receives (outbox, outbox counters, idempotency records, saga step
+/// receipts, outbox activity and its seeding step).
 pub fn common_migrations() -> Result<MigrationSet, MigrationError> {
     MigrationSet::from_files(&[
         (
@@ -521,6 +522,14 @@ pub fn common_migrations() -> Result<MigrationSet, MigrationError> {
         (
             "0003_saga_step_receipts.expand.sql",
             include_str!("../migrations/common/0003_saga_step_receipts.expand.sql"),
+        ),
+        (
+            "0004_outbox_activity.expand.sql",
+            include_str!("../migrations/common/0004_outbox_activity.expand.sql"),
+        ),
+        (
+            "0005_outbox_activity_seed.migrate.sql",
+            include_str!("../migrations/common/0005_outbox_activity_seed.migrate.sql"),
         ),
     ])
 }
@@ -616,7 +625,7 @@ mod tests {
             Err(MigrationError::DuplicateVersion(1))
         );
         let common = common_migrations().unwrap();
-        assert_eq!(common.expected_version(), 3);
+        assert_eq!(common.expected_version(), 5);
         assert!(common.clone().merge(common).is_err());
     }
 }
