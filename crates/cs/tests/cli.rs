@@ -117,6 +117,60 @@ fn invalid_configuration_is_rejected_before_anything_starts() {
     assert!(err.contains("cannot read"), "{err}");
 }
 
+/// M2 contract §13.1 tests 16 and 22: `check-config` refuses the §11 defaults at S = 1 s, naming
+/// the failing inequality, and accepts them once h and p are lowered.
+#[test]
+fn check_config_names_the_failing_timing_inequality() {
+    let config_dir = tempfile::tempdir().unwrap();
+    let defaults_at_one_second = write(
+        config_dir.path(),
+        &config(
+            "\"api\"",
+            "",
+            free_port(),
+            free_port(),
+            "\n[policy]\nrevocation_staleness_ms = 1000\n",
+        ),
+    );
+    let (code, _, err) = run(&[
+        "check-config",
+        "--config",
+        defaults_at_one_second.to_str().unwrap(),
+    ]);
+    assert_ne!(code, 0);
+    assert!(err.contains("3q + T_t + c + p < S fails"), "{err}");
+    let lowered_heartbeat = write(
+        config_dir.path(),
+        &config(
+            "\"api\"",
+            "",
+            free_port(),
+            free_port(),
+            "\n[policy]\nrevocation_staleness_ms = 1000\nheartbeat_interval_ms = 100\nheartbeat_publish_budget_ms = 100\n",
+        ),
+    );
+    let (code, _, err) = run(&[
+        "check-config",
+        "--config",
+        lowered_heartbeat.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let slow_heartbeat = write(
+        config_dir.path(),
+        &config(
+            "\"api\"",
+            "",
+            free_port(),
+            free_port(),
+            "\n[policy]\nheartbeat_interval_ms = 400\nheartbeat_publish_budget_ms = 200\nwrite_deadline_ms = 2000\n",
+        ),
+    );
+    let (code, _, err) = run(&["check-config", "--config", slow_heartbeat.to_str().unwrap()]);
+    assert_ne!(code, 0);
+    assert!(err.contains("h + p <= 500 ms fails"), "{err}");
+    assert!(err.contains("D_w < S fails"), "{err}");
+}
+
 /// M1 contract §4 rev 13 / [R7]: the dev_log notifier is refused without --dev by both
 /// check-config and serve; SMTP settings are validated by check-config without echoing secrets.
 #[test]

@@ -25,7 +25,7 @@ use cs_db::migrate::{MigrationSet, Migrator, common_migrations};
 use cs_db::{DomainPool, RetryPolicy};
 use cs_identity::admin::{IdentityAdmin, NewUser, UserKind};
 use cs_identity::auth::AuthService;
-use cs_identity::ratelimit::{RateLimiter, RateLimits};
+use cs_identity::ratelimit::{RateLimiter, RateLimits, UnixMsClock, WINDOW_SECS};
 use cs_identity::session::SessionPolicy;
 use cs_identity_wire::opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
@@ -593,6 +593,22 @@ pub fn pool_for(url: &str) -> DomainPool {
     DomainPool::connect_lazy(ID, &cfg, RetryPolicy::default()).unwrap()
 }
 
+/// The middle of the 60 s rate-limit window this process started in, the same for every node.
+/// Tests that count requests against a limit use it: on the wall clock a run of requests can
+/// cross a window boundary, which resets the counters and turns the expected 429 into a 200.
+fn pinned_clock() -> UnixMsClock {
+    static WINDOW_MIDDLE_MS: OnceLock<i64> = OnceLock::new();
+    let middle = *WINDOW_MIDDLE_MS.get_or_init(|| {
+        let window_ms = WINDOW_SECS * 1000;
+        let since_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let now_ms = i64::try_from(since_epoch.as_millis()).unwrap();
+        now_ms.div_euclid(window_ms) * window_ms + window_ms / 2
+    });
+    Arc::new(move || middle)
+}
+
 impl Env {
     /// `None` = skip (no database configured and not required).
     pub async fn new(o: Opts) -> Option<Env> {
@@ -653,9 +669,13 @@ impl Env {
     ) -> Node {
         let limiter = match &o.limits {
             None => RateLimiter::local_only(generous()),
-            Some((l, Valkey::None)) => RateLimiter::local_only(*l),
-            Some((l, Valkey::Real)) => RateLimiter::new(*l, Some(&valkey_url())).unwrap(),
-            Some((l, Valkey::Down)) => RateLimiter::new(*l, Some(VALKEY_DOWN)).unwrap(),
+            Some((l, Valkey::None)) => RateLimiter::local_only(*l).with_clock(pinned_clock()),
+            Some((l, Valkey::Real)) => RateLimiter::new(*l, Some(&valkey_url()))
+                .unwrap()
+                .with_clock(pinned_clock()),
+            Some((l, Valkey::Down)) => RateLimiter::new(*l, Some(VALKEY_DOWN))
+                .unwrap()
+                .with_clock(pinned_clock()),
         };
         let auth = AuthService::new(pool.clone(), kms.clone(), DOMAIN, o.policy)
             .with_rate_limiter(limiter)
