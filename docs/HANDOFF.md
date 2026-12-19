@@ -83,7 +83,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 
 ## Next step: M2 implementation
 
-1. The M2 contract is frozen (rev 13). Start the slice agents on `milestone/m2-resources-authz` from it: spaces, resource registry, hierarchy and lifecycle, journal shards, tuples and the authz projection, ADS with signed consistency contexts, the revocation feed and heartbeat, sharing and link shares, trash and restore, HMAC cursors and listings, directory and admin API, frontend (shell, share dialog, pickers, listings, admin pages). During implementation, rulings become contract revisions as before.
+1. The M2 contract is frozen (rev 14). Start the slice agents on `milestone/m2-resources-authz` from it: spaces, resource registry, hierarchy and lifecycle, journal shards, tuples and the authz projection, ADS with signed consistency contexts, the revocation feed and heartbeat, sharing and link shares, trash and restore, HMAC cursors and listings, directory and admin API, frontend (shell, share dialog, pickers, listings, admin pages). During implementation, rulings become contract revisions as before.
 2. M0 code changes that M0 rev 7 and rev 8 list come first, since M2 builds on them: migrations `0004_outbox_activity` (`expand`) and `0005_outbox_activity_seed` (`migrate`) (key `((tenant_id, partition) HASH)`, poll index, SQL seeding with `yb_hash_code(tenant_id, partition) % 64`), the `Outbox::append` upsert, the partial `control` role and the new KMS keys.
 3. The first M2 backend change that adds a route also adds the CI check that generates the OpenAPI document from the routes and compares it with `docs/contracts/openapi/m2.yaml` (M2 §8.8).
 4. The M2 gate (plan §5, M2 contract §13) covers:
