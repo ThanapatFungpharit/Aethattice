@@ -8,6 +8,7 @@ use crate::model::ResourceImage;
 use cs_common::config::JOURNAL_SHARDS;
 use cs_common::id::{ResourceId, TenantId};
 use cs_db::{DbError, DomainPool, DomainTx};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -57,7 +58,7 @@ impl Operation {
 }
 
 /// A position in a tenant's journal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct JournalPosition {
     pub shard: i32,
     pub sequence: i64,

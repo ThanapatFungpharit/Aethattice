@@ -151,8 +151,9 @@ CREATE INDEX IF NOT EXISTS folder_entries_modified_idx
   INCLUDE (name, type_name, container, state)
   SPLIT INTO 12 TABLETS;
 
--- Bucket layout, written only by the rebucket saga (§7.6.5). No row means one bucket. During a
--- rebucket `rebucket_to` and `operation_id` are set and listings merge both layouts.
+-- Bucket layout. Every container gets its row on activation; after that only the rebucket saga
+-- (§7.6.5) writes it. Entry writes lock the row FOR SHARE, so the saga cannot switch or finish a
+-- layout while a write that used the old one is still open. During a rebucket `rebucket_to` and `operation_id` are set and listings merge both layouts.
 CREATE TABLE IF NOT EXISTS folder_layout (
   tenant_id    uuid        NOT NULL,
   parent_id    uuid        NOT NULL,
@@ -175,6 +176,8 @@ CREATE TABLE IF NOT EXISTS folder_size_counters (
   entry_count    bigint      NOT NULL DEFAULT 0,
   window_start   timestamptz NOT NULL DEFAULT now(),
   window_inserts bigint      NOT NULL DEFAULT 0 CHECK (window_inserts >= 0),
+  -- The window that already reported a bucketing candidate: at most one report per window (§6).
+  candidate_window timestamptz,
   PRIMARY KEY ((tenant_id, parent_id, sub_row) HASH)
 );
 

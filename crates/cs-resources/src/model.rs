@@ -39,6 +39,14 @@ impl ResourceState {
         Self::ALL.into_iter().find(|state| state.as_str() == text)
     }
 
+    /// States in which a resource does not exist for any caller (§7.2, App. D.3).
+    pub const fn is_invisible(self) -> bool {
+        matches!(
+            self,
+            ResourceState::Creating | ResourceState::Purging | ResourceState::Purged
+        )
+    }
+
     /// The App. F.1 table. Every other transition is refused with `invalid_transition`.
     pub const fn can_become(self, next: ResourceState) -> bool {
         use ResourceState::{Active, Creating, Purged, Purging, Trashed};
@@ -49,6 +57,25 @@ impl ResourceState {
                 | (Trashed, Active | Purging)
                 | (Purging, Purged)
         )
+    }
+}
+
+/// Kind of a space (§4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceKind {
+    Personal,
+    Shared,
+    AppPrivate,
+}
+
+impl SpaceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SpaceKind::Personal => "personal",
+            SpaceKind::Shared => "shared",
+            SpaceKind::AppPrivate => "app_private",
+        }
     }
 }
 
