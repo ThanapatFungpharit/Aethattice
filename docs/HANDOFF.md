@@ -12,7 +12,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 | M3 Object storage (single node) | Approved, not started |
 | M4–M9 | Planned, **not approved**. The owner must approve the scope first |
 
-- **Spec:** v2.4.3 (errata C1–C17; C14–C17 and the provisional C13 rows came with the M2 freeze). C13 is the table of policy safe ranges. Add to it whenever a new policy without a spec range appears, and get owner approval for each addition.
+- **Spec:** v2.4.4 (errata C1–C18; C14–C17 and the provisional C13 rows came with the M2 freeze, C18 with the hierarchy writes). C13 is the table of policy safe ranges. Add to it whenever a new policy without a spec range appears, and get owner approval for each addition.
 - **Contracts:**
   - `docs/contracts/M0-foundations.md` is at rev 7 (M2 amendments: partial `control` role, authz and listing-cursor keys, `outbox_activity`).
   - `docs/contracts/M1-identity.md` is at rev 17 (`av` is the epoch pair, `disable_user`, `identity.setup_link.completed`).

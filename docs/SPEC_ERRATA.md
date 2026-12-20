@@ -21,6 +21,7 @@ Approved by the project owner on 2026-11-19. Applied to `Cloud_System_Workspace_
 | C15 | App. E names journal shard counters as the only counters and §18.3 forbids tables keyed by tenant alone, but §6.6 requires a single authoritative revocation sequence per tenant and per-tenant epochs, and bounded folder sizes need a counter (M2 contract `N2`, `N6`) | Written exemption: the per-tenant revocation sequence counter and the revocation feed partition counters (written only by the revocation projection, never on a user write path), the folder size estimate split over sub-rows, and the per-tenant authorization epoch rows (written only on a tenant restore, read through caches). Only the revocation sequence counter and the epoch rows are keyed by tenant alone | §18.3, App. E |
 | C16 | §19.3 says a listing whose caller loses view permission on the folder returns `permission_denied`, but App. D.3 (existence hiding) says a caller without view permission gets `not_found` (M2 contract `OQ-M2-15`) | `not_found` wins, as App. D.3 says. Cross-tenant cursors and contexts were already `not_found` | §19.3 |
 | C17 | App. E says the only counters are the journal shard counters (and, by C15, the revocation and folder-size counters), but App. E's own outbox and §18.4 need a contiguous sequence per outbox partition, which M0 allocates from a counter row per (tenant, partition) under a row lock (`outbox_counters`); database sequences are forbidden and not gap-free (M2 TL freeze check) | The outbox partition sequence counters are on App. E's list of allowed counters. They are hashed on (tenant, partition), so not keyed by tenant alone, and §18.3 is unaffected | App. E |
+| C18 | App. F.1 lets any resource be trashed when the caller is authorized and no lock applies. Every user has exactly one personal space (§4.3), so a trashed one leaves the user without it and could later be purged with all its content; application-private spaces are no user's to remove (M2 contract D5, QA finding S2-F2) | Users, applications and policies cannot trash a personal or application-private space; its contents can be trashed. The sagas that remove an application (§7.5) or a tenant (§8.6) take these spaces, and the tenant resource, to `purged` by a system path that their milestone contracts specify | App. F.1 |
 
 ## C11–C13 approval
 
@@ -59,6 +60,8 @@ Approved by the project owner on 2026-12-16 (C14 `N1`, C15 `N2`, C16 `OQ-M2-15`)
 
 C17 was approved by the project owner on 2026-12-17, from the TL's check of the M2 freeze commit, and is applied to the spec in v2.4.3 before that version reaches `main`, so the version number does not change.
 
+C18 and the C13 row for the space move policy were approved by the project owner on 2026-12-20, from the QA review of PR #13. C18 is applied to the spec, which is now v2.4.4.
+
 ### C13 policy rows added at the M2 freeze (provisional)
 
 Owner decision `N8` (2026-12-17): these M2 policies are frozen with provisional defaults and safe ranges. They are normative from the M2 freeze. The M2 gate confirms or changes each one by erratum after measurement on the dev host. Revocation staleness S and the group limits are already in the table above and are not repeated. Fixed format constants (feed partitions P, outbox activity shards A, journal shards J, `folder_entries` presplit tablet count) are not policies and are not listed (M2 contract §11).
@@ -94,7 +97,7 @@ Owner decision `N8` (2026-12-17): these M2 policies are frozen with provisional 
 | Revocation record retention | 24 h and at least the recovery window | 24 h–30 d; the recovery-window floor is checked from M8, when that policy exists | M2 contract §11 (provisional, N8); floor timing M2 contract rev 10 |
 | Trash retention | 30 d | 1–365 d | §4.4 default; range M2 contract §11 (provisional, N8) |
 | External sharing / link sharing (tenant) | per tenant | `allow`, `deny` (`require_admin_approval` in M4) | M2 contract §11 (provisional, N8) |
-| Space move policy `moves_in` / `moves_out` (per space) | `allow`; `deny` for application-private spaces | `allow`, `deny` | §4.3; M2 contract rev 13 (D4, TL under the owner's instruction of 2026-12-19) |
+| Space move policy `moves_in` / `moves_out` (per space) | `allow`; `deny` for application-private spaces | `allow`, `deny` | §4.3; M2 contract rev 13 (D4), approved by the owner on 2026-12-20 |
 
 ## Process for future errata
 
