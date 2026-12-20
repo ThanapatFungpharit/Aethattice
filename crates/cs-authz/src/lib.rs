@@ -1,10 +1,15 @@
 //! Authz domain: permission schemas, projection, Authorization Decision Service, revocation feed.
 //!
 //! Spec: §6. Contract: `docs/contracts/M2-resources-authz.md` §1.2, §2, §8.7. Status: M2 in progress
-//! (domain schema, permission schemas).
+//! (domain schema, permission schemas, the fenced writer with its feed and heartbeat).
 
+pub mod artifact;
 pub mod core_schemas;
+pub mod error;
+pub mod feed;
+pub mod heartbeat;
 pub mod schema;
+pub mod writer;
 
 use cs_db::migrate::{MigrationError, MigrationSet};
 

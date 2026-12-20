@@ -908,11 +908,15 @@ dependencies = [
 name = "cs-authz"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "cs-common",
  "cs-crypto",
  "cs-db",
+ "cs-kms",
  "serde",
  "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "uuid",
 ]
