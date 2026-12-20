@@ -16,6 +16,7 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+futures.workspace = true
 cs-crypto = { workspace = true, features = ["fault-injection"] }
 tempfile.workspace = true
 tokio.workspace = true
