@@ -6,6 +6,16 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+cs-common.workspace = true
+cs-crypto.workspace = true
+cs-db.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+cs-db = { workspace = true, features = ["testing"] }
+sqlx.workspace = true
+tokio.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

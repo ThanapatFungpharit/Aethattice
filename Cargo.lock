@@ -907,6 +907,15 @@ dependencies = [
 [[package]]
 name = "cs-authz"
 version = "0.0.0"
+dependencies = [
+ "cs-common",
+ "cs-crypto",
+ "cs-db",
+ "serde",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "cs-common"

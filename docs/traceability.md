@@ -166,8 +166,8 @@ Populated during M0 by the QA Engineer (branch `m0/qa`); maintained by the Team 
 | 6.1-9 | §6.1 | Authorization checked for every host call (split from 6.1-7 at M2 freeze) | M5 | deferred(M5) | — | — |
 | 6.1-10 | §6.1 | Authorization checked for every realtime join (split from 6.1-7 at M2 freeze) | M6 | deferred(M6) | — | — |
 | 6.1-11 | §6.1 | Authorization checked for every search result and sync entry (split from 6.1-7 at M2 freeze) | M7 | deferred(M7) | — | — |
-| 6.2-1 | §6.2 | Each resource type has a permission schema validated at install: relations, permission expressions with parent-> inheritance, share-role mapping (Viewer, Commenter, Editor, Manager, Owner) | M2 | deferred(M2) | — | — |
-| 6.2-2 | §6.2 | Core defines the schema for spaces | M2 | deferred(M2) | — | — |
+| 6.2-1 | §6.2 | Each resource type has a permission schema validated at install: relations, permission expressions with parent-> inheritance, share-role mapping (Viewer, Commenter, Editor, Manager, Owner) | M2 | in-progress | crates/cs-authz/src/schema.rs (language, parser, validation); validation at plugin install follows in M5 | eng: schema::tests::*, core_schemas::tests::the_seeded_schemas_are_valid_and_grant_what_the_contract_lists |
+| 6.2-2 | §6.2 | Core defines the schema for spaces | M2 | in-progress | crates/cs-authz/src/core_schemas.rs, crates/cs-authz/migrations/authz/0101_core_schemas.migrate.sql; its evaluation follows with the ADS | eng: core_schemas::tests::*, schema::the_seeded_schemas_decode_to_the_compiled_ones |
 | 6.2-3 | §6.2 | Plugin references another plugin's types only through exported permissions and only with a declared dependency | M5 | deferred(M5) | — | — |
 | 6.2-4 | §6.2 | Schemas versioned with app; changes require migration plan validated at upgrade | M5 | deferred(M5) | — | — |
 | 6.3-1 | §6.3 | check(resource, permission, principal) walks direct tuples, group membership, parent inheritance up to first inheritance break | M2 | deferred(M2) | — | — |
