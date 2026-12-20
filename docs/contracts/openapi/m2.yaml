@@ -3,7 +3,7 @@ info:
   title: Cloud System API (/api/v2), M1 and M2 surface
   version: "m2-frozen-2026-12-17"
   description: |
-    Frozen with `docs/contracts/M2-resources-authz.md` (rev 9, §8.8; corrected in rev 11) and
+    Frozen with `docs/contracts/M2-resources-authz.md` (rev 9, §8.8; corrected in rev 11, extended in rev 13) and
     `docs/contracts/M1-identity.md` (rev 17). Written by hand at the M2 freeze from
     M2 §8.1–§8.7 and the M1 wire shapes (M1 §2–§4 and the implemented routes in
     `crates/cs-identity/src/http.rs`). M1 had no frozen OpenAPI document before this one.
@@ -335,6 +335,15 @@ components:
           properties:
             kind: { enum: [personal, shared] }
             consistency_token: { type: string, description: present on the create response }
+    SpacePolicy:
+      type: object
+      description: Whether resources may move into and out of the space (M2 §7.4, rev 13).
+      required: [space_id, moves_in, moves_out, version]
+      properties:
+        space_id: { $ref: '#/components/schemas/Uuid' }
+        moves_in: { enum: [allow, deny] }
+        moves_out: { enum: [allow, deny] }
+        version: { type: integer, description: 'Version of the policy, for If-Match; not the version of the space resource.' }
     PageOfSpace:
       type: object
       required: [items, next_cursor]
@@ -1005,6 +1014,39 @@ paths:
       x-cs-saga: true
       x-cs-ctx-out: true
       x-cs-errors: [permission_denied]
+  /spaces/{id}/policy:
+    parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
+    get:
+      operationId: getSpacePolicy
+      parameters: [ { $ref: '#/components/parameters/ConsistencyToken' } ]
+      responses:
+        '200': { description: The space policy., content: { application/json: { schema: { $ref: '#/components/schemas/SpacePolicy' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: own
+      x-cs-ctx: true
+      x-cs-errors: [not_found, permission_denied, resource_trashed]
+    patch:
+      operationId: updateSpacePolicy
+      summary: Change the space policy. `If-Match` is the policy version.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                moves_in: { enum: [allow, deny] }
+                moves_out: { enum: [allow, deny] }
+      responses:
+        '200': { description: The space policy., content: { application/json: { schema: { $ref: '#/components/schemas/SpacePolicy' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+      x-cs-permission: own
+      x-cs-errors: [not_found, permission_denied, resource_trashed, precondition_failed]
   /resources:
     post:
       operationId: createResource
@@ -1032,7 +1074,7 @@ paths:
       x-cs-permission: create_child on the parent
       x-cs-saga: true
       x-cs-ctx-out: true
-      x-cs-errors: [not_found, permission_denied, resource_trashed, invalid_request/depth_limit, invalid_request]
+      x-cs-errors: [not_found, permission_denied, resource_trashed, invalid_request/type_not_accepted, invalid_request/depth_limit]
   /resources/{id}:
     parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
     get:
@@ -1076,7 +1118,7 @@ paths:
         default: { $ref: '#/components/responses/Problem' }
       x-cs-permission: move on the resource and create_child on the destination
       x-cs-ctx-out: true
-      x-cs-errors: [not_found, permission_denied, resource_trashed, precondition_failed, invalid_request/move_cycle, invalid_request/depth_limit, invalid_request]
+      x-cs-errors: [not_found, permission_denied, resource_trashed, precondition_failed, invalid_request/move_cycle, invalid_request/type_not_accepted, permission_denied/cross_space_move_denied, invalid_request/depth_limit]
   /resources/{id}/trash:
     parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
     post:
@@ -1094,7 +1136,9 @@ paths:
     parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
     post:
       operationId: restoreResource
-      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: false
         content:
@@ -1105,7 +1149,7 @@ paths:
         default: { $ref: '#/components/responses/Problem' }
       x-cs-permission: trash on the resource; create_child on a new parent
       x-cs-ctx-out: true
-      x-cs-errors: [not_found, permission_denied, conflict/invalid_transition, resource_trashed, invalid_request/move_cycle, invalid_request/depth_limit]
+      x-cs-errors: [not_found, permission_denied, conflict/invalid_transition, resource_trashed, precondition_failed, invalid_request/move_cycle, invalid_request/type_not_accepted, permission_denied/cross_space_move_denied, invalid_request/depth_limit]
   /resources/{id}/children:
     parameters: [ { $ref: '#/components/parameters/ResourceId' } ]
     get:

@@ -34,6 +34,7 @@ struct Input {
 
 /// reserve (A) -> commit (B, pivot) -> finalize (A); compensation releases the reservation.
 struct TransferSaga {
+    unavailable_pivots: AtomicU32,
     transient_post_failures: AtomicU32,
 }
 
@@ -102,6 +103,10 @@ impl SagaDefinition for TransferSaga {
                     if input(ctx).fail_pivot {
                         return Err(DbError::app(ErrorCode::QuotaExceeded));
                     }
+                    if self.unavailable_pivots.load(Ordering::SeqCst) > 0 {
+                        self.unavailable_pivots.fetch_sub(1, Ordering::SeqCst);
+                        return Err(DbError::app(ErrorCode::Unavailable));
+                    }
                     sqlx::query("INSERT INTO ledger (operation_id, tenant_id) VALUES ($1, $2)")
                         .bind(op)
                         .bind(ctx.tenant_id.as_uuid())
@@ -114,8 +119,12 @@ impl SagaDefinition for TransferSaga {
                         return Err(DbError::app(ErrorCode::Conflict));
                     }
                     if self.transient_post_failures.load(Ordering::SeqCst) > 0 {
-                        self.transient_post_failures.fetch_sub(1, Ordering::SeqCst);
-                        return Err(DbError::Invalid("transient test failure".into()));
+                        let left = self.transient_post_failures.fetch_sub(1, Ordering::SeqCst);
+                        return Err(if left.is_multiple_of(2) {
+                            DbError::app(ErrorCode::Unavailable)
+                        } else {
+                            DbError::Invalid("transient test failure".into())
+                        });
                     }
                     let n = sqlx::query("UPDATE reservations SET state = 'final' WHERE operation_id = $1 AND state = 'held'")
                         .bind(op).execute(tx.conn()).await?.rows_affected();
@@ -266,6 +275,7 @@ impl Env {
 
 fn saga() -> Arc<TransferSaga> {
     Arc::new(TransferSaga {
+        unavailable_pivots: AtomicU32::new(0),
         transient_post_failures: AtomicU32::new(0),
     })
 }
@@ -463,6 +473,28 @@ async fn crash_after_every_step_recovers_compensation() {
 }
 
 #[tokio::test]
+async fn a_retryable_error_before_the_pivot_is_retried_and_not_kept() {
+    let Some(env) = Env::new().await else { return };
+    let def = saga();
+    def.unavailable_pivots.store(2, Ordering::SeqCst);
+    let exec = env.executor(def, None);
+    let request = start_req(&Input::default(), "unavailable");
+    let op = exec.start(request.clone()).await.unwrap();
+    for attempts in 1..=2 {
+        assert!(exec.drive(t(), op).await.is_err());
+        let rec = exec.load(t(), op).await.unwrap();
+        assert_eq!(rec.state, SagaState::RunningPrePivot);
+        assert_eq!((rec.doc.problem, rec.doc.failure), (None, None));
+        assert_eq!(rec.doc.steps[1].attempts, attempts);
+    }
+    // The same key goes on with the same operation.
+    assert_eq!(exec.start(request).await.unwrap(), op);
+    assert_eq!(exec.drive(t(), op).await.unwrap(), SagaState::Completed);
+    assert_eq!(env.count(&B, "SELECT count(*) FROM ledger").await, 1);
+    env.t.cleanup().await;
+}
+
+#[tokio::test]
 async fn post_pivot_permanent_failure_blocks_without_compensation() {
     let Some(env) = Env::new().await else { return };
     let exec = env.executor(saga(), None);
@@ -497,6 +529,7 @@ async fn post_pivot_transient_failures_retry_forward_then_block() {
     let Some(env) = Env::new().await else { return };
     // two transient failures (< 3 allowed): completes on later reconciler passes
     let def = Arc::new(TransferSaga {
+        unavailable_pivots: AtomicU32::new(0),
         transient_post_failures: AtomicU32::new(2),
     });
     let exec = Arc::new(env.executor(def.clone(), None));

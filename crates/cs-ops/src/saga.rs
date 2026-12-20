@@ -20,7 +20,7 @@
 //!   operation record and the participating domains' records, so a crash at any point is
 //!   repaired by running it again (the [`Reconciler`] does this continuously).
 
-use cs_common::error::{Error as CsError, ErrorCode};
+use cs_common::error::{Error as CsError, ErrorCode, FieldError};
 use cs_common::id::{OperationId, PrincipalId, TenantId};
 use cs_common::idempotency::IdempotencyKey;
 use cs_common::vector::DomainId;
@@ -254,6 +254,39 @@ pub struct StepState {
     pub compensation: Option<StepDone>,
 }
 
+/// The problem of a step that failed permanently (contract rev 9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepProblem {
+    pub code: String,
+    pub detail: Option<String>,
+    pub errors: Vec<FieldError>,
+}
+
+impl StepProblem {
+    /// The error to return to the caller.
+    pub fn to_error(&self) -> CsError {
+        let code = self.code.parse().unwrap_or(ErrorCode::Internal);
+        let mut error = CsError::new(code);
+        if let Some(detail) = &self.detail {
+            error = error.with_detail(detail.clone());
+        }
+        self.errors
+            .iter()
+            .cloned()
+            .fold(error, CsError::with_field_error)
+    }
+}
+
+impl From<&CsError> for StepProblem {
+    fn from(error: &CsError) -> Self {
+        Self {
+            code: error.code().to_string(),
+            detail: error.detail().map(str::to_owned),
+            errors: error.field_errors().to_vec(),
+        }
+    }
+}
+
 /// The CBOR `steps` column.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SagaDoc {
@@ -261,6 +294,9 @@ pub struct SagaDoc {
     pub input: Vec<u8>,
     pub steps: Vec<StepState>,
     pub failure: Option<String>,
+    /// Absent in records without one, so records written before rev 9 stay canonical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<StepProblem>,
 }
 
 impl SagaDoc {
@@ -601,6 +637,7 @@ impl SagaExecutor {
                 })
                 .collect(),
             failure: None,
+            problem: None,
         }
         .encode()?;
         let op = OperationId::generate()?;
@@ -971,6 +1008,7 @@ impl SagaExecutor {
             Fence::Committed(done) => {
                 doc.steps[pivot_idx].status = StepStatus::Done;
                 doc.steps[pivot_idx].done = Some(done);
+                doc.problem = None;
                 self.cas(rec, SagaState::PivotCommitted, &doc, None).await
             }
             Fence::NotCommitted => {
@@ -1007,6 +1045,12 @@ impl SagaExecutor {
                         .await?;
                 }
                 SagaState::RunningPrePivot => {
+                    if doc.problem.is_some() {
+                        let reason = doc.failure.take().unwrap_or_default();
+                        self.abort_pre_pivot(&rec, &steps, pivot_idx, reason)
+                            .await?;
+                        continue;
+                    }
                     if rec.deadline_passed {
                         // A deadline is not a failure; it only triggers the proof-based abort.
                         self.abort_pre_pivot(
@@ -1048,14 +1092,14 @@ impl SagaExecutor {
                             )
                             .await?;
                         }
-                        Err(OpsError::Db(DbError::App(e))) => {
-                            self.abort_pre_pivot(
-                                &rec,
-                                &steps,
-                                pivot_idx,
-                                format!("step {} failed: {}", steps[i].name, e.code()),
-                            )
-                            .await?;
+                        Err(OpsError::Db(DbError::App(e))) if !e.retryable() => {
+                            // Recorded first: after a crash behind the fence the step would
+                            // only be found fenced, and its problem would be lost.
+                            doc.failure =
+                                Some(format!("step {} failed: {}", steps[i].name, e.code()));
+                            doc.problem = Some(StepProblem::from(e.as_ref()));
+                            self.cas(&rec, SagaState::RunningPrePivot, &doc, None)
+                                .await?;
                         }
                         Err(e) => {
                             self.note_attempt(&rec, i).await?;
@@ -1087,7 +1131,7 @@ impl SagaExecutor {
                             self.cas(&rec, SagaState::BlockedForOperator, &doc, None)
                                 .await?;
                         }
-                        Err(OpsError::Db(DbError::App(e))) => {
+                        Err(OpsError::Db(DbError::App(e))) if !e.retryable() => {
                             doc.failure = Some(format!(
                                 "post-pivot step {} failed permanently: {}",
                                 steps[i].name,
@@ -1129,7 +1173,7 @@ impl SagaExecutor {
                             doc.steps[i].compensation = Some(done);
                         }
                         Ok(None) => doc.steps[i].status = StepStatus::Skipped,
-                        Err(OpsError::Db(DbError::App(e))) => {
+                        Err(OpsError::Db(DbError::App(e))) if !e.retryable() => {
                             doc.failure = Some(format!(
                                 "compensation of {} failed permanently: {}",
                                 steps[i].name,
@@ -1312,6 +1356,15 @@ mod tests {
             assert_eq!(SagaState::parse(s.as_str()), Some(s));
         }
         assert_eq!(SagaState::parse("superseded"), None);
+    }
+
+    #[test]
+    fn a_record_without_a_problem_keeps_the_bytes_it_had_before_rev_9() {
+        // {"input": h'01', "steps": [], "failure": null}
+        let stored = b"\xa3\x65input\x41\x01\x65steps\x80\x67failure\xf6";
+        let doc = SagaDoc::decode(stored).unwrap();
+        assert_eq!((doc.input.as_slice(), &doc.problem), (&[1][..], &None));
+        assert_eq!(doc.encode().unwrap(), stored);
     }
 
     #[test]

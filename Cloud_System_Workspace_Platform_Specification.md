@@ -1,6 +1,6 @@
 # Cloud System — Workspace Platform Specification
 
-- Version: 2.4.3 (v2.4 plus approved errata C1–C17, recorded in docs/SPEC_ERRATA.md)
+- Version: 2.4.4 (v2.4 plus approved errata C1–C18, recorded in docs/SPEC_ERRATA.md)
 - Status: Normative architecture specification and source of truth for implementation
 - Part 1 of 4: sections 1–9 (platform, resources, identity, authorization, applications, data, integration).
 - Part 2: sections 10–16 (collaboration, events, search, sync, UI, security, reference applications).
@@ -2143,6 +2143,7 @@ purging    purged (terminal)              purge saga completes                  
 
 - Trashing a folder marks the folder trashed; descendants remain in their own state and are hidden through the trashed ancestor. Restoring the folder makes them visible again.
 - Moves and renames do not change the state.
+- A personal or application-private space cannot be trashed by a user, an application or a policy; its contents can. The sagas that remove an application (section 7.5) or a tenant (section 8.6) take these spaces, and the tenant resource, to `purged` by a system path through the states above.
 
 ### F.2 Version
 
@@ -2476,4 +2477,4 @@ A release is published only when this suite passes.
 - Revoked or deleted data may remain in user-controlled exports or unmanaged copies. The platform guarantees revocation of future server access and managed-client reconciliation, not remote erasure of plaintext already copied outside platform control.
 
 ---
-*End of Cloud System Workspace Platform Specification v2.4.3.*
+*End of Cloud System Workspace Platform Specification v2.4.4.*
