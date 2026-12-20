@@ -22,8 +22,14 @@ use cs_db::migrate::{MigrationError, MigrationSet};
 /// Migrations of the resources domain owned by this crate (in addition to
 /// `cs_db::migrate::common_migrations`).
 pub fn migrations() -> Result<MigrationSet, MigrationError> {
-    MigrationSet::from_files(&[(
-        "0100_resources_core.expand.sql",
-        include_str!("../migrations/resources/0100_resources_core.expand.sql"),
-    )])
+    MigrationSet::from_files(&[
+        (
+            "0100_resources_core.expand.sql",
+            include_str!("../migrations/resources/0100_resources_core.expand.sql"),
+        ),
+        (
+            "0101_core_resource_types.migrate.sql",
+            include_str!("../migrations/resources/0101_core_resource_types.migrate.sql"),
+        ),
+    ])
 }

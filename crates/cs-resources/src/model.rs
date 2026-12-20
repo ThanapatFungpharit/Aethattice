@@ -80,7 +80,7 @@ impl SpaceKind {
 }
 
 /// A `resources` row. The space and the depth are not stored: both come from the ancestor walk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resource {
     pub tenant_id: TenantId,
     pub resource_id: ResourceId,
@@ -88,6 +88,7 @@ pub struct Resource {
     /// `None` only for spaces and the tenant resource.
     pub parent_id: Option<ResourceId>,
     pub name: String,
+    #[serde(with = "cs_crypto::cbor::bstr")]
     pub sort_key: Vec<u8>,
     pub owner_id: Option<Uuid>,
     pub creator_id: Option<Uuid>,

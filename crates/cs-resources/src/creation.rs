@@ -7,7 +7,6 @@
 //! **Authorization is the caller's.** The §4.5 write fence has to run inside both steps; until it
 //! exists no API route may call [`create`].
 
-use crate::ancestors::Chain;
 use crate::error::ResourceError;
 use crate::events::{self, SagaStep};
 use crate::folder::BucketingPolicy;
@@ -34,7 +33,7 @@ pub const SAGA_TYPE: &str = "resources.create";
 const PROTOCOL_VERSION: i32 = 1;
 const RESERVE: &str = "reserve";
 const ACTIVATE: &str = "activate";
-/// How long a creation may stay before its pivot; after that it is compensated.
+/// How long a creation may stay before its pivot; after that it is compensated (§7.6.1).
 const DEADLINE: Duration = Duration::from_secs(60);
 
 /// What to create.
@@ -61,7 +60,8 @@ pub struct CreateRequest {
 /// Outcome of a creation within the time the caller waited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Creation {
-    /// The resource as it is now, which after a repeated request may be a later state.
+    /// The resource as the pivot left it. A repeated request gets the same answer, whatever
+    /// happened to the resource since (App. D.3).
     Created {
         operation_id: OperationId,
         resource: Box<Resource>,
@@ -83,6 +83,13 @@ struct Input {
     /// `None` for a shared space.
     parent_id: Option<ResourceId>,
     name: String,
+}
+
+/// The pivot's stored result. Records live at least 24 hours, so new fields need a serde default.
+#[derive(Serialize, Deserialize)]
+struct Answer {
+    resource: Resource,
+    space_id: ResourceId,
 }
 
 /// Create a resource or a shared space and wait up to `wait` for it. The saga goes on in the
@@ -137,26 +144,23 @@ pub async fn create(
         .map_err(from_ops)?;
     match record.state {
         SagaState::Completed => {
-            // A repeated request gets the resource of the first one.
-            let input: Input = decode(&record.doc.input).map_err(ResourceError::from_db)?;
-            let pool = resources_pool(executor.pools()).map_err(ResourceError::from_db)?;
-            let (resource, space_id) = pool
-                .transaction(move |tx| Box::pin(read(tx, tenant, input.resource_id)))
-                .await
-                .map_err(ResourceError::from_db)?;
-            let outbox = record
+            let pivot = record
                 .doc
                 .steps
                 .into_iter()
-                .filter(|step| step.name == ACTIVATE)
-                .filter_map(|step| step.done)
-                .flat_map(|done| done.outbox)
-                .collect();
+                .find(|step| step.name == ACTIVATE)
+                .and_then(|step| step.done)
+                .ok_or_else(|| {
+                    ResourceError::from_db(DbError::Invalid(
+                        "a completed creation has no pivot result".into(),
+                    ))
+                })?;
+            let answer: Answer = decode(&pivot.result).map_err(ResourceError::from_db)?;
             Ok(Creation::Created {
                 operation_id,
-                resource: Box::new(resource),
-                space_id,
-                outbox,
+                resource: Box::new(answer.resource),
+                space_id: answer.space_id,
+                outbox: pivot.outbox,
             })
         }
         SagaState::Compensated => Err(ResourceError::Platform(Box::new(
@@ -192,22 +196,6 @@ fn principal_key(
         .map_err(|error| ResourceError::Platform(Box::new(PlatformError::internal(error))))
 }
 
-async fn read(
-    tx: &mut DomainTx,
-    tenant: TenantId,
-    resource: ResourceId,
-) -> Result<(Resource, ResourceId), DbError> {
-    let found = model::load(tx, tenant, resource, Lock::None)
-        .await?
-        .filter(|r| !r.state.is_invisible())
-        .ok_or(ResourceError::NotFound)?;
-    let space = Chain::lock(tx, tenant, resource)
-        .await?
-        .ok_or(ResourceError::NotFound)?
-        .space();
-    Ok((found, space))
-}
-
 /// The `resources.create` saga.
 #[derive(Debug, Clone)]
 pub struct CreationSaga {
@@ -238,10 +226,12 @@ impl CreationSaga {
             ACTIVATE => {
                 let space = input.parent_id.is_none().then_some(SpaceKind::Shared);
                 let written = hierarchy::activate(tx, &write, input.resource_id, space).await?;
-                Ok(StepDone {
-                    result: input.resource_id.as_bytes().to_vec(),
-                    outbox: written.outbox.iter().map(OutboxRef::from).collect(),
-                })
+                let outbox = written.outbox.iter().map(OutboxRef::from).collect();
+                let result = encode(&Answer {
+                    resource: written.resource,
+                    space_id: written.space_id,
+                })?;
+                Ok(StepDone { result, outbox })
             }
             other => Err(DbError::Invalid(format!("unknown creation step {other}"))),
         }
@@ -329,12 +319,12 @@ pub(crate) fn resources_pool(
 
 pub(crate) fn encode<T: Serialize>(input: &T) -> Result<Vec<u8>, DbError> {
     cs_crypto::cbor::to_canonical(input)
-        .map_err(|error| DbError::Invalid(format!("saga input: {error}")))
+        .map_err(|error| DbError::Invalid(format!("saga document: {error}")))
 }
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(input: &[u8]) -> Result<T, DbError> {
     cs_crypto::cbor::from_canonical(input, MAX_DOC_BYTES)
-        .map_err(|error| DbError::Invalid(format!("saga input: {error}")))
+        .map_err(|error| DbError::Invalid(format!("saga document: {error}")))
 }
 
 /// Finish a step that changed nothing a consumer may see.

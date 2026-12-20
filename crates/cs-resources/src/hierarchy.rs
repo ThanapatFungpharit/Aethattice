@@ -61,9 +61,9 @@ pub async fn reserve(
     ctx: &WriteContext,
     new: &NewResource,
 ) -> Result<(), DbError> {
-    let resource_type = types::require(tx, &new.type_name).await?;
     if let Some(parent) = new.parent_id {
         let parent = destination(tx, ctx.tenant, parent).await?;
+        let resource_type = types::require(tx, &new.type_name).await?;
         check_accepts(tx, &parent, &new.type_name).await?;
         parent.check_depth(resource_type.container.then_some(0))?;
     } else if new.type_name != types::SPACE && new.type_name != types::TENANT {
@@ -305,6 +305,12 @@ pub async fn restore(
         .await?
         .filter(|r| !r.state.is_invisible())
         .ok_or(ResourceError::NotFound)?;
+    let new_parent = new_parent.filter(|parent| before.parent_id != Some(*parent));
+    // In place, a trashed ancestor is reported before anything about the resource itself (§7.5).
+    let space_id = match before.parent_id {
+        Some(parent) if new_parent.is_none() => destination(tx, ctx.tenant, parent).await?.space(),
+        _ => resource,
+    };
     check_version(&before, expected_version)?;
     if !before.state.can_become(ResourceState::Active) {
         return Err(ResourceError::InvalidTransition.into());
@@ -312,9 +318,7 @@ pub async fn restore(
     let mut after = before.clone();
     after.state = ResourceState::Active;
     after.trashed_by = None;
-    if let Some(new_parent) = new_parent
-        && before.parent_id != Some(new_parent)
-    {
+    if let Some(new_parent) = new_parent {
         // The old parent may itself be trashed: only its space matters here.
         let source_space = match before.parent_id {
             Some(parent) => Chain::lock(tx, ctx.tenant, parent)
@@ -334,10 +338,6 @@ pub async fn restore(
         )
         .await;
     }
-    let space_id = match before.parent_id {
-        Some(parent) => destination(tx, ctx.tenant, parent).await?.space(),
-        None => resource,
-    };
     let resource_type = types::require(tx, &before.type_name).await?;
     folder::delete_entry(tx, &before).await?;
     folder::put_entry(tx, &after, resource_type.container).await?;

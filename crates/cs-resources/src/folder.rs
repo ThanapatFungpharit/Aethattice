@@ -171,8 +171,11 @@ fn random_sub_row(policy: &BucketingPolicy) -> Result<i32, DbError> {
     Ok(i32::try_from(cs_crypto::rand::u64_inclusive(last)?).unwrap_or(0))
 }
 
-/// Count an entry added to `folder` in one random sub-row. Returns whether the sub-row crossed its
-/// share of a threshold, at most once per sub-row and window.
+/// Count an entry added to `folder` in one random sub-row. Returns whether the sub-row has reached
+/// its share of a threshold and has not reported that threshold in this window (§6).
+///
+/// Size is "at or above", not "just reached": a folder above the threshold reports again in every
+/// window with inserts, so no report is ever the only chance.
 pub(crate) async fn count_insert(
     tx: &mut DomainTx,
     tenant: TenantId,
@@ -180,38 +183,46 @@ pub(crate) async fn count_insert(
     policy: &BucketingPolicy,
 ) -> Result<bool, DbError> {
     let sub_row = random_sub_row(policy)?;
-    let (entry_count, window_inserts): (i64, i64) = sqlx::query_as(
-        "INSERT INTO folder_size_counters AS c (tenant_id, parent_id, sub_row, entry_count, window_inserts) \
-         VALUES ($1, $2, $3, 1, 1) \
-         ON CONFLICT (tenant_id, parent_id, sub_row) DO UPDATE SET \
-           entry_count = c.entry_count + 1, \
-           window_inserts = CASE WHEN c.window_start <= now() - make_interval(secs => $4) \
-                                 THEN 1 ELSE c.window_inserts + 1 END, \
-           window_start = CASE WHEN c.window_start <= now() - make_interval(secs => $4) \
-                               THEN now() ELSE c.window_start END \
-         RETURNING entry_count, window_inserts",
-    )
-    .bind(tenant.as_uuid())
-    .bind(folder.as_uuid())
-    .bind(sub_row)
-    .bind(policy.window_secs as f64)
-    .fetch_one(tx.conn())
-    .await?;
-    if entry_count != policy.entries_per_sub_row && window_inserts != policy.inserts_per_sub_row {
+    let (entry_count, window_inserts, size_reported, rate_reported): (i64, i64, bool, bool) =
+        sqlx::query_as(
+            "INSERT INTO folder_size_counters AS c (tenant_id, parent_id, sub_row, entry_count, window_inserts) \
+             VALUES ($1, $2, $3, 1, 1) \
+             ON CONFLICT (tenant_id, parent_id, sub_row) DO UPDATE SET \
+               entry_count = c.entry_count + 1, \
+               window_inserts = CASE WHEN c.window_start <= now() - make_interval(secs => $4) \
+                                     THEN 1 ELSE c.window_inserts + 1 END, \
+               window_start = CASE WHEN c.window_start <= now() - make_interval(secs => $4) \
+                                   THEN now() ELSE c.window_start END \
+             RETURNING entry_count, window_inserts, \
+               size_reported_window IS NOT DISTINCT FROM window_start, \
+               rate_reported_window IS NOT DISTINCT FROM window_start",
+        )
+        .bind(tenant.as_uuid())
+        .bind(folder.as_uuid())
+        .bind(sub_row)
+        .bind(policy.window_secs as f64)
+        .fetch_one(tx.conn())
+        .await?;
+    let size = !size_reported && entry_count >= policy.entries_per_sub_row;
+    let rate = !rate_reported && window_inserts >= policy.inserts_per_sub_row;
+    if !size && !rate {
         return Ok(false);
     }
-    let first_in_window = sqlx::query(
-        "UPDATE folder_size_counters SET candidate_window = window_start \
-         WHERE tenant_id = $1 AND parent_id = $2 AND sub_row = $3 \
-         AND candidate_window IS DISTINCT FROM window_start",
+    // The insert above holds the row's lock.
+    sqlx::query(
+        "UPDATE folder_size_counters SET \
+           size_reported_window = CASE WHEN $4 THEN window_start ELSE size_reported_window END, \
+           rate_reported_window = CASE WHEN $5 THEN window_start ELSE rate_reported_window END \
+         WHERE tenant_id = $1 AND parent_id = $2 AND sub_row = $3",
     )
     .bind(tenant.as_uuid())
     .bind(folder.as_uuid())
     .bind(sub_row)
+    .bind(size)
+    .bind(rate)
     .execute(tx.conn())
-    .await?
-    .rows_affected();
-    Ok(first_in_window == 1)
+    .await?;
+    Ok(true)
 }
 
 /// Count an entry removed from `folder`.

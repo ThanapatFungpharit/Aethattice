@@ -179,8 +179,9 @@ CREATE TABLE IF NOT EXISTS folder_size_counters (
   entry_count    bigint      NOT NULL DEFAULT 0,
   window_start   timestamptz NOT NULL DEFAULT now(),
   window_inserts bigint      NOT NULL DEFAULT 0 CHECK (window_inserts >= 0),
-  -- The window that already reported a bucketing candidate: at most one report per window (§6).
-  candidate_window timestamptz,
+  -- The window in which each trigger last reported a bucketing candidate: at most once each (§6).
+  size_reported_window timestamptz,
+  rate_reported_window timestamptz,
   PRIMARY KEY ((tenant_id, parent_id, sub_row) HASH)
 );
 
@@ -226,13 +227,3 @@ CREATE TABLE IF NOT EXISTS bulk_operations (
   version      bigint      NOT NULL DEFAULT 1 CHECK (version >= 1),
   PRIMARY KEY ((tenant_id, operation_id) HASH)
 );
-
--- Core types, and the Drive container types that M5's Drive installation adopts (OQ-M2-3).
-INSERT INTO resource_types
-  (type_name, schema_version, container, accepted_child_types, content_binding, trashable, visibility, declared_by)
-VALUES
-  ('core.tenant',  1, false, '{}',                           'none', false, 'app_private', 'core'),
-  ('core.space',   1, true,  '{drive.folder,drive.file}',    'none', true,  'shared',      'core'),
-  ('drive.folder', 1, true,  '{drive.folder,drive.file}',    'none', true,  'shared',      'core-preview'),
-  ('drive.file',   1, false, '{}',                           'none', true,  'shared',      'core-preview')
-ON CONFLICT (type_name) DO NOTHING;

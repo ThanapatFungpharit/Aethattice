@@ -1,6 +1,6 @@
 # M2 decision record: space move policy and personal spaces
 
-**Status:** accepted, 2026-12-19, as M2 contract rev 13 (D4–D8). QA review of the revision is open.
+**Status:** accepted, 2026-12-19, as M2 contract rev 13 (D4–D8). QA reviewed it on 2026-12-20; rev 15 carries the changes.
 **Decided by:** the TL, under the owner's instruction of 2026-12-19 to resolve the contract's open points by what is best, not by what is easiest to build.
 
 ## Context
@@ -63,7 +63,7 @@ Here the safest option is also the small one. Offboarding a user (what happens t
 - Row 4.3-8 can be completed in M2. Bulk move reports a refusal per item.
 - The HTTP surface grows by two operations; the share dialog's space settings (slice 8) need a control for them.
 - A space shared by many owners has one policy; each of them can change it.
-- **To revisit:** M3, when retention rules and legal holds apply to spaces (spec §4.4): a resource under a space-level hold must not escape it by moving out. The check belongs next to this one. M5, when applications own private spaces and need to set their policy.
+- **To revisit:** M5 (application removal) and M8 (tenant deletion): their sagas need a system path that brings application-private spaces, personal spaces and the tenant resource to `purged`, because Decision 2 refuses the ordinary trash operation (contract §7.3). Offboarding a user needs the same once it is designed. M3, when retention rules and legal holds apply to spaces (spec §4.4): a resource under a space-level hold must not escape it by moving out. The check belongs next to this one. M5, when applications own private spaces and need to set their policy.
 
 ## Actions
 

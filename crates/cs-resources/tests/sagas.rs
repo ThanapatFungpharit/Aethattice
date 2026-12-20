@@ -112,16 +112,44 @@ impl Env {
             .collect()
     }
 
-    async fn trash(&self, tenant: TenantId, resource: ResourceId) {
-        let ctx = WriteContext {
+    fn write_context(&self, tenant: TenantId, actor: ResourceId) -> WriteContext {
+        WriteContext {
             tenant,
-            actor: Some(resource.into_uuid()),
+            actor: Some(actor.into_uuid()),
             bucketing: self.bucketing,
-        };
+        }
+    }
+
+    async fn trash(&self, tenant: TenantId, resource: ResourceId) {
+        let ctx = self.write_context(tenant, resource);
         self.domains
             .pool(&RESOURCES)
             .transaction(move |tx| {
                 Box::pin(async move { hierarchy::trash(tx, &ctx, resource, None).await })
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn rename(&self, tenant: TenantId, resource: ResourceId, name: &str) {
+        let ctx = self.write_context(tenant, resource);
+        let name = ResourceName::parse(name).unwrap();
+        self.domains
+            .pool(&RESOURCES)
+            .transaction(move |tx| {
+                let name = name.clone();
+                Box::pin(async move { hierarchy::rename(tx, &ctx, resource, &name, None).await })
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn restore(&self, tenant: TenantId, resource: ResourceId) {
+        let ctx = self.write_context(tenant, resource);
+        self.domains
+            .pool(&RESOURCES)
+            .transaction(move |tx| {
+                Box::pin(async move { hierarchy::restore(tx, &ctx, resource, None, None).await })
             })
             .await
             .unwrap();
@@ -262,17 +290,16 @@ async fn a_request_creates_once_and_repeats_its_answer() {
     );
 
     let folder_request = request(tenant, alice, child(space, "drive.folder"), "key");
-    let folder = created(
-        creation::create(&executor, folder_request.clone(), WAIT)
-            .await
-            .unwrap(),
-    );
-    let again = created(
-        creation::create(&executor, folder_request.clone(), WAIT)
-            .await
-            .unwrap(),
-    );
-    assert_eq!(again, folder);
+    let first = creation::create(&executor, folder_request.clone(), WAIT)
+        .await
+        .unwrap();
+    let folder = created(first.clone());
+    // The original answer, also after the resource changed (App. D.3).
+    env.rename(tenant, folder, "Renamed").await;
+    env.trash(tenant, folder).await;
+    let again = creation::create(&executor, folder_request.clone(), WAIT).await;
+    assert_eq!(again.unwrap(), first);
+    env.restore(tenant, folder).await;
     let mut changed = folder_request.clone();
     changed.digest = [7; 32];
     let error = creation::create(&executor, changed, WAIT)
@@ -337,6 +364,27 @@ async fn a_refused_creation_keeps_its_problem_and_leaves_nothing() {
         }
     }
     assert_eq!(env.resources(tenant).await.len(), 1, "only the space");
+
+    // Refused in the first step, with a crash at every point.
+    let mut crashes = 0;
+    loop {
+        let (hook, seen) = crash_at(crashes);
+        let key = format!("k{crashes}");
+        let refused = request(tenant, user, child(missing, "drive.file"), &key);
+        let _ = creation::create(&env.executor(Some(hook)), refused.clone(), WAIT).await;
+        let operation = *env.operations(tenant).await.last().unwrap();
+        assert_eq!(env.finish(tenant, operation).await, SagaState::Compensated);
+        let error = creation::create(&executor, refused, WAIT)
+            .await
+            .unwrap_err();
+        assert_eq!(problem(error), (ErrorCode::NotFound, None), "{key}");
+        if seen.load(Ordering::SeqCst) <= crashes {
+            break;
+        }
+        crashes += 1;
+    }
+    assert!(crashes >= 3, "only {crashes} crash points");
+    assert_eq!(env.resources(tenant).await.len(), 1, "only the space");
     env.domains.cleanup().await;
 }
 
@@ -379,9 +427,10 @@ async fn a_creation_survives_a_crash_at_every_point() {
         assert_eq!(env.finish(tenant, operation).await, SagaState::Completed);
         let executor = env.executor(None);
         let file = created(creation::create(&executor, request, WAIT).await.unwrap());
-        for step in 0..2 {
+        let record = executor.load(tenant, operation).await.unwrap();
+        for (step, state) in record.doc.steps.iter().enumerate() {
             let receipt = executor.redeliver_step(tenant, operation, step).await;
-            assert_eq!(receipt.unwrap().unwrap().result, file.as_bytes());
+            assert_eq!(receipt.unwrap(), state.done);
         }
         assert_eq!(env.resources(tenant).await.len(), before + 1);
         assert_eq!(

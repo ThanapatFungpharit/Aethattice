@@ -1092,7 +1092,7 @@ impl SagaExecutor {
                             )
                             .await?;
                         }
-                        Err(OpsError::Db(DbError::App(e))) => {
+                        Err(OpsError::Db(DbError::App(e))) if !e.retryable() => {
                             // Recorded first: after a crash behind the fence the step would
                             // only be found fenced, and its problem would be lost.
                             doc.failure =
@@ -1131,7 +1131,7 @@ impl SagaExecutor {
                             self.cas(&rec, SagaState::BlockedForOperator, &doc, None)
                                 .await?;
                         }
-                        Err(OpsError::Db(DbError::App(e))) => {
+                        Err(OpsError::Db(DbError::App(e))) if !e.retryable() => {
                             doc.failure = Some(format!(
                                 "post-pivot step {} failed permanently: {}",
                                 steps[i].name,
@@ -1173,7 +1173,7 @@ impl SagaExecutor {
                             doc.steps[i].compensation = Some(done);
                         }
                         Ok(None) => doc.steps[i].status = StepStatus::Skipped,
-                        Err(OpsError::Db(DbError::App(e))) => {
+                        Err(OpsError::Db(DbError::App(e))) if !e.retryable() => {
                             doc.failure = Some(format!(
                                 "compensation of {} failed permanently: {}",
                                 steps[i].name,
@@ -1356,6 +1356,15 @@ mod tests {
             assert_eq!(SagaState::parse(s.as_str()), Some(s));
         }
         assert_eq!(SagaState::parse("superseded"), None);
+    }
+
+    #[test]
+    fn a_record_without_a_problem_keeps_the_bytes_it_had_before_rev_9() {
+        // {"input": h'01', "steps": [], "failure": null}
+        let stored = b"\xa3\x65input\x41\x01\x65steps\x80\x67failure\xf6";
+        let doc = SagaDoc::decode(stored).unwrap();
+        assert_eq!((doc.input.as_slice(), &doc.problem), (&[1][..], &None));
+        assert_eq!(doc.encode().unwrap(), stored);
     }
 
     #[test]

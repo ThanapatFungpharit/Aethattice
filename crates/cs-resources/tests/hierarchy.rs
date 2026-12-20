@@ -671,6 +671,60 @@ async fn rename_move_trash_and_restore_follow_f1() {
     domains.cleanup().await;
 }
 
+/// Two errors apply to each request; the one §7.5 lists first is returned.
+#[tokio::test]
+async fn errors_are_reported_in_the_order_of_the_contract() {
+    let Some((domains, tree)) = setup().await else {
+        return;
+    };
+    let space = tree.space("Team").await;
+    let folder = tree.folder(space, "folder").await;
+    let file = tree.create(FILE, folder, "file").await.unwrap();
+    let active = tree.create(FILE, folder, "active").await.unwrap();
+    tree.trash(file).await.unwrap();
+    let restore = async |resource: ResourceId, parent: Option<ResourceId>| {
+        let ctx = tree.ctx;
+        tree.run(move |tx| {
+            Box::pin(async move { hierarchy::restore(tx, &ctx, resource, parent, Some(99)).await })
+        })
+        .await
+    };
+    // The version before the transition.
+    assert_refused!(
+        restore(active, None).await,
+        ResourceError::PreconditionFailed
+    );
+    // A trashed ancestor before both, but only for a restore in place.
+    tree.trash(folder).await.unwrap();
+    for parent in [None, Some(folder)] {
+        assert_refused!(restore(file, parent).await, ResourceError::Trashed);
+    }
+    assert_refused!(tree.restore(active, None).await, ResourceError::Trashed);
+    assert_refused!(
+        restore(file, Some(space)).await,
+        ResourceError::PreconditionFailed
+    );
+    // The parent before the type.
+    assert_refused!(
+        tree.create("no.such", id(), "x").await,
+        ResourceError::NotFound
+    );
+    assert_refused!(
+        tree.create("no.such", folder, "x").await,
+        ResourceError::Trashed
+    );
+    assert_refused!(
+        tree.create("no.such", space, "x").await,
+        ResourceError::UnknownType
+    );
+    // A space is refused before its destination is looked at.
+    assert_refused!(
+        tree.move_to(space, id(), None).await,
+        ResourceError::SpaceHasNoParent
+    );
+    domains.cleanup().await;
+}
+
 #[tokio::test]
 async fn depth_is_limited_the_same_way_for_create_move_and_restore() {
     let Some((domains, tree)) = setup().await else {
@@ -946,6 +1000,24 @@ async fn entries_follow_the_bucket_layout_and_full_folders_are_reported_once_per
             .unwrap();
     }
     assert_eq!(candidates(&tree, busy).await, 2);
+
+    // Both triggers in one window: the rate report does not swallow the size report, and a folder
+    // above the size threshold reports again in the next window.
+    tree.ctx.bucketing = BucketingPolicy::for_tests(1, 3, 2, 3_600);
+    let both = tree.folder(space, "both").await;
+    let mut reports = Vec::new();
+    for i in 0..6 {
+        if i == 4 {
+            tree.execute(&format!(
+                "UPDATE folder_size_counters SET window_start = now() - interval '2 hours' \
+                 WHERE tenant_id = $T AND parent_id = '{both}'"
+            ))
+            .await;
+        }
+        tree.create(FILE, both, &format!("{i}")).await.unwrap();
+        reports.push(candidates(&tree, both).await);
+    }
+    assert_eq!(reports, [0, 1, 2, 2, 3, 4]);
     tree.check_invariants().await;
     domains.cleanup().await;
 }
