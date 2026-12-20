@@ -13,6 +13,8 @@
 //!   server role: no listener, no `control` role. It connects only to the identity domain and
 //!   runs each action as one identity-domain transaction that writes an outbox event.
 
+mod control;
+
 use clap::{Parser, Subcommand};
 use cs_api::{ApiState, DomainReachable, MigrationsCurrent, ReadinessBarrier};
 use cs_common::config::{Config, KmsBackend, PolicyKey, Role};
@@ -22,6 +24,7 @@ use cs_db::migrate::{MigrationSet, Migrator, common_migrations};
 use cs_db::{DomainPool, RetryPolicy};
 use cs_identity::admin::{AdminError, IdentityAdmin, Member, NewUser, UserKind};
 use cs_kms::LocalSoftwareKms;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -29,7 +32,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 /// Roles implemented by this build. Every other role is refused, never run as a no-op.
-const IMPLEMENTED_ROLES: &[Role] = &[Role::Api];
+const IMPLEMENTED_ROLES: &[Role] = &[Role::Api, Role::Control];
 
 #[derive(Parser, Debug)]
 #[command(name = "cs", about = "Cloud System workspace platform", version)]
@@ -224,6 +227,9 @@ fn migration_set(domain: &DomainId) -> Result<MigrationSet, String> {
         DomainId::Resources => common
             .merge(cs_resources::migrations().map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string()),
+        DomainId::Authz => common
+            .merge(cs_authz::migrations().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string()),
         _ => Ok(common),
     }
 }
@@ -322,14 +328,25 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
     check_roles(&cfg)?;
     check_profile(&cfg, dev)?;
     let telemetry = cs_common::telemetry::init(&cfg.telemetry).map_err(|e| format!("cs: {e}"))?;
-    let kms = open_kms(&cfg)?;
-    let api = cfg
-        .api
-        .clone()
-        .ok_or("cs: the api role needs an [api] section")?;
+    let roles = cfg.effective_roles(dev);
+    let kms = open_kms(&cfg)?.map(Arc::new);
     let mut barriers: Vec<Arc<dyn ReadinessBarrier>> = Vec::new();
     let mut identity_pool = None;
-    for pool in pools(&cfg)? {
+    let pools = pools(&cfg)?;
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|v| *v).await;
+    };
+    let mut tasks = Vec::new();
+    if let (true, Some(kms)) = (roles.contains(&Role::Control), &kms) {
+        let control = control::build(&cfg, &pools, kms.clone(), dev)?;
+        let stopped = stopped(rx.clone());
+        tasks.push(tokio::spawn(async move {
+            control.run(stopped).await;
+            Ok(())
+        }));
+    }
+    for pool in pools {
         if pool.domain() == &DomainId::Identity {
             identity_pool = Some(pool.clone());
         }
@@ -337,6 +354,11 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
         let set = migration_set(pool.domain())?;
         barriers.push(Arc::new(MigrationsCurrent { pool, set }));
     }
+    // Without the api role, an [api] section only gives the admin listener.
+    let Some(api) = cfg.api.clone() else {
+        tracing::info!(node_id = %cfg.node_id, roles = %role_names(&roles), "cs serving");
+        return run_until_shutdown(tx, tasks).await;
+    };
     let state = ApiState::new(
         &api.deployment_domain,
         barriers,
@@ -356,7 +378,7 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
         (Some(pool), Some(kms)) => {
             let auth = cs_identity::auth::AuthService::new(
                 pool,
-                Arc::new(kms),
+                kms,
                 &api.deployment_domain,
                 cs_identity::session::SessionPolicy::from_policy(&cfg.policy),
             );
@@ -396,41 +418,50 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
             "identity routes disabled: they need [domains.identity] and a [kms] section"
         ),
     }
-    let public = tokio::net::TcpListener::bind(api.listen)
-        .await
-        .map_err(|e| format!("cs: cannot bind api.listen {}: {e}", api.listen))?;
+    if roles.contains(&Role::Api) {
+        let public = tokio::net::TcpListener::bind(api.listen)
+            .await
+            .map_err(|e| format!("cs: cannot bind api.listen {}: {e}", api.listen))?;
+        tasks.push(tokio::spawn(cs_api::serve(
+            public,
+            cs_api::with_middleware(routes, state.clone(), max_body),
+            stopped(rx.clone()),
+        )));
+    }
     let admin = tokio::net::TcpListener::bind(api.admin_listen)
         .await
         .map_err(|e| format!("cs: cannot bind api.admin_listen {}: {e}", api.admin_listen))?;
+    tasks.push(tokio::spawn(cs_api::serve(
+        admin,
+        cs_api::admin_router(state, telemetry.metrics_handle()),
+        stopped(rx),
+    )));
     tracing::info!(
         node_id = %cfg.node_id,
         listen = %api.listen,
         admin_listen = %api.admin_listen,
         revocation_staleness_ms = cfg.policy.get(PolicyKey::RevocationStalenessMs),
-        "cs serving roles: api"
+        roles = %role_names(&roles),
+        "cs serving"
     );
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    let mut rx2 = rx.clone();
-    let mut rx1 = rx;
-    let public_task = tokio::spawn(cs_api::serve(
-        public,
-        cs_api::with_middleware(routes, state.clone(), max_body),
-        async move {
-            let _ = rx1.wait_for(|v| *v).await;
-        },
-    ));
-    let admin_task = tokio::spawn(cs_api::serve(
-        admin,
-        cs_api::admin_router(state, telemetry.metrics_handle()),
-        async move {
-            let _ = rx2.wait_for(|v| *v).await;
-        },
-    ));
+    run_until_shutdown(tx, tasks).await
+}
+
+fn role_names(roles: &BTreeSet<Role>) -> String {
+    let names: Vec<&str> = roles.iter().map(|role| role.as_str()).collect();
+    names.join(", ")
+}
+
+/// Wait for the stop signal, then stop every task.
+async fn run_until_shutdown(
+    stop: tokio::sync::watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<std::io::Result<()>>>,
+) -> Result<(), String> {
     shutdown_signal().await;
     tracing::info!("shutting down");
-    let _ = tx.send(true);
-    for t in [public_task, admin_task] {
-        match t.await {
+    let _ = stop.send(true);
+    for task in tasks {
+        match task.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(format!("cs: server error: {e}")),
             Err(e) => return Err(format!("cs: server task failed: {e}")),

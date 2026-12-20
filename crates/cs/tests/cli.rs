@@ -42,6 +42,15 @@ fn config(roles: &str, domains: &str, port: u16, admin: u16, extra: &str) -> Str
     )
 }
 
+const CLUSTER: &str = "\n[cluster]\nid = \"0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\"\n";
+
+fn kms_section(root_key: &Path) -> String {
+    format!(
+        "\n[kms]\nbackend = \"local_software\"\nroot_key_path = \"{}\"\n",
+        root_key.display()
+    )
+}
+
 fn write(dir: &Path, text: &str) -> std::path::PathBuf {
     let p = dir.join("cs.toml");
     std::fs::write(&p, text).unwrap();
@@ -60,7 +69,7 @@ fn run(args: &[&str]) -> (i32, String, String) {
 #[test]
 fn unimplemented_roles_are_refused_with_a_clear_message() {
     let d = tempfile::tempdir().unwrap();
-    for role in ["storage", "edge", "realtime", "worker", "search", "control"] {
+    for role in ["storage", "edge", "realtime", "worker", "search"] {
         let (api_port, admin_port) = distinct_free_ports();
         let p = write(
             d.path(),
@@ -188,7 +197,22 @@ fn dev_log_notifier_needs_dev_and_smtp_config_is_validated() {
             "{cmd}: {err}"
         );
     }
-    let (code, out, err) = run(&["check-config", "--config", path, "--dev"]);
+    // `--dev` also starts `control` (M2 contract §2.8), which needs more than this.
+    let (code, _, err) = run(&["check-config", "--config", path, "--dev"]);
+    assert_ne!(code, 0);
+    assert!(
+        !err.contains("dev_log") && err.contains("domains.authz") && err.contains("cluster.id"),
+        "{err}"
+    );
+    let database =
+        |name: &str| format!("[domains.{name}]\nurl = \"postgres://u@localhost/{name}\"\n");
+    let domains = ["identity", "operations", "resources", "authz"].map(database);
+    let extra = format!("{dev}{}{CLUSTER}", kms_section(&d.path().join("root.key")));
+    let p = write(
+        d.path(),
+        &config("\"api\"", &domains.concat(), api_port, admin_port, &extra),
+    );
+    let (code, out, err) = run(&["check-config", "--config", p.to_str().unwrap(), "--dev"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("configuration valid"), "{out}");
 
@@ -229,10 +253,7 @@ fn dev_log_notifier_needs_dev_and_smtp_config_is_validated() {
 fn kms_root_key_must_be_initialised_explicitly() {
     let d = tempfile::tempdir().unwrap();
     let key = d.path().join("root.key");
-    let kms = format!(
-        "\n[kms]\nbackend = \"local_software\"\nroot_key_path = \"{}\"\n",
-        key.display()
-    );
+    let kms = kms_section(&key);
     let (api_port, admin_port) = distinct_free_ports();
     let p = write(d.path(), &config("\"api\"", "", api_port, admin_port, &kms));
     let (code, _, err) = run(&["serve", "--config", p.to_str().unwrap()]);
@@ -358,7 +379,7 @@ async fn admin_cli_manages_tenants_users_groups_and_setup_links() {
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = held.local_addr().unwrap().port();
     let d = tempfile::tempdir().unwrap();
-    // `control` is refused by `serve` until M8, but `cs admin` is not a server role.
+    // `control` lacks most of what it needs here, but `cs admin` is not a server role.
     let p = write(
         d.path(),
         &config("\"api\", \"control\"", &domains, port, free_port(), ""),
@@ -501,5 +522,122 @@ async fn admin_cli_manages_tenants_users_groups_and_setup_links() {
     assert_eq!(kv(&out, "changed"), "false");
 
     drop(held);
+    t.cleanup().await;
+}
+
+/// Kills the process when the test ends, also by a panic.
+struct Process(std::process::Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Two `control` processes create what a new tenant and its members need, also after one of them is
+/// killed (M2 contract §2.3, §2.8, §7.6.2, §7.6.3).
+#[tokio::test]
+async fn control_processes_provision_tenants_and_members_and_replace_each_other() {
+    const DOMAINS: [DomainId; 4] = [
+        DomainId::Identity,
+        DomainId::Operations,
+        DomainId::Resources,
+        DomainId::Authz,
+    ];
+    let Some(t) = TestDomains::create(&DOMAINS).await else {
+        return;
+    };
+    let base = t.admin_url().rsplit_once('/').unwrap().0.to_owned();
+    let domains: String = DOMAINS
+        .iter()
+        .map(|d| format!("[domains.{d}]\nurl = \"{base}/{}\"\n", t.database_name(d)))
+        .collect();
+    let keys = tempfile::tempdir().unwrap();
+    // Generous times: this test is not about the speed of the machine it runs on.
+    let policy = "\n[policy]\nrevocation_staleness_ms = 30000\ntakeover_delay_ms = 5000\n\
+                  heartbeat_publish_budget_ms = 250\ntakeover_start_budget_ms = 500\n";
+    let extra = format!(
+        "{}{CLUSTER}{policy}",
+        kms_section(&keys.path().join("root.key"))
+    );
+    let mut directories = Vec::new();
+    let mut configs = Vec::new();
+    for _ in 0..2 {
+        let d = tempfile::tempdir().unwrap();
+        let (port, admin) = distinct_free_ports();
+        let text = config("\"control\"", &domains, port, admin, &extra);
+        configs.push(write(d.path(), &text).to_str().unwrap().to_owned());
+        directories.push(d);
+    }
+    let cfg = configs[0].as_str();
+    for command in ["init-kms", "migrate"] {
+        let (code, out, err) = run(&[command, "--config", cfg]);
+        assert_eq!(code, 0, "{command}: {out}{err}");
+    }
+    // Outside development the updater needs its own database users.
+    let (code, _, err) = run(&["serve", "--config", cfg]);
+    assert_ne!(code, 0);
+    assert!(err.contains("control.sources"), "{err}");
+
+    let start = |cfg: &str| {
+        let child = Command::new(BIN)
+            .args(["serve", "--dev", "--config", cfg])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        Process(child.unwrap())
+    };
+    let admin = |args: &[&str]| {
+        let mut all = vec!["admin", "--config", cfg];
+        all.extend_from_slice(args);
+        let (code, out, err) = run(&all);
+        assert_eq!(code, 0, "{out}{err}");
+        out
+    };
+    let provisioned = async |spaces: i64| {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let found: (i64, i64) = t
+                .pool(&DomainId::Resources)
+                .transaction(|tx| {
+                    Box::pin(async move {
+                        Ok(sqlx::query_as(
+                            "SELECT count(*) FILTER (WHERE type_name = 'core.tenant'), \
+                             count(*) FILTER (WHERE type_name = 'core.space') \
+                             FROM resources WHERE state = 'active'",
+                        )
+                        .fetch_one(tx.conn())
+                        .await?)
+                    })
+                })
+                .await
+                .unwrap();
+            if found == (1, spaces) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "found {found:?}, want {spaces} spaces"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+
+    let first = start(&configs[0]);
+    let tenant = kv(&admin(&["tenant", "create", "--name", "Acme"]), "tenant_id");
+    let user = |login: &str, kind: &str| {
+        admin(&[
+            "user", "create", "--tenant", &tenant, "--login", login, "--kind", kind,
+        ])
+    };
+    user("guest", "guest");
+    user("a", "member");
+    provisioned(1).await;
+    let second = start(&configs[1]);
+    drop(first);
+    user("b", "member");
+    provisioned(2).await;
+    drop(second);
     t.cleanup().await;
 }

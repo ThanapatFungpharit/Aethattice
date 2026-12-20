@@ -13,8 +13,8 @@ CREATE TABLE IF NOT EXISTS schemas (
   PRIMARY KEY ((type_name, schema_version) HASH)
 );
 
--- Projection. `source_version` is the version of the source row that was applied (§2.7); the last
--- three columns are the event that brought it.
+-- Projection. `source_version` is the version of the source row that was applied (§2.7); the source
+-- position is that of the event that brought it.
 CREATE TABLE IF NOT EXISTS proj_resources (
   tenant_id        uuid   NOT NULL,
   resource_id      uuid   NOT NULL,
@@ -44,23 +44,56 @@ CREATE TABLE IF NOT EXISTS proj_tuples (
   CHECK (subject_kind <> 'link' OR relation IN ('viewer', 'commenter', 'editor'))
 );
 
-CREATE TABLE IF NOT EXISTS proj_group_closure (
+-- Direct group members, as the identity domain has them. Groups change on different source
+-- partitions, so the closure cannot be kept right without the edges it comes from.
+CREATE TABLE IF NOT EXISTS proj_group_members (
+  tenant_id   uuid NOT NULL,
+  group_id    uuid NOT NULL,
+  member_id   uuid NOT NULL,
+  member_kind text NOT NULL CHECK (member_kind IN ('user', 'group')),
+  PRIMARY KEY ((tenant_id, group_id) HASH, member_id)
+);
+CREATE INDEX IF NOT EXISTS proj_group_members_member_idx
+  ON proj_group_members ((tenant_id, member_id) HASH, group_id);
+
+-- `membership_version` is the identity domain's. `closure_generation` rises with every change of the
+-- direct members of the group or of a group nested in it.
+CREATE TABLE IF NOT EXISTS proj_groups (
   tenant_id          uuid   NOT NULL,
   group_id           uuid   NOT NULL,
-  member_id          uuid   NOT NULL,
-  membership_version bigint NOT NULL CHECK (membership_version >= 0),
+  membership_version bigint NOT NULL CHECK (membership_version >= 1),
   closure_generation bigint NOT NULL CHECK (closure_generation >= 1),
+  PRIMARY KEY ((tenant_id, group_id) HASH)
+);
+
+-- Every user who is in the group directly or through nested groups.
+CREATE TABLE IF NOT EXISTS proj_group_closure (
+  tenant_id uuid NOT NULL,
+  group_id  uuid NOT NULL,
+  member_id uuid NOT NULL,
   PRIMARY KEY ((tenant_id, group_id) HASH, member_id)
 );
 
+-- `generation` rises with every event that revokes something from the user.
 CREATE TABLE IF NOT EXISTS proj_principals (
-  tenant_id          uuid   NOT NULL,
-  principal_id       uuid   NOT NULL,
-  kind               text   NOT NULL CHECK (kind IN ('member', 'guest')),
-  status             text   NOT NULL CHECK (status IN ('active', 'disabled', 'deleted')),
-  session_generation bigint NOT NULL DEFAULT 0 CHECK (session_generation >= 0),
-  source_version     bigint NOT NULL CHECK (source_version >= 1),
+  tenant_id        uuid   NOT NULL,
+  principal_id     uuid   NOT NULL,
+  kind             text   NOT NULL CHECK (kind IN ('member', 'guest')),
+  status           text   NOT NULL CHECK (status IN ('invited', 'active', 'disabled')),
+  generation       bigint NOT NULL CHECK (generation >= 1),
+  source_cluster   uuid   NOT NULL,
+  source_partition int    NOT NULL,
+  source_sequence  bigint NOT NULL CHECK (source_sequence >= 1),
   PRIMARY KEY ((tenant_id, principal_id) HASH)
+);
+
+CREATE TABLE IF NOT EXISTS proj_revoked_sessions (
+  tenant_id    uuid        NOT NULL,
+  session_id   uuid        NOT NULL,
+  principal_id uuid        NOT NULL,
+  generation   bigint      NOT NULL CHECK (generation >= 1),
+  revoked_at   timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY ((tenant_id, session_id) HASH)
 );
 
 -- Last contiguous source sequence, written in the transaction that applied it. The nil tenant holds
@@ -101,7 +134,7 @@ CREATE TABLE IF NOT EXISTS revocation_records (
   source_domain     text        NOT NULL,
   source_partition  int         NOT NULL,
   source_position   bigint      NOT NULL,
-  kind              text        NOT NULL CHECK (kind IN ('principal', 'session', 'group', 'resource', 'link')),
+  kind              text        NOT NULL CHECK (kind IN ('principal', 'session', 'group', 'acl', 'resource', 'link')),
   affected_id       uuid        NOT NULL,
   new_generation    bigint      NOT NULL,
   event_id          uuid        NOT NULL,

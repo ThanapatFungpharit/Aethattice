@@ -303,17 +303,40 @@ impl OutboxActivity {
         Ok(rows)
     }
 
-    /// Poll every shard once (A bounded reads), taking up to `limit_per_shard` rows of each.
+    /// Every activity row, in pages of `page_size`. Each page is one statement over all shards,
+    /// which reads them through the same index as [`Self::poll_shard`] without a round trip each.
     pub async fn poll_all_shards(
         pool: &DomainPool,
-        limit_per_shard: i64,
+        page_size: i64,
     ) -> Result<Vec<ActivityRow>, DbError> {
-        let mut rows = Vec::new();
-        let shard_count = i32::try_from(ACTIVITY_SHARDS).unwrap_or(i32::MAX);
-        for activity_shard in 0..shard_count {
-            rows.extend(Self::poll_shard(pool, activity_shard, None, limit_per_shard).await?);
+        if page_size < 1 {
+            return Err(DbError::Invalid("page size must be >= 1".into()));
         }
-        Ok(rows)
+        let shard_count = i32::try_from(ACTIVITY_SHARDS).unwrap_or(i32::MAX);
+        let shards: Vec<i32> = (0..shard_count).collect();
+        let mut rows: Vec<ActivityRow> = Vec::new();
+        loop {
+            let (shard, tenant, partition) = rows.last().map_or((-1, Uuid::nil(), -1), |row| {
+                (row.activity_shard, row.tenant_id, row.partition)
+            });
+            let page: Vec<ActivityRow> = sqlx::query_as(
+                "SELECT tenant_id, partition, activity_shard, last_sequence FROM outbox_activity \
+                 WHERE activity_shard = ANY($1) AND (activity_shard, tenant_id, partition) > ($2, $3, $4) \
+                 ORDER BY activity_shard ASC, tenant_id ASC, partition ASC LIMIT $5",
+            )
+            .bind(&shards)
+            .bind(shard)
+            .bind(tenant)
+            .bind(partition)
+            .bind(page_size)
+            .fetch_all(pool.raw())
+            .await?;
+            let full = page.len() as i64 == page_size;
+            rows.extend(page);
+            if !full {
+                return Ok(rows);
+            }
+        }
     }
 
     /// The partition's head: the latest committed sequence of `(tenant_id, partition)`, 0 when

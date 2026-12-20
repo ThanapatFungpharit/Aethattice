@@ -82,7 +82,23 @@ pub struct WriterProgress {
 }
 
 impl WriterProgress {
+    /// Fails with [`AuthzError::ForeignCluster`] when the domain has the writer of another cluster.
     pub async fn read(pool: &DomainPool, cluster_id: Uuid) -> Result<Self, AuthzError> {
+        let foreign: Option<Uuid> = pool
+            .transaction(move |tx| {
+                Box::pin(async move {
+                    Ok(sqlx::query_scalar(
+                        "SELECT cluster_id FROM revocation_writer WHERE cluster_id <> $1 LIMIT 1",
+                    )
+                    .bind(cluster_id)
+                    .fetch_optional(tx.conn())
+                    .await?)
+                })
+            })
+            .await?;
+        if let Some(foreign) = foreign {
+            return Err(AuthzError::ForeignCluster(foreign));
+        }
         let (generation, heartbeat_generation, sequence): (Option<i64>, Option<i64>, Option<i64>) =
             pool.transaction(move |tx| {
                 Box::pin(async move {

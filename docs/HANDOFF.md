@@ -1,4 +1,4 @@
-# Team Leader handoff (state at the M2 contract freeze, 2026-12-17)
+# Team Leader handoff (state during M2 slice 3, 2026-12-20)
 
 Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md` §5 and `docs/SPEC_ERRATA.md`.
 
@@ -8,15 +8,15 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 |---|---|
 | M0 Foundations | Gate passed. Merged to `main`. `docs/qa/M0-gate.md` |
 | M1 Identity | Gate passed 2026-11-26. Merged to `main` (5c34fea). `docs/qa/M1-gate.md` §7.5 |
-| M2 Resources and authorization | Contract frozen 2026-12-17 (`docs/contracts/M2-resources-authz.md` rev 9, PR #1). Implementation **not started** |
+| M2 Resources and authorization | Contract frozen 2026-12-17, now rev 16 (`docs/contracts/M2-resources-authz.md`). **In progress**: slices 1 and 2 are merged into `milestone/m2-resources-authz`; slice 3 (authz core and the `control` role) is on `m2/authz-core`. See "Next step" |
 | M3 Object storage (single node) | Approved, not started |
 | M4–M9 | Planned, **not approved**. The owner must approve the scope first |
 
 - **Spec:** v2.4.4 (errata C1–C18; C14–C17 and the provisional C13 rows came with the M2 freeze, C18 with the hierarchy writes). C13 is the table of policy safe ranges. Add to it whenever a new policy without a spec range appears, and get owner approval for each addition.
 - **Contracts:**
-  - `docs/contracts/M0-foundations.md` is at rev 7 (M2 amendments: partial `control` role, authz and listing-cursor keys, `outbox_activity`).
+  - `docs/contracts/M0-foundations.md` is at rev 11 (M2 amendments: partial `control` role, authz and listing-cursor keys, `outbox_activity`, saga rules, `[cluster].id`, `[control.sources]`).
   - `docs/contracts/M1-identity.md` is at rev 17 (`av` is the epoch pair, `disable_user`, `identity.setup_link.completed`).
-  - `docs/contracts/M2-resources-authz.md` is at rev 9, frozen. Its HTTP surface, with M1's, is `docs/contracts/openapi/m2.yaml`.
+  - `docs/contracts/M2-resources-authz.md` is at rev 16, frozen; QA has not reviewed rev 16 yet. Its HTTP surface, with M1's, is `docs/contracts/openapi/m2.yaml`.
   - Every ruling made during the milestone is in the contract's changelog and inline as "(rev N)".
 - **Traceability:** `docs/traceability.md`. No M1 row is open. Rows outside the M1 scope were moved to the milestone that delivers them (commit 326e08b). The M2 freeze added 26-6 … 26-8 and split the rows that have an M2 portion and a later one (M2 contract §12, §15.4).
 
@@ -67,8 +67,6 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 
 ## Open follow-ups carried out of M1 (not blockers)
 
-- **e2e in a fresh worktree:** `scripts/e2e.sh` creates a new KMS root key, then tries to reset the shared `cs_e2e_identity` database. That fails while an idle session is connected. The workaround is to copy `target/e2e/kms/root.key*` from the main checkout. The proper fix is for the reset to use `DROP DATABASE … WITH (FORCE)`, or to reset the schema instead.
-
 - **M4:**
   - Durable recovery-email delivery. The outbox would carry only `request_id`, and the sender would mint the token at send time.
   - Device notifications.
@@ -83,7 +81,16 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 
 ## Next step: M2 implementation
 
-1. The M2 contract is frozen (rev 14). Start the slice agents on `milestone/m2-resources-authz` from it: spaces, resource registry, hierarchy and lifecycle, journal shards, tuples and the authz projection, ADS with signed consistency contexts, the revocation feed and heartbeat, sharing and link shares, trash and restore, HMAC cursors and listings, directory and admin API, frontend (shell, share dialog, pickers, listings, admin pages). During implementation, rulings become contract revisions as before.
+**State (2026-12-20).** The slices and what each takes from the older local code are in `docs/design/M2-local-code-gap.md`.
+
+- Left after slice 3: 4 decisions, sampling, write fence, contexts and epochs; 5 listings and bulk move; 6 HTTP, sharing, links and admin; 7 reconcilers with their own read-only user (D3); 8 frontend; then QA and the gate.
+- **Open, easy to forget:** the projection updater treats `identity.setup_link.completed` as having no effect. Writing the first `admin` tuple on `core.tenant` (M2 contract §7.6.2) is still to be built, in slice 6 at the latest.
+- No API route may call the resources code before the write fence (§4.5) exists.
+- Running the `control` role outside `--dev` needs the updater's restricted database user: `crates/cs-authz/sql/updater_source_grants.sql`.
+
+The original plan:
+
+1. Start the slice agents on `milestone/m2-resources-authz` from it: spaces, resource registry, hierarchy and lifecycle, journal shards, tuples and the authz projection, ADS with signed consistency contexts, the revocation feed and heartbeat, sharing and link shares, trash and restore, HMAC cursors and listings, directory and admin API, frontend (shell, share dialog, pickers, listings, admin pages). During implementation, rulings become contract revisions as before.
 2. M0 code changes that M0 rev 7 and rev 8 list come first, since M2 builds on them: migrations `0004_outbox_activity` (`expand`) and `0005_outbox_activity_seed` (`migrate`) (key `((tenant_id, partition) HASH)`, poll index, SQL seeding with `yb_hash_code(tenant_id, partition) % 64`), the `Outbox::append` upsert, the partial `control` role and the new KMS keys.
 3. The first M2 backend change that adds a route also adds the CI check that generates the OpenAPI document from the routes and compares it with `docs/contracts/openapi/m2.yaml` (M2 §8.8).
 4. The M2 gate (plan §5, M2 contract §13) covers:

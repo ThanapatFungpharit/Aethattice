@@ -36,6 +36,22 @@ pub enum AuthzError {
     Db(DbError),
     #[error(transparent)]
     Kms(#[from] KmsError),
+    /// The authz domain belongs to one cluster (§2.3). Two would mean two writers.
+    #[error("the authz domain already has a revocation writer of cluster {0}; check [cluster].id")]
+    ForeignCluster(uuid::Uuid),
+    #[error("{0} took longer than its budget")]
+    TooSlow(&'static str),
+    #[error(
+        "the updater's database user has too many rights in {domain}: {tables} (grants: crates/cs-authz/sql/updater_source_grants.sql)"
+    )]
+    BroadSourceUser { domain: String, tables: String },
+    #[error(
+        "the updater's database user cannot use {tables} in {domain} (grants: crates/cs-authz/sql/updater_source_grants.sql; the domain must be migrated)"
+    )]
+    MissingSourceRights { domain: String, tables: String },
+    /// An event the projection cannot apply. Its partition stops there.
+    #[error("event not applicable: {0}")]
+    Event(String),
     #[error("signed artifact: {0}")]
     Artifact(String),
 }

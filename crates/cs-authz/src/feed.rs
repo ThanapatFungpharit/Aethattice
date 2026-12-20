@@ -27,8 +27,12 @@ const MAX_RECORD_BYTES: usize = 4096;
 pub enum RevocationKind {
     Principal,
     Session,
+    /// A group whose closure lost members; the generation is its `closure_generation`.
     Group,
-    /// The whole subtree of a resource (6.6-3).
+    /// The tuples or the inheritance of a resource, and through them its subtree; the generation is
+    /// its `acl_version`.
+    Acl,
+    /// The whole subtree of a resource (6.6-3); the generation is the resource's own.
     Resource,
     Link,
 }
@@ -39,6 +43,7 @@ impl RevocationKind {
             RevocationKind::Principal => "principal",
             RevocationKind::Session => "session",
             RevocationKind::Group => "group",
+            RevocationKind::Acl => "acl",
             RevocationKind::Resource => "resource",
             RevocationKind::Link => "link",
         }
