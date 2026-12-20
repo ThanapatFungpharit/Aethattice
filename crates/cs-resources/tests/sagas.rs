@@ -16,7 +16,7 @@ use cs_resources::error::ResourceError;
 use cs_resources::events::{self, ResourceEvent, SpaceCreated};
 use cs_resources::folder::BucketingPolicy;
 use cs_resources::hierarchy::{self, WriteContext};
-use cs_resources::model::{ResourceState, SpaceKind};
+use cs_resources::model::{self, Lock, ResourceState, SpaceKind};
 use cs_resources::name::ResourceName;
 use cs_resources::provisioning::{self, ProvisioningSaga};
 use std::collections::BTreeMap;
@@ -523,6 +523,7 @@ async fn an_unfinished_creation_is_reported_as_accepted_or_committed() {
             }
         )
     });
+    let mut spaces = Vec::new();
     for (key, hook, expected) in [
         ("accepted", crash_after_step("reserve"), false),
         ("committed", committed_hook, true),
@@ -533,15 +534,39 @@ async fn an_unfinished_creation_is_reported_as_accepted_or_committed() {
         assert_eq!(committed, expected, "{key}");
         // The client repeats the request and gets the resource.
         let outcome = creation::create(&env.executor(None), request, WAIT).await;
-        created(outcome.unwrap());
+        spaces.push(created(outcome.unwrap()));
         assert_eq!(env.finish(tenant, operation).await, SagaState::Completed);
     }
 
-    // The caller stops waiting; the saga goes on.
-    let request = request(tenant, user, Target::SharedSpace, "impatient");
+    // The caller stops waiting; the saga goes on. The lock on the parent keeps it from finishing
+    // before the caller has its answer.
+    let parent = spaces[0];
+    let request = request(tenant, user, child(parent, "drive.file"), "impatient");
     let executor = env.executor(None);
-    let outcome = creation::create(&executor, request.clone(), Duration::ZERO).await;
-    pending(outcome.unwrap());
+    let outcome = env
+        .domains
+        .pool(&RESOURCES)
+        .transaction({
+            let (executor, request) = (executor.clone(), request.clone());
+            move |tx| {
+                let (executor, request) = (executor.clone(), request.clone());
+                Box::pin(async move {
+                    model::load(tx, tenant, parent, Lock::Update).await?;
+                    Ok(creation::create(&executor, request, Duration::ZERO).await)
+                })
+            }
+        })
+        .await
+        .unwrap();
+    let (operation, committed) = pending(outcome.unwrap());
+    assert!(!committed);
+    tokio::time::timeout(WAIT, async {
+        while executor.load(tenant, operation).await.unwrap().state != SagaState::Completed {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the saga goes on without its caller");
     created(creation::create(&executor, request, WAIT).await.unwrap());
     assert_eq!(env.resources(tenant).await.len(), 3);
     env.domains.cleanup().await;
