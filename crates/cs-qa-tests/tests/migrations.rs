@@ -379,6 +379,9 @@ async fn core_tables_follow_appendix_e() {
     // Contract rev 2 (OQ-16): outbox, outbox_counters and sagas now lead with tenant_id, so
     // only the runner's own bookkeeping table is exempt.
     let not_tenant_first = ["schema_migrations"];
+    // Cluster-scoped by design, although its rows name a tenant: the revocation feed is ordered per
+    // feed partition (M2 contract §1.2).
+    let cluster_scoped = [("authz", "revocation_records")];
     let mut problems = Vec::new();
     let mut created = Vec::new();
     for d in spec::DOMAINS {
@@ -428,7 +431,10 @@ async fn core_tables_follow_appendix_e() {
                 }
             }
             let has_tenant = cols.iter().any(|(n, _)| n == "tenant_id");
-            if has_tenant && !not_tenant_first.contains(&t.as_str()) {
+            if has_tenant
+                && !not_tenant_first.contains(&t.as_str())
+                && !cluster_scoped.contains(&(*d, t.as_str()))
+            {
                 let first_pk: Option<String> = sqlx::query(
                     "SELECT a.attname::text FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
                      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
