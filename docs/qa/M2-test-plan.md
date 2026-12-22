@@ -128,7 +128,7 @@ Passed: all but these three. The TL ruled on each in rev 24, and the tests follo
 
 Dev host, debug build, 2 test threads, load average 5 to 9. Each of the 52 tests ran on this revision, in two commands (`rules::`, `stale::` and `existence::who_sees` first): **51 passed, 1 failed**. The three tests above passed. Load and timing tests were not run.
 
-`rules::a_slice_that_keeps_failing_is_left_out` failed twice: `relation "reconciler_state" does not exist`. The migrations `0103_reconcilers` (authz) and `0103_expiry_indexes` (resources) are files that no `migrations()` names, so no database gets them. With the table created by hand (diagnosis only, not in the suite) the test passed.
+`rules::a_slice_that_keeps_failing_is_left_out` failed twice: `relation "reconciler_state" does not exist`. The migrations `0103_reconcilers` (authz) and `0103_expiry_indexes` (resources) are files that no `migrations()` names, so no database gets them. With the table created by hand (diagnosis only, not in the suite) the test passed. This is GATE-N4: fixed in 6eaad49, which is merged here; the suite has **not been run since**. The rows of `docs/traceability.md` name the tests that passed.
 
 ## 7. Rules of rev 23, and the challenge to GATE-F2
 
