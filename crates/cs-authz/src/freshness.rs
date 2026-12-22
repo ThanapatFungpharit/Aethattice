@@ -5,6 +5,7 @@ use crate::feed::{FEED_PARTITIONS, RevocationRecord};
 use crate::heartbeat::Heartbeat;
 use cs_common::vector::ConsistencyVector;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -314,16 +315,51 @@ impl Feed {
     }
 }
 
+/// What the first sample of a tenant has shown.
+#[derive(Debug)]
+enum Proof {
+    /// There is none yet.
+    Missing,
+    /// Its heads are not applied, and nobody knows how old they are.
+    Waiting(ConsistencyVector),
+    Given,
+}
+
+/// A tenant that is not proven yet. Its requests wait together: whoever holds `turn` samples.
+#[derive(Debug, Clone)]
+pub struct Unproven {
+    /// The first request since the tenant was last forgotten.
+    pub since: Instant,
+    pub turn: Arc<tokio::sync::Mutex<()>>,
+}
+
 #[derive(Debug)]
 struct Tenant {
     used_at: Instant,
     sampled_at: Instant,
     trail: Trail<ConsistencyVector>,
-    /// The heads of the first sample, until they are applied: nobody knows how old they are.
-    unproven: Option<ConsistencyVector>,
+    proof: Proof,
+    start: Unproven,
     epoch: i64,
     /// Another one after every lapse, and never one that was used before.
     era: u64,
+}
+
+impl Tenant {
+    fn new(at: Instant) -> Self {
+        Self {
+            used_at: at,
+            sampled_at: at,
+            trail: Trail::new(),
+            proof: Proof::Missing,
+            start: Unproven {
+                since: at,
+                turn: Arc::default(),
+            },
+            epoch: 1,
+            era: 0,
+        }
+    }
 }
 
 /// How far the projection is behind the source domains, for the tenants this process serves.
@@ -347,22 +383,16 @@ impl Tenants {
         }
     }
 
-    /// Note a request of the tenant. False when it has to be sampled first: it is not known, or what
-    /// its first sample found is not applied yet.
-    pub fn touch(&mut self, tenant: Uuid, now: Instant) -> bool {
-        match self.tenants.get_mut(&tenant) {
-            Some(known) => {
-                known.used_at = now;
-                known.unproven.is_none()
-            }
-            None => false,
+    /// Note a request of the tenant. It has to wait while the tenant is not proven: from now on the
+    /// tenant is sampled with the others.
+    pub fn touch(&mut self, tenant: Uuid, now: Instant) -> Option<Unproven> {
+        let known = self.tenants.entry(tenant);
+        let known = known.or_insert_with(|| Tenant::new(now));
+        known.used_at = now;
+        match known.proof {
+            Proof::Given => None,
+            Proof::Missing | Proof::Waiting(_) => Some(known.start.clone()),
         }
-    }
-
-    /// Whether another request has just sampled the tenant.
-    pub fn sampled_within(&self, tenant: Uuid, age: Duration, now: Instant) -> bool {
-        let known = self.tenants.get(&tenant);
-        known.is_some_and(|known| now.saturating_duration_since(known.sampled_at) < age)
     }
 
     /// Take a sample: `heads` were requested at `at`; `applied` and the tenant's `epoch` were read
@@ -379,20 +409,25 @@ impl Tenants {
         if lapsed {
             self.last_era += 1;
         }
-        let known = self.tenants.entry(tenant).or_insert_with(|| Tenant {
-            used_at: at,
-            sampled_at: at,
-            trail: Trail::new(),
-            unproven: Some(heads.clone()),
-            epoch,
-            era: self.last_era,
-        });
+        let known = self.tenants.entry(tenant);
+        let known = known.or_insert_with(|| Tenant::new(at));
         if lapsed {
             known.era = self.last_era;
         }
         known.epoch = epoch;
         known.sampled_at = known.sampled_at.max(at);
-        known.unproven.take_if(|heads| applied.dominates(heads));
+        let first = match &known.proof {
+            Proof::Missing => Some(&heads),
+            Proof::Waiting(first) => Some(first),
+            Proof::Given => None,
+        };
+        if let Some(first) = first {
+            known.proof = if applied.dominates(first) {
+                Proof::Given
+            } else {
+                Proof::Waiting(first.clone())
+            };
+        }
         known.trail.observe(at, heads);
         known.trail.settle(|heads| applied.dominates(heads));
     }
@@ -405,7 +440,7 @@ impl Tenants {
 
     pub fn stale(&self, tenant: Uuid, now: Instant) -> bool {
         self.tenants.get(&tenant).is_none_or(|known| {
-            known.unproven.is_some()
+            !matches!(known.proof, Proof::Given)
                 || now.saturating_duration_since(known.sampled_at) > self.sample_age
                 || known.trail.older_than(self.lag_bound, now)
         })
@@ -625,14 +660,14 @@ mod tests {
         };
         let (tenant, start) = (Uuid::from_u128(1), Instant::now());
         let mut tenants = Tenants::new(ms(100), LAG);
-        assert!(!tenants.touch(tenant, start));
+        assert!(tenants.touch(tenant, start).is_some());
         assert!(tenants.stale(tenant, start), "not sampled");
         // Nobody knows how long this has been waiting.
         tenants.sample(tenant, (start, start), heads(4), &heads(3), 1);
-        assert!(tenants.stale(tenant, start) && !tenants.touch(tenant, start));
+        assert!(tenants.stale(tenant, start) && tenants.touch(tenant, start).is_some());
         tenants.sample(tenant, (start, start), heads(5), &heads(4), 1);
         let first = tenants.revision(tenant);
-        assert!(tenants.touch(tenant, start));
+        assert!(tenants.touch(tenant, start).is_none());
         assert!(!tenants.stale(tenant, start), "observed only now");
         // Newer heads do not renew the time of the first one.
         for step in 1..=10 {
@@ -651,7 +686,7 @@ mod tests {
         assert!(tenants.stale(tenant, caught_up + ms(1_101)), "no sample");
         assert_eq!(tenants.served(ms(5_000), start + ms(5_000)), [tenant]);
         assert!(tenants.served(ms(5_000), start + ms(5_001)).is_empty());
-        assert!(!tenants.touch(tenant, start));
+        assert!(tenants.touch(tenant, start).is_some());
         // Forgotten and sampled again: nobody knows what happened meanwhile.
         tenants.sample(tenant, (start, start), heads(15), &heads(15), 1);
         assert!(![first, second].contains(&tenants.revision(tenant)));

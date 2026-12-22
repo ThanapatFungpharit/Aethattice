@@ -166,29 +166,38 @@ impl Consumer {
         })
     }
 
-    /// Like [`Self::check`], for the start of a request: a tenant that is not sampled yet is sampled
-    /// first, until what the first sample finds is applied or L_p is over. It may have been waiting
-    /// for any time.
+    /// Like [`Self::check`], for the start of a request. A tenant that is not known yet has to be
+    /// proven first: what the first sample finds may have been waiting for any time. All requests of
+    /// the tenant wait for that together, until L_p after the first of them; one of them samples.
     pub async fn admit(&self, tenant: TenantId) -> Result<(), Box<Error>> {
         if let Some(reason) = self.stale() {
             return Err(revocation_stale(reason));
         }
         let id = tenant.into_uuid();
-        let end = Instant::now() + self.times.lag_bound;
-        while !lock(&self.tenants).touch(id, Instant::now()) {
-            let now = Instant::now();
-            // Requests that wait for the same tenant share the samples.
-            let recent = lock(&self.tenants).sampled_within(id, FIRST_SAMPLE_RETRY, now);
-            if !recent {
-                self.sample(&[id])
-                    .await
-                    .map_err(|error| Box::new(error.into()))?;
+        let touch = || lock(&self.tenants).touch(id, Instant::now());
+        let Some(start) = touch() else {
+            return self.check(tenant);
+        };
+        let left = (start.since + self.times.lag_bound).saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            // The sampler of `run` goes on.
+            return self.check(tenant);
+        }
+        let proven = async {
+            loop {
+                let _turn = start.turn.lock().await;
+                if touch().is_none() {
+                    return Ok::<_, DbError>(());
+                }
+                self.sample(&[id]).await?;
+                if touch().is_none() {
+                    return Ok(());
+                }
+                tokio::time::sleep(FIRST_SAMPLE_RETRY).await;
             }
-            let proven = lock(&self.tenants).touch(id, Instant::now());
-            if proven || Instant::now() >= end {
-                break;
-            }
-            tokio::time::sleep(FIRST_SAMPLE_RETRY).await;
+        };
+        if let Ok(done) = timeout(left, proven).await {
+            done.map_err(|error| Box::new(error.into()))?;
         }
         self.check(tenant)
     }
