@@ -1013,6 +1013,30 @@ impl World {
         );
     }
 
+    /// Start the `cs` binary as one more API node of this deployment, with `policy` lines.
+    pub async fn join_binary(&self, policy: &str) -> crate::support::server::Server {
+        let port = crate::support::server::free_port();
+        let ours = |name: &str| DOMAINS.iter().position(|one| one.to_string() == name);
+        let url = |name: &str| ours(name).map_or(String::new(), |at| self.dbs[at].url.clone());
+        let config =
+            crate::support::contract::config_toml(port, &["api"], &url, self.key_dir.path());
+        // Without the domains that M2 does not have.
+        let sections = config.split("\n\n").filter(|section| {
+            let domain = section.strip_prefix("[domains.");
+            let name = domain.and_then(|rest| rest.split([']', '.']).next());
+            name.is_none_or(|name| ours(name).is_some())
+        });
+        let config = sections.collect::<Vec<_>>().join("\n\n");
+        let cluster = config.split("[cluster]\nid = \"").nth(1).unwrap();
+        let cluster = cluster.split('"').next().unwrap().to_owned();
+        let config = config
+            .replace(&cluster, &self.cluster.to_string())
+            .replacen("[policy]\n", &format!("[policy]\n{policy}\n"), 1);
+        let valkey = m1fx::valkey_url();
+        let config = format!("{config}\n\n[valkey]\nurl = \"{valkey}\"\n");
+        crate::support::server::Server::join(&config, port).await
+    }
+
     // ------------------------------------------------------------------ databases
 
     fn pool(&self, domain: DomainId) -> &DomainPool {
