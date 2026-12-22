@@ -1,0 +1,111 @@
+# M2 gate: test plan
+
+Maps every point of the M2 contract §13 and every number of §13.1 to the tests that cover it.
+Contract: `docs/contracts/M2-resources-authz.md` rev 21.
+
+**Status, 2026-12-23:** the QA suite (`crates/cs-qa-tests/tests/m2/`) is written and has not been compiled or run. Nothing here is evidence for the gate until the runs in §5 are recorded in `docs/qa/M2-gate.md`.
+
+- **written**: a QA test exists; it has not run yet.
+- **engineers**: covered by a test of the engineers, named here. QA read it, unless it is marked *(by name)*: then QA knows only its name so far, and reads it before the gate.
+- **open**: no test, with the reason.
+
+QA tests are named `module::test`; run one with `cargo test -p cs-qa-tests --features m2-contract --test m2 -- module::test`.
+
+## 1. Contract §13
+
+| Point | QA tests | Engineers' tests | Status |
+|---|---|---|---|
+| Cross-tenant suite | `cross_tenant::nothing_of_another_tenant_can_be_told_from_nothing` (every operation of `m2.yaml`; fails when one is added and not asked), `::tokens_work_only_where_they_were_issued_for`, `::an_idempotency_key_belongs_to_its_principal` | `cs-authz/tests/context.rs` `a_token_is_honoured_only_for_whom_it_was_issued` *(by name)* | written |
+| Existence hiding, answers | `existence::a_hidden_resource_is_a_missing_one`, `::who_sees_a_resource_learns_what_is_wrong` | `cs-resources-http/tests/api.rs` `nobody_else_learns_that_a_resource_exists` | written |
+| Existence hiding, timing | `existence_timing::existence_hiding_timing` (ignored: idle host, release binary) | — | written |
+| Revocation bound, 11 types | `revocation::revocations_of_resources_reach_every_node_in_time` (share and link revoke, role downgrade, inheritance break, move out, trash), `::what_expires_is_refused_in_time` (share and link expiry), `::revocations_of_identities_reach_every_node_in_time` (group membership, user disable, session revoke) | — | written |
+| Unauthorized writes (§4.5) | `revocation::no_write_commits_after_the_revocation` (order taken from the versions), `::no_write_begins_after_an_identity_revocation_and_succeeds` (records the window D_w), `::an_old_projection_lets_no_write_through` | `cs-authz/tests/write.rs`, all tests *(by name)* | written |
+| Stale fail-closed | `stale::a_node_that_cannot_prove_it_is_current_refuses` (no heartbeat, no updater, gap, changed record, epoch back, older writer; every endpoint; `/readyz`; recovery time) | `cs-authz/tests/consumer.rs` | written |
+| Sequencer takeover | `stale::a_takeover_makes_no_node_stale_and_loses_nothing` | `cs-authz/tests/control.rs` `a_standby_takes_over_from_a_killed_writer_without_gaps`, `cs-authz/tests/writer.rs` `one_claim_wins_and_the_old_writer_can_write_nothing_more` | written |
+| Listing guarantees | `listing::stable_entries_are_listed_once_while_others_change`, `::listings_are_exact_while_the_layout_changes`, `::a_listing_follows_its_folder_and_its_reader` | `cs-resources/tests/batches.rs` `a_listing_is_exact_while_the_folder_is_rebucketed_and_changed` | written |
+| Freshness-sampling load | `load::sampling_of_many_tenants` (ignored) | — | written; **no budget from the TL yet**, so it records and does not judge |
+| Outbox activity churn | `load::activity_poll_under_writes` (ignored) | — | written; **no budget yet**. It does not run next to the sampling load, as §13 asks: the two are measured one after the other |
+| Provisional policy values (`N8`) | the measurements above and `load::latencies` | — | open: each value needs a decision after the numbers exist |
+| Hot spot, row 26-3 | `load::one_folder_against_many` (ignored) | — | written; it shows latencies. It does not attribute a wait to a row, because that needs the database's lock views during the run |
+| Saga fault injection | `crash::*` (see §3) | `cs-resources/tests/sagas.rs`, `batches.rs` | written, with the limits in §3 |
+| Log scan | every world, at its end (`World::finish`); `logscan::secrets_do_not_reach_the_log`, `::the_scan_finds_every_kind` | — | written. Covers the logs of the in-process nodes, not those of the binary |
+| Carry-over from the M1 gate | — | — | open: §4 Repeatability ×3 and §2 CI run by QA have not been run |
+
+## 2. Contract §13.1
+
+| No. | QA tests | Engineers' tests | Status |
+|---|---|---|---|
+| 1 | `revocation::no_write_commits_after_the_revocation`, `::an_old_projection_lets_no_write_through` | `write.rs` `a_revocation_that_the_projection_lacks_still_stops_the_write` *(by name)* | written |
+| 2 | `stale::a_node_that_cannot_prove_it_is_current_refuses` | `consumer.rs` `a_stopped_updater_makes_every_consumer_refuse_within_s` | written |
+| 3 | `stale::a_takeover_makes_no_node_stale_and_loses_nothing`; the old writer in `::a_node_that_cannot_prove_it_is_current_refuses` | `writer.rs` `one_claim_wins_…`, `control.rs` | written |
+| 4 | `cross_tenant::tokens_work_only_where_they_were_issued_for` | `context.rs`, `cs-authz/tests/listing.rs` *(by name)* | written |
+| 5 | `hierarchy::crossing_moves_never_make_a_cycle`; depth over HTTP: `load::nothing_gets_deeper_than_the_limit` (ignored, takes minutes) | `cs-resources/tests/hierarchy.rs` `concurrent_moves_never_form_a_cycle`, `depth_is_limited_the_same_way_for_create_move_and_restore` | written |
+| 6 | `load::mass_revocation_beside_another_tenant` (ignored) | — | written; the 26-3 bound has no number yet |
+| 7 | `stale::a_takeover_works_at_the_shortest_staleness` | `cs/tests/cli.rs` `check_config_names_the_failing_timing_inequality` | written |
+| 8 | `reconcile::a_wrong_projection_ends_with_the_next_pass` | `cs-authz/tests/reconcile.rs` `a_wrong_projection_is_found_repaired_and_announced`, `lost_provisioning_is_requested_again_and_journal_gaps_are_reported`; `cs-resources/tests/journal.rs` `lost_entries_and_removed_positions_are_reported` *(by name)* | written. That a reader is refused the range of a gap is tested by the engineers only: M2 has no endpoint that reads the journal |
+| 9 | `sharing::administration_needs_a_fresh_authentication` | `api.rs` `administrators_manage_users_groups_roles_and_policy` | written |
+| 10 | `sharing::links_open_only_for_whom_they_are`, `::opening_links_is_limited_for_each_source`; the altered tenant segment in `cross_tenant::tokens_work_only_where_they_were_issued_for` | `api.rs` `links_ask_for_what_they_were_made_with` | written |
+| 11 | `hierarchy::what_the_trash_refuses` | — | written. The locks are set by SQL: M2 has no endpoint for them |
+| 12 | `listing::a_page_ends_at_the_scan_budget` | `cs-authz/tests/listing.rs` *(by name)* | written |
+| 13 | `sharing::guests_and_policies` | `api.rs` `guests_see_only_whom_they_work_with` | written |
+| 14 | `revocation::no_write_commits_after_the_revocation`, `::an_old_projection_lets_no_write_through` | `api.rs` `a_write_through_a_link_that_is_revoked_meanwhile_is_refused` | written |
+| 15 | `revocation::what_expires_is_refused_in_time` | `reconcile.rs` `shares_and_links_end_when_their_time_is_over` | written |
+| 16 | — | `cli.rs` `check_config_names_the_failing_timing_inequality` | engineers |
+| 17 | `load::sampling_of_many_tenants` (ignored) | — | written; no budget yet |
+| 18 | `hierarchy::edits_of_a_folder_do_not_notice_what_is_created_below` | `hierarchy.rs` `creating_below_a_folder_never_changes_its_version` *(by name)* | written |
+| 19 | `sharing::links_open_only_for_whom_they_are`; session revoke in `revocation::revocations_of_identities_reach_every_node_in_time` | `api.rs` `links_ask_for_what_they_were_made_with` (in part) | written |
+| 20 | — | `cs-authz/tests/updater.rs` `old_events_are_found_and_a_late_delete_loses_nothing` | engineers |
+| 21 | — | the same test | engineers |
+| 22 | — | `cli.rs` `check_config_names_the_failing_timing_inequality` | engineers |
+| 23 | `revocation::an_old_projection_lets_no_write_through` | `context.rs` `a_read_with_the_token_of_a_revocation_never_sees_the_time_before_it` *(by name)* | written |
+| 24 | `hierarchy::no_move_commits_after_the_policy_forbids_it` | `hierarchy.rs` `a_move_and_a_policy_change_wait_for_each_other`, `cross_space_moves_need_both_space_policies` *(by name)* | written |
+| 25 | `hierarchy::what_the_trash_refuses` | `hierarchy.rs` `only_shared_spaces_can_be_trashed_and_a_restore_checks_the_version` *(by name)* | written |
+| 26 | `hierarchy::what_the_trash_refuses` | the same test *(by name)* | written |
+| 27 | `listing::listings_are_exact_while_the_layout_changes`, `crash::a_rebucket_survives_a_crash_after_every_step` | `batches.rs` `a_listing_is_exact_while_the_folder_is_rebucketed_and_changed` | written |
+| 28 | `cross_tenant::an_idempotency_key_belongs_to_its_principal` | `sagas.rs` *(by name)* | written |
+| 29 | `crash::a_refused_creation_keeps_its_problem_through_crashes` (refused at P) | `sagas.rs` `a_refused_creation_keeps_its_problem_and_leaves_nothing` (S1) *(by name)* | written |
+| 30 | `crash::a_repeated_creation_gets_the_first_answer` | `sagas.rs` `a_request_creates_once_and_repeats_its_answer` *(by name)* | written |
+| 31 | `crash::a_repeated_creation_gets_the_first_answer` | `sagas.rs` `an_outdated_decision_is_taken_again_once_for_each_step` *(by name)* | written |
+| 32 | `existence::who_sees_a_resource_learns_what_is_wrong` (some pairs) | `hierarchy.rs` `errors_are_reported_in_the_order_of_the_contract` *(by name)* | written |
+| 33 | `listing::a_full_folder_gets_more_buckets_by_itself` (bounds the number of reports; does not tell the two triggers apart) | `hierarchy.rs` `entries_follow_the_bucket_layout_and_full_folders_are_reported_once_per_window` *(by name)* | written |
+
+The M0 additions at the end of §13.1 are covered by `cs-db/tests/db.rs`: `activity_row_commits_with_its_event_or_not_at_all`, `concurrent_append_and_delete_never_leave_an_event_without_a_row`, `late_delete_with_lower_applied_position_removes_nothing_new`, `activity_poll_reads_the_shard_index_never_a_sequential_scan` *(all by name)*.
+
+## 3. Saga fault injection
+
+A saga is run once to learn its crash points, then once for each point. The points are after each step's transaction (a lost acknowledgement) and after each update of the operation record.
+
+| Saga | QA test | What it adds |
+|---|---|---|
+| `resources.create` | `crash::a_creation_survives_a_crash_after_every_step`, `::a_refused_creation_keeps_its_problem_through_crashes` | over HTTP; parent trashed, and share revoked, between S1 and P; crashes during compensation |
+| `resources.bulk_move` | `crash::a_bulk_move_survives_a_crash_after_every_batch` | 105 items, two batches; an item trashed and one moved by someone else in between |
+| `resources.rebucket` | `crash::a_rebucket_survives_a_crash_after_every_step` | changes and listings while the saga is interrupted; one batch only (more in the engineers' `batches.rs`) |
+| `tenant.bootstrap`, `user.personal_space`, `tenant.first_admin` | `crash::provisioning_survives_a_crash_after_every_step` | started by the events; asked for twice |
+
+Limit: the executor has no crash point between a batch's transaction and the record update that follows it, so a duplicate delivery of one batch is not injected.
+
+## 4. How the numbers are taken
+
+- **Deployment.** `tests/m2/fx.rs` builds N API nodes in one process, each with its own revocation consumer and caches, over four leased databases. The parts of the control side are separate tasks that a test can stop. Two tests run the product's `Control` instead. The network between hosts is not part of any number (contract §12).
+- **Times.** Tests that measure S use the default policy (S = 2 s). All others use S = 30 s, so that a slow host does not fail them.
+- **Revocation bound.** T0 is the moment the revoking client has its answer; for an expiry it is `expires_at` itself, which is stricter than §5.1. Delivery is when the signed record is in the feed, application when the consumer has applied it, denial when the first refused request that began after T0 is answered. Every sample must be denied within S.
+- **Sample size.** Five of each type in every run, and 100 of each type for the gate (`CS_QA_REVOCATIONS=100`), the smallest number for which "99%" means something.
+
+## 5. Runs for the gate
+
+Dev host: one machine, one NVMe, one failure domain. On mains power, nothing else running.
+
+```sh
+export CS_REQUIRE_DB=1 CS_TEST_DATABASE_URL=postgres://yugabyte@localhost:5433/yugabyte \
+  CS_TEST_VALKEY_URL=redis://localhost:6379
+# 1. The suite, three times in a row.
+cargo test -p cs-qa-tests --features m2-contract --test m2 -- --test-threads=2
+# 2. The revocation bound with the gate's sample size.
+CS_QA_REVOCATIONS=100 cargo test --release -p cs-qa-tests --features m2-contract --test m2 -- \
+  --test-threads=1 revocation::
+# 3. Load measurements.
+cargo test --release -p cs-qa-tests --features m2-contract --test m2 -- --ignored --test-threads=1 load::
+# 4. Existence-hiding timing: docs/qa/M2-existence-timing.md §10.
+```
+
+Numbers go to `target/qa-m2-logs/measurements.txt`.

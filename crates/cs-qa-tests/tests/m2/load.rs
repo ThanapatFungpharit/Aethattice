@@ -332,7 +332,9 @@ async fn nothing_gets_deeper_than_the_limit() {
         assert!(chain.len() < 300, "there is no limit");
     };
     refused.refused(400, "invalid_request", "depth_limit");
-    assert_eq!(chain.len() - 1, 256);
+    // The last level is kept for what is no container.
+    assert_eq!(chain.len() - 1, 255);
+    w.file(&o.alice, &chain[255], "leaf").await;
     let depth = format!(
         "WITH RECURSIVE walk(parent, depth) AS ( \
          SELECT parent_id, 0 FROM resources WHERE tenant_id = '{0}' AND state <> 'purged' \
@@ -342,14 +344,14 @@ async fn nothing_gets_deeper_than_the_limit() {
         o.tenant
     );
     for round in 0..8 {
-        // Three levels that fit below level 252, and a fourth that does not.
+        // Three levels that fit below level 251, and a fourth that does not.
         let top = w.folder(&o.alice, &o.space, &format!("top {round}")).await;
         let mut last = own(&top);
         for _ in 0..3 {
             last = own(&w.folder(&o.alice, &last, "below").await);
         }
         let path = format!("/resources/{}/move", fx::id(&top));
-        let to = json!({ "parent_id": chain[252] });
+        let to = json!({ "parent_id": chain[251] });
         let moving = if_match(post(&path, to), fx::version(&top)).idem(&new_id());
         let body = json!({ "parent_id": last, "type": "drive.folder", "name": "one more" });
         let creating = post("/resources", body).idem(&new_id());

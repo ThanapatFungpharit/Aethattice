@@ -733,9 +733,9 @@ impl Builder<'_> {
 
     fn control(&self, executor: &Arc<SagaExecutor>) -> (Uuid, JoinHandle<()>) {
         let node_id = new_v7().unwrap();
-        let reconciler = Reconciler::new(executor.clone());
+        let executor_of_sagas = executor.clone();
         let while_active: WhileActive = Arc::new(move || {
-            let reconciler = reconciler.clone();
+            let reconciler = Reconciler::new(executor_of_sagas.clone());
             Box::pin(reconciler.run(Duration::from_millis(250), std::future::pending()))
         });
         let sources = [
