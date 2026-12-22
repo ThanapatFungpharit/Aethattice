@@ -153,6 +153,28 @@ impl Sequencer {
         source: &Source,
         revocations: &[Revocation],
     ) -> Result<Vec<SignedRecord>, AuthzError> {
+        self.sign(pool, tenant, source, revocations, 0).await
+    }
+
+    /// The same for a transaction that raises the tenant's epoch before it calls [`append`].
+    pub(crate) async fn prepare_in_next_epoch(
+        &self,
+        pool: &DomainPool,
+        tenant: TenantId,
+        source: &Source,
+        revocations: &[Revocation],
+    ) -> Result<Vec<SignedRecord>, AuthzError> {
+        self.sign(pool, tenant, source, revocations, 1).await
+    }
+
+    async fn sign(
+        &self,
+        pool: &DomainPool,
+        tenant: TenantId,
+        source: &Source,
+        revocations: &[Revocation],
+        epochs_ahead: i64,
+    ) -> Result<Vec<SignedRecord>, AuthzError> {
         if revocations.is_empty() {
             return Ok(Vec::new());
         }
@@ -183,7 +205,7 @@ impl Sequencer {
                 sequence: sequence + offset,
                 tenant_id: tenant,
                 tenant_sequence: tenant_sequence + offset,
-                tenant_epoch: epoch,
+                tenant_epoch: epoch + epochs_ahead,
                 source: source.clone(),
                 revocation: *revocation,
             };

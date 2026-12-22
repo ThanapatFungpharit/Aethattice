@@ -331,7 +331,7 @@ async fn plan_membership(
 /// Every group that contains `member`, directly or not. `without` leaves out the direct edge from
 /// that group. Source partitions interleave, so the edges may form a cycle for a moment; the walk
 /// visits a group once.
-async fn groups_above(
+pub(crate) async fn groups_above(
     tx: &mut DomainTx,
     tenant: Uuid,
     member: Uuid,
@@ -427,6 +427,51 @@ fn reachable_users(group: Uuid, edges: &Edges) -> BTreeSet<Uuid> {
 
 // ----- writes -----
 
+const ADD_TO_CLOSURE: &str = "INSERT INTO proj_group_closure (tenant_id, group_id, member_id) \
+     SELECT $1, $2, member FROM unnest($3::uuid[]) AS member \
+     ON CONFLICT (tenant_id, group_id, member_id) DO NOTHING";
+const REMOVE_FROM_CLOSURE: &str = "DELETE FROM proj_group_closure \
+     WHERE tenant_id = $1 AND group_id = $2 AND member_id = ANY($3)";
+
+/// Compare the stored closure of `groups` with what the direct members give; with `write`, store it
+/// and raise the generation of each group. True when all of them were right.
+pub(crate) async fn rebuild_closures(
+    tx: &mut DomainTx,
+    tenant: Uuid,
+    groups: &BTreeSet<Uuid>,
+    write: bool,
+) -> Result<bool, DbError> {
+    let edges = edges_below(tx, tenant, groups).await?;
+    let mut fits = true;
+    for group in groups {
+        let wanted = reachable_users(*group, &edges);
+        let stored = closure(tx, tenant, *group).await?;
+        fits &= wanted == stored;
+        if !write {
+            continue;
+        }
+        let gone: Vec<Uuid> = stored.difference(&wanted).copied().collect();
+        let new: Vec<Uuid> = wanted.difference(&stored).copied().collect();
+        for (statement, users) in [(REMOVE_FROM_CLOSURE, gone), (ADD_TO_CLOSURE, new)] {
+            sqlx::query(statement)
+                .bind(tenant)
+                .bind(group)
+                .bind(users)
+                .execute(tx.conn())
+                .await?;
+        }
+        sqlx::query(
+            "UPDATE proj_groups SET closure_generation = closure_generation + 1 \
+             WHERE tenant_id = $1 AND group_id = $2",
+        )
+        .bind(tenant)
+        .bind(group)
+        .execute(tx.conn())
+        .await?;
+    }
+    Ok(fits)
+}
+
 impl Plan {
     /// Write the rows. The caller has run the writer's fence and advances the applied position in the
     /// same transaction.
@@ -510,19 +555,7 @@ impl Plan {
                     .execute(tx.conn())
                     .await?;
                 }
-                for (groups, statement) in [
-                    (
-                        gained,
-                        "INSERT INTO proj_group_closure (tenant_id, group_id, member_id) \
-                         SELECT $1, $2, member FROM unnest($3::uuid[]) AS member \
-                         ON CONFLICT (tenant_id, group_id, member_id) DO NOTHING",
-                    ),
-                    (
-                        lost,
-                        "DELETE FROM proj_group_closure \
-                         WHERE tenant_id = $1 AND group_id = $2 AND member_id = ANY($3)",
-                    ),
-                ] {
+                for (groups, statement) in [(gained, ADD_TO_CLOSURE), (lost, REMOVE_FROM_CLOSURE)] {
                     for (group, users) in groups {
                         sqlx::query(statement)
                             .bind(tenant)

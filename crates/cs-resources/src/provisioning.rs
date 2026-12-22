@@ -101,7 +101,7 @@ pub async fn grant_admin(
     .map_err(ResourceError::from_db)
 }
 
-fn system_write(tenant: TenantId, bucketing: BucketingPolicy) -> WriteContext<'static> {
+pub(crate) fn system_write(tenant: TenantId, bucketing: BucketingPolicy) -> WriteContext<'static> {
     WriteContext {
         tenant,
         actor: None,

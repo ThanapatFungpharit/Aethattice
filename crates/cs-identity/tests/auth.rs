@@ -2473,8 +2473,10 @@ async fn refresh_is_refused_when_the_tenant_is_not_active() {
     e.cleanup().await;
 }
 
+type Epoch = (i64, i64);
+
 /// Epochs that a test sets: `(at issuance, current)`.
-struct Epochs(std::sync::Mutex<((i64, i64), Option<(i64, i64)>)>);
+struct Epochs(std::sync::Mutex<(Epoch, Option<Epoch>)>);
 
 #[async_trait::async_trait]
 impl cs_identity::auth::AuthzEpochs for Epochs {

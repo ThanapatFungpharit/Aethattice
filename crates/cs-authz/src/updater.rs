@@ -72,6 +72,7 @@ pub struct Updater {
     stopped: BTreeMap<PartitionKey, String>,
     /// The partition that had the last turn; the next cycle starts after it.
     last_turn: Option<PartitionKey>,
+    gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for Updater {
@@ -105,7 +106,14 @@ impl Updater {
             },
             stopped: BTreeMap::new(),
             last_turn: None,
+            gate: Arc::default(),
         }
+    }
+
+    /// Held while a change of the projection is planned and written. Whoever else changes it, which
+    /// is the reconciler, has to hold it as well.
+    pub fn gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.gate.clone()
     }
 
     /// Partitions that are stopped, with the reason.
@@ -279,6 +287,8 @@ impl Updater {
             partition: record.partition,
             sequence: record.sequence,
         };
+        let gate = self.gate.clone();
+        let _gate = gate.lock().await;
         let plan = self.plan(position, event.clone()).await?;
         let records = if plan.revocations.is_empty() {
             Vec::new()
