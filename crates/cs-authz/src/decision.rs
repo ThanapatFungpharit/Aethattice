@@ -4,6 +4,7 @@
 //! the applied positions; [`grant`] then decides without touching the database. Anything the
 //! projection cannot answer yet is [`projection_behind`], never a guess.
 
+use crate::cache::{Cache, Key};
 use crate::consumer::Consumer;
 use crate::error::AuthzError;
 use crate::schema::{COMPUTED_MEMBER, Schema, Term};
@@ -223,6 +224,7 @@ pub struct Decisions {
     wait_budget: Duration,
     /// A stored schema version never changes.
     schemas: Arc<RwLock<Schemas>>,
+    cache: Arc<Cache>,
 }
 
 impl Decisions {
@@ -233,6 +235,7 @@ impl Decisions {
             currency,
             wait_budget,
             schemas: Arc::default(),
+            cache: Arc::default(),
         }
     }
 
@@ -246,9 +249,45 @@ impl Decisions {
         permission: &str,
         context: &ConsistencyVector,
     ) -> Result<Decision, Box<Error>> {
+        self.decide(tenant, principal, resource, permission, context, true)
+            .await
+    }
+
+    /// Like [`Self::check`] and never from the cache, for a write (§4.5).
+    pub async fn check_for_write(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        resource: ResourceId,
+        permission: &str,
+        context: &ConsistencyVector,
+    ) -> Result<Decision, Box<Error>> {
+        self.decide(tenant, principal, resource, permission, context, false)
+            .await
+    }
+
+    async fn decide(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        resource: ResourceId,
+        permission: &str,
+        context: &ConsistencyVector,
+        may_reuse: bool,
+    ) -> Result<Decision, Box<Error>> {
         let end = Instant::now() + self.wait_budget;
+        let mut reuse = None;
         if let Currency::Consumer(consumer) = &self.currency {
             consumer.admit(tenant).await?;
+            // Read before the evaluation: a revocation applied during it changes the revision, and
+            // the decision is not used again.
+            if let Some(revision) = consumer.revision(tenant).filter(|_| may_reuse) {
+                let key = Key::new(tenant, principal, resource, permission);
+                if let Some(decision) = self.cache.get(&key, revision, context) {
+                    return Ok(decision);
+                }
+                reuse = Some((key, revision));
+            }
         }
         loop {
             if let Some(decision) = self
@@ -258,6 +297,9 @@ impl Decisions {
                 // It may have become stale during the wait.
                 if let Currency::Consumer(consumer) = &self.currency {
                     consumer.check(tenant)?;
+                }
+                if let Some((key, revision)) = reuse {
+                    self.cache.put(key, revision, &decision);
                 }
                 return Ok(decision);
             }
@@ -312,7 +354,12 @@ impl Decisions {
         if !vector.dominates(context) {
             return Ok(None);
         }
-        let epochs = epochs(tx, tenant).await?;
+        let epochs = epochs(tx, &[Uuid::nil(), tenant]).await?;
+        let epoch = |scope| epochs.get(&scope).copied().unwrap_or(1);
+        let epochs = Epochs {
+            global: epoch(Uuid::nil()),
+            tenant: epoch(tenant),
+        };
         let mut decision = Decision {
             snapshot_id: Uuid::nil(),
             allowed: false,
@@ -494,20 +541,17 @@ pub(crate) async fn applied_vectors(
     Ok(vectors)
 }
 
-async fn epochs(tx: &mut DomainTx, tenant: Uuid) -> Result<Epochs, DbError> {
-    let rows: Vec<(Uuid, i64)> =
-        sqlx::query_as("SELECT scope, epoch FROM authz_epochs WHERE scope = ANY($1)")
-            .bind([Uuid::nil(), tenant])
-            .fetch_all(tx.conn())
-            .await?;
-    let of = |scope| {
-        let row = rows.iter().find(|row| row.0 == scope);
-        row.map_or(1, |row| row.1)
-    };
-    Ok(Epochs {
-        global: of(Uuid::nil()),
-        tenant: of(tenant),
-    })
+/// The epochs of `scopes`; a missing one is 1.
+pub(crate) async fn epochs(
+    tx: &mut DomainTx,
+    scopes: &[Uuid],
+) -> Result<HashMap<Uuid, i64>, DbError> {
+    let sql = "SELECT scope, epoch FROM authz_epochs WHERE scope = ANY($1)";
+    let rows: Vec<(Uuid, i64)> = sqlx::query_as(sql)
+        .bind(scopes)
+        .fetch_all(tx.conn())
+        .await?;
+    Ok(rows.into_iter().collect())
 }
 
 async fn group_versions(

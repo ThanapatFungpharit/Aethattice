@@ -3,7 +3,8 @@
 //! either is too old.
 
 use crate::artifact::feed_keys;
-use crate::decision::applied_vectors;
+use crate::cache::Revision;
+use crate::decision::{applied_vectors, epochs};
 use crate::error::AuthzError;
 use crate::feed::open_record;
 use crate::freshness::{Feed, StaleReason, Tenants};
@@ -139,6 +140,21 @@ impl Consumer {
             return Err(revocation_stale(StaleReason::TenantBehind));
         }
         Ok(())
+    }
+
+    /// What a decision taken from now on may be reused under (§4.4). `None` while nothing may be.
+    pub fn revision(&self, tenant: TenantId) -> Option<Revision> {
+        self.check(tenant).ok()?;
+        let tenant = tenant.into_uuid();
+        let (lapses, sequence, global_epoch) = lock(&self.feed).revision(tenant);
+        let (era, tenant_epoch) = lock(&self.tenants).revision(tenant)?;
+        Some(Revision {
+            lapses,
+            sequence,
+            global_epoch,
+            era,
+            tenant_epoch,
+        })
     }
 
     /// Like [`Self::check`], for the start of a request: a tenant that is not sampled yet is sampled
@@ -368,11 +384,14 @@ impl Consumer {
         }
         // After the heads: what was applied meanwhile only helps.
         let ids: Arc<[Uuid]> = tenants.into();
-        let mut applied = self
+        let (mut applied, epochs) = self
             .authz
             .transaction(move |tx| {
                 let ids = ids.clone();
-                Box::pin(async move { applied_vectors(tx, &ids).await })
+                Box::pin(async move {
+                    let applied = applied_vectors(tx, &ids).await?;
+                    Ok((applied, epochs(tx, &ids).await?))
+                })
             })
             .await?;
         let mut state = lock(&self.tenants);
@@ -381,7 +400,8 @@ impl Consumer {
             let heads = ConsistencyVector::from_components(heads)
                 .map_err(|error| DbError::Invalid(error.to_string()))?;
             let applied = applied.remove(tenant).unwrap_or_default();
-            state.sample(*tenant, at, heads, &applied);
+            let epoch = epochs.get(tenant).copied().unwrap_or(1);
+            state.sample(*tenant, (at, Instant::now()), heads, &applied, epoch);
         }
         Ok(())
     }

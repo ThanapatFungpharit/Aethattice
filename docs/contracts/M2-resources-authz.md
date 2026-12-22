@@ -297,6 +297,7 @@ The ADS is a library in `cs-authz` used in-process by every `api` process. It is
 
 - Check results are keyed by tenant, resource, principal, permission, `acl_version`, membership version, schema version and epochs. An entry is used only when every component is at least as fresh as the request context and the consumer is not stale for that tenant.
 - In-process and Valkey caches are accelerators only. Losing Valkey slows checks; it never allows.
+- Rules from building the in-process cache of check results (rev 18). Only allowed decisions are kept: everything that takes access away gives a revocation record (§2.2), while a new grant may give none, so a refusal is evaluated each time. The key also holds the session, which can be revoked alone. An entry is used only while the tenant's last applied record, both epochs and the freshness of the feed and of the tenant's projection are unchanged since before it was evaluated, its vector covers the request context, no grant in it has expired, and it is at most 60 s old. Write decisions never use it (§4.5).
 
 ### 4.5 Write path: zero unauthorized writes after commit `[R1]`
 

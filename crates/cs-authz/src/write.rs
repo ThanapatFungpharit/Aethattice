@@ -83,7 +83,7 @@ impl Writes {
         for need in needs {
             let decision = self
                 .decisions
-                .check(tenant, principal, need.resource, need.permission, &context)
+                .check_for_write(tenant, principal, need.resource, need.permission, &context)
                 .await?;
             if need.in_trash {
                 decision.require_ignoring_trash()?;

@@ -285,3 +285,65 @@ async fn a_stopped_updater_makes_every_consumer_refuse_within_s() {
     running.abort();
     env.domains.cleanup().await;
 }
+
+#[tokio::test]
+async fn a_decision_is_reused_until_a_revocation_arrives() {
+    let Some(mut env) = Env::new().await else {
+        return;
+    };
+    let space = env.create("core.space", None).await;
+    let folder = env.create("drive.folder", Some(space)).await;
+    drain(&mut env.updater).await;
+    let mut publisher = Publisher::new(env.writer, env.kms.clone()).await.unwrap();
+    let pool = authz(&env).clone();
+    let consumer = consumer(&env, RELAXED);
+    for tick in [1, 2] {
+        publisher.publish(&pool, tick).await.unwrap();
+        consumer.poll().await.unwrap();
+    }
+    let wait = Duration::from_millis(100);
+    let decisions = Decisions::new(pool.clone(), Currency::Consumer(consumer.clone()), wait);
+    let (tenant, owner, none) = (env.tenant, env.owner(), ConsistencyVector::new());
+    let check = async || {
+        let decision = decisions.check(tenant, owner, folder, "view", &none).await;
+        decision.unwrap()
+    };
+    let first = check().await;
+    assert!(first.require().is_ok());
+    assert_eq!(check().await.snapshot_id, first.snapshot_id);
+    let write = decisions
+        .check_for_write(tenant, owner, folder, "view", &none)
+        .await
+        .unwrap();
+    assert_ne!(write.snapshot_id, first.snapshot_id);
+
+    // Trashing the space takes the folder below it away, by one record for the space.
+    env.trash(space).await;
+    drain(&mut env.updater).await;
+    publisher.publish(&pool, 3).await.unwrap();
+    consumer.poll().await.unwrap();
+    let after = check().await;
+    assert_ne!(after.snapshot_id, first.snapshot_id);
+    assert!(after.trashed && after.require().is_err());
+    // A refusal is evaluated each time.
+    assert_ne!(check().await.snapshot_id, after.snapshot_id);
+
+    // An epoch that changed ends every decision of the tenant, with no record.
+    let other = env.create("core.space", None).await;
+    drain(&mut env.updater).await;
+    let view = async || {
+        let decision = decisions.check(tenant, owner, other, "view", &none).await;
+        decision.unwrap().snapshot_id
+    };
+    let kept = view().await;
+    assert_eq!(view().await, kept);
+    execute(
+        &env,
+        "INSERT INTO authz_epochs (scope, epoch) \
+         SELECT DISTINCT tenant_id, 2 FROM proj_principals",
+    )
+    .await;
+    consumer.sample(&[tenant.into_uuid()]).await.unwrap();
+    assert_ne!(view().await, kept);
+    env.domains.cleanup().await;
+}

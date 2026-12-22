@@ -5,6 +5,7 @@
 //! check, authorized writes, revocation consumer).
 
 pub mod artifact;
+pub mod cache;
 pub mod consumer;
 pub mod context;
 pub mod control;

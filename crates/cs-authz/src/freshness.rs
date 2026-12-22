@@ -102,12 +102,15 @@ pub struct Feed {
     applied: Vec<i64>,
     /// Writer generation of the last applied record of each partition.
     generations: Vec<i64>,
-    tenant_epochs: HashMap<Uuid, i64>,
+    /// `(tenant epoch, tenant sequence)` of the last applied record of each tenant.
+    tenants: HashMap<Uuid, (i64, i64)>,
     trail: Trail<Vec<i64>>,
     /// Once stale, the feed stays so until two heartbeats in a row find it contiguous: the one it
     /// recovers with and a further one.
     latched: Option<StaleReason>,
     good_heartbeats: u32,
+    /// How often the feed became stale.
+    lapses: u64,
 }
 
 impl Feed {
@@ -119,10 +122,11 @@ impl Feed {
             seen: None,
             applied: vec![0; FEED_PARTITIONS],
             generations: vec![0; FEED_PARTITIONS],
-            tenant_epochs: HashMap::new(),
+            tenants: HashMap::new(),
             trail: Trail::new(),
             latched: Some(StaleReason::Starting),
             good_heartbeats: 0,
+            lapses: 0,
         }
     }
 
@@ -149,6 +153,7 @@ impl Feed {
     /// the need for a further heartbeat.
     pub fn latch(&mut self, reason: StaleReason) {
         if self.latched.is_none() {
+            self.lapses += 1;
             tracing::warn!(reason = reason.as_str(), "the revocation feed is stale");
         }
         if self.latched != Some(StaleReason::Starting) || self.seen.is_some() {
@@ -231,11 +236,11 @@ impl Feed {
             return Err(StaleReason::WriterRegression);
         }
         let tenant = record.tenant_id.into_uuid();
-        let epoch = self.tenant_epochs.entry(tenant).or_insert(1);
-        if record.tenant_epoch < *epoch {
+        let known = self.tenants.entry(tenant).or_insert((1, 0));
+        if record.tenant_epoch < known.0 {
             return Err(StaleReason::EpochRegression);
         }
-        *epoch = record.tenant_epoch;
+        *known = (record.tenant_epoch, record.tenant_sequence);
         *generation = record.writer_generation;
         *applied = record.sequence;
         Ok(())
@@ -280,6 +285,13 @@ impl Feed {
         })
     }
 
+    /// `(lapses, last applied record of the tenant, global epoch)`: a decision taken before any of
+    /// them changed must not be reused.
+    pub fn revision(&self, tenant: Uuid) -> (u64, i64, i64) {
+        let sequence = self.tenants.get(&tenant).map_or(0, |known| known.1);
+        (self.lapses, sequence, self.position().2)
+    }
+
     pub fn applied(&self) -> &[i64] {
         &self.applied
     }
@@ -290,6 +302,9 @@ struct Tenant {
     used_at: Instant,
     sampled_at: Instant,
     trail: Trail<ConsistencyVector>,
+    epoch: i64,
+    /// Another one after every lapse, and never one that was used before.
+    era: u64,
 }
 
 /// How far the projection is behind the source domains, for the tenants this process serves.
@@ -300,6 +315,7 @@ pub struct Tenants {
     /// L_p.
     lag_bound: Duration,
     tenants: HashMap<Uuid, Tenant>,
+    last_era: u64,
 }
 
 impl Tenants {
@@ -308,6 +324,7 @@ impl Tenants {
             sample_age: sampling_interval + lag_bound,
             lag_bound,
             tenants: HashMap::new(),
+            last_era: 0,
         }
     }
 
@@ -322,22 +339,40 @@ impl Tenants {
         }
     }
 
-    /// Take a sample: `heads` were requested at `at`, `applied` was read after them.
+    /// Take a sample: `heads` were requested at `at`; `applied` and the tenant's `epoch` were read
+    /// after them. `now`: when the answer arrived.
     pub fn sample(
         &mut self,
         tenant: Uuid,
-        at: Instant,
+        (at, now): (Instant, Instant),
         heads: ConsistencyVector,
         applied: &ConsistencyVector,
+        epoch: i64,
     ) {
+        let lapsed = self.stale(tenant, now);
+        if lapsed {
+            self.last_era += 1;
+        }
         let known = self.tenants.entry(tenant).or_insert_with(|| Tenant {
             used_at: at,
             sampled_at: at,
             trail: Trail::new(),
+            epoch,
+            era: self.last_era,
         });
+        if lapsed {
+            known.era = self.last_era;
+        }
+        known.epoch = epoch;
         known.sampled_at = known.sampled_at.max(at);
         known.trail.observe(at, heads);
         known.trail.settle(|heads| applied.dominates(heads));
+    }
+
+    /// `(era, tenant epoch)`, like [`Feed::revision`].
+    pub fn revision(&self, tenant: Uuid) -> Option<(u64, i64)> {
+        let known = self.tenants.get(&tenant)?;
+        Some((known.era, known.epoch))
     }
 
     pub fn stale(&self, tenant: Uuid, now: Instant) -> bool {
@@ -551,27 +586,30 @@ mod tests {
         let mut tenants = Tenants::new(ms(100), LAG);
         assert!(!tenants.touch(tenant, start));
         assert!(tenants.stale(tenant, start), "not sampled");
-        tenants.sample(tenant, start, heads(5), &heads(4));
+        tenants.sample(tenant, (start, start), heads(5), &heads(4), 1);
+        let first = tenants.revision(tenant);
         assert!(tenants.touch(tenant, start));
         assert!(!tenants.stale(tenant, start), "observed only now");
         // Newer heads do not renew the time of the first one.
         for step in 1..=10 {
-            tenants.sample(
-                tenant,
-                start + ms(100) * step,
-                heads(5 + u64::from(step)),
-                &heads(4),
-            );
+            let at = start + ms(100) * step;
+            tenants.sample(tenant, (at, at), heads(5 + u64::from(step)), &heads(4), 1);
         }
         assert!(!tenants.stale(tenant, start + ms(1_000)));
         assert!(tenants.stale(tenant, start + ms(1_001)));
         let caught_up = start + ms(1_100);
-        tenants.sample(tenant, caught_up, heads(15), &heads(15));
+        assert_eq!(tenants.revision(tenant), first);
+        tenants.sample(tenant, (caught_up, caught_up), heads(15), &heads(15), 1);
+        let second = tenants.revision(tenant);
+        assert_ne!(second, first, "a lapse ends what was decided before");
         assert!(!tenants.stale(tenant, caught_up));
         assert!(!tenants.stale(tenant, caught_up + ms(1_100)));
         assert!(tenants.stale(tenant, caught_up + ms(1_101)), "no sample");
         assert_eq!(tenants.served(ms(5_000), start + ms(5_000)), [tenant]);
         assert!(tenants.served(ms(5_000), start + ms(5_001)).is_empty());
         assert!(!tenants.touch(tenant, start));
+        // Forgotten and sampled again: nobody knows what happened meanwhile.
+        tenants.sample(tenant, (start, start), heads(15), &heads(15), 1);
+        assert!(![first, second].contains(&tenants.revision(tenant)));
     }
 }
