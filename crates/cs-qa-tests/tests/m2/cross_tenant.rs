@@ -2,7 +2,7 @@
 //! administrator of tenant B does with something of tenant A gets the very answer it gets for
 //! something that does not exist.
 
-use crate::fx::{self, MEMBER, Opts, U, World, after, get, new_id, post, version};
+use crate::fx::{self, MEMBER, Opts, U, World, after, get, new_id, post};
 use crate::scn::{self, Ids, every_request, org};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -236,7 +236,6 @@ async fn an_idempotency_key_belongs_to_its_principal() {
 
     let body = |item: &str, parent: &str| json!({ "items": [item], "parent_id": parent });
     let file = w.file(&a.bob, &a.folder, "to move").await;
-    assert_eq!(version(&file), 1);
     let key = new_id();
     let request = post("/bulk/move", body(fx::id(&file), &a.folder)).idem(&key);
     let of_bob = w.by(&a.bob, request).await.expect(202).s("operation_id");

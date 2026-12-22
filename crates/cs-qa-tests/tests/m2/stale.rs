@@ -1,0 +1,346 @@
+//! Contract §13, stale fail-closed and sequencer takeover (§2.3, §2.5), with §13.1 numbers 2, 3
+//! and 7. The deployments run with the default times: S = 2 s.
+
+use crate::fx::{
+    self, ControlSide, Opts, R, S, U, World, delete, get, ms, percentile, post, record,
+};
+use crate::m1fx::Req;
+use crate::scn::{self, Ids, Org, every_request, own};
+use cs_common::config::PolicyKey;
+use cs_common::vector::DomainId;
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// A request may take this long to be answered on the dev host.
+const ANSWER: Duration = Duration::from_millis(500);
+
+fn is_stale(answer: &R) -> bool {
+    (answer.status, answer.code(), answer.detail()) == (503, "unavailable", "revocation_stale")
+}
+
+/// Ask node `node` until it refuses. Returns how long after `cause` that was.
+async fn until_refused(w: &World, node: usize, user: &U, id: &str, cause: Instant) -> Duration {
+    loop {
+        let answer = w.with_token(node, &user.token, get(&format!("/resources/{id}")));
+        let answer = answer.await;
+        if is_stale(&answer) {
+            return cause.elapsed();
+        }
+        assert_eq!(answer.status, 200, "{}", answer.text());
+        assert!(cause.elapsed() < S * 5, "the node keeps on answering");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait until `node` answers again. Returns how long after `end` that was.
+async fn until_answered(w: &World, node: usize, user: &U, id: &str, end: Instant) -> Duration {
+    let answered = || async {
+        let answer = w.with_token(node, &user.token, get(&format!("/resources/{id}")));
+        answer.await.status == 200
+    };
+    w.until("the node has recovered", 30, answered).await;
+    end.elapsed()
+}
+
+fn in_time(what: &str, refused: Duration) {
+    record(&format!(
+        "stale cause={what} refused_after_ms={:.0}",
+        ms(refused)
+    ));
+    assert!(refused <= S + ANSWER, "{what}: refused after {refused:?}");
+}
+
+/// Every protected endpoint refuses, and `/readyz` says why.
+async fn everything_is_refused(w: &World, o: &Org, ids: &Ids, link: &str) {
+    let bob = o.bob.id.to_string();
+    for who in [&o.alice, &o.admin] {
+        for ask in every_request(ids, &o.folder, &bob, &ids.group) {
+            let request = ask.request.idem(&fx::new_id());
+            let got = w.with_token(0, &who.token, request).await;
+            assert!(is_stale(&got), "{}: {}", ask.operation, got.text());
+        }
+    }
+    let opened = w.open(0, Some(&o.bob), link, None).await;
+    assert!(is_stale(&opened), "opening a link: {}", opened.text());
+    assert!(w.nodes[0].unready_for_revocations().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_cannot_prove_it_is_current_refuses() {
+    let Some(w) = World::new(Opts::timed(2)).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    let ids = Ids::of(&w, &o).await;
+    let body = json!({ "role": "viewer", "audience": "tenant" });
+    let (_, link) = w.link(&o.alice, &o.folder, body).await;
+    w.settle(o.tenant).await;
+    let (alice, file) = (&o.alice, &o.file);
+    let authz = DomainId::Authz;
+    let current = async || {
+        for node in 0..2 {
+            until_answered(&w, node, alice, file, Instant::now()).await;
+        }
+    };
+    current().await;
+    assert_eq!(w.nodes[0].ready().await.status, 200);
+
+    // (a) No heartbeat.
+    let cause = Instant::now();
+    w.heartbeat.stop().await;
+    for node in 0..2 {
+        in_time(
+            "no_heartbeat",
+            until_refused(&w, node, alice, file, cause).await,
+        );
+    }
+    everything_is_refused(&w, &o, &ids, &link).await;
+    w.heartbeat.start();
+    let recovered = until_answered(&w, 0, alice, file, Instant::now()).await;
+    record(&format!(
+        "stale cause=no_heartbeat recovered_after_ms={:.0}",
+        ms(recovered)
+    ));
+    // The recovery time objective is S (B-12).
+    assert!(recovered <= S + ANSWER, "recovered after {recovered:?}");
+    assert_eq!(w.nodes[0].ready().await.status, 200);
+    current().await;
+
+    // (e) The updater is dead and the publisher lives (number 2).
+    let cause = Instant::now();
+    w.updater.stop().await;
+    for node in 0..2 {
+        in_time(
+            "no_updater",
+            until_refused(&w, node, alice, file, cause).await,
+        );
+    }
+    everything_is_refused(&w, &o, &ids, &link).await;
+    w.updater.start();
+    current().await;
+
+    // (c) Node 1 finds a gap, and then a record that was changed. Node 0 has read both before.
+    let changes = [
+        (
+            "gap",
+            "SET sequence = sequence + 1000000",
+            "SET sequence = sequence - 1000000",
+        ),
+        (
+            "changed_record",
+            "SET envelope = set_byte(envelope, length(envelope) - 1, \
+             get_byte(envelope, length(envelope) - 1) # 1)",
+            "SET envelope = set_byte(envelope, length(envelope) - 1, \
+             get_byte(envelope, length(envelope) - 1) # 1)",
+        ),
+    ];
+    for (what, damage, repair) in changes {
+        w.nodes[1].stop_polling().await;
+        for _ in 0..3 {
+            let share = w.share(alice, file, &o.bob, "viewer").await;
+            w.unshare(alice, file, &share).await.expect(200);
+        }
+        w.settle(o.tenant).await;
+        let of_tenant = format!("FROM revocation_records WHERE tenant_id = '{}'", o.tenant);
+        let middle = w
+            .count(
+                authz.clone(),
+                &format!("SELECT max(tenant_sequence) - 1 {of_tenant}"),
+            )
+            .await;
+        let which = format!(
+            "WHERE tenant_id = '{}' AND tenant_sequence = {middle}",
+            o.tenant
+        );
+        let sql = format!("UPDATE revocation_records {damage} {which}");
+        assert_eq!(w.exec(authz.clone(), &sql).await, 1);
+        w.nodes[1].start_polling();
+        let end = Instant::now() + S * 2;
+        while Instant::now() < end {
+            let got = w.with_token(1, &alice.token, get(&format!("/resources/{file}")));
+            let got = got.await;
+            assert!(is_stale(&got), "{what}: {}", got.text());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(w.nodes[1].unready_for_revocations().await, "{what}");
+        record(&format!(
+            "stale cause={what} reason={:?}",
+            w.nodes[1].stale()
+        ));
+        // The other node has applied the record as it was.
+        w.on(0, alice, get(&format!("/resources/{file}")))
+            .await
+            .expect(200);
+        let sql = format!("UPDATE revocation_records {repair} {which}");
+        assert_eq!(w.exec(authz.clone(), &sql).await, 1);
+        current().await;
+    }
+
+    // (c) An epoch that goes back.
+    let nil = "00000000-0000-0000-0000-000000000000";
+    let set = |epoch: i32| {
+        format!(
+            "INSERT INTO authz_epochs (scope, epoch, version) VALUES ('{nil}', {epoch}, 1) \
+             ON CONFLICT (scope) DO UPDATE SET epoch = {epoch}, version = authz_epochs.version + 1"
+        )
+    };
+    w.exec(authz.clone(), &set(5)).await;
+    // Two heartbeats later every node knows it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    current().await;
+    let cause = Instant::now();
+    w.exec(authz.clone(), &set(4)).await;
+    in_time(
+        "epoch_regression",
+        until_refused(&w, 0, alice, file, cause).await,
+    );
+    w.exec(authz.clone(), &set(5)).await;
+    current().await;
+
+    // (c) A writer that has lost its claim: it can write nothing, and its last heartbeat is not
+    // accepted after one of its successor (number 3).
+    let read = "SELECT encode(envelope, 'hex') || ' ' || sequence FROM heartbeat";
+    let old = w.texts(authz.clone(), read).await.remove(0);
+    let (envelope, sequence) = old.split_once(' ').unwrap();
+    let generation = w.usurp_writer().await;
+    let both_ended = || async { fx::lock(&w.ended).len() == 2 };
+    w.until("updater and publisher stop", 10, both_ended).await;
+    let newest = "SELECT max(writer_generation) FROM heartbeat";
+    assert_eq!(w.count(authz.clone(), newest).await, generation);
+    let back = format!(
+        "UPDATE heartbeat SET envelope = decode('{envelope}', 'hex'), sequence = {sequence}, \
+         writer_generation = {}",
+        generation - 1
+    );
+    let cause = Instant::now();
+    assert_eq!(w.exec(authz.clone(), &back).await, 1);
+    for node in 0..2 {
+        in_time(
+            "old_writer",
+            until_refused(&w, node, alice, file, cause).await,
+        );
+        record(&format!(
+            "stale cause=old_writer reason={:?}",
+            w.nodes[node].stale()
+        ));
+    }
+    everything_is_refused(&w, &o, &ids, &link).await;
+    w.finish().await;
+}
+
+/// Kill the writer again and again while shares are revoked and both nodes serve requests.
+async fn take_over(what: &str, opts: Opts) {
+    let opts = Opts {
+        control: ControlSide::Real(2),
+        ..opts
+    };
+    let Some(mut w) = World::new(opts).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    let (alice, bob) = (o.alice.clone(), o.bob.clone());
+    let folder = own(&w.folder(&alice, &o.space, "shared").await);
+    w.settle(o.tenant).await;
+    for node in 0..2 {
+        until_answered(&w, node, &alice, &o.file, Instant::now()).await;
+    }
+
+    let mut gaps = Vec::new();
+    for round in 0..3 {
+        let over = AtomicBool::new(false);
+        let generation = w.kill_writer().await;
+        let killed = Instant::now();
+        let world = &w;
+        let serving = async |node: usize| {
+            while !over.load(Ordering::SeqCst) {
+                let request: Req = get(&format!("/resources/{}", o.file));
+                let got = world.with_token(node, &alice.token, request).await;
+                assert_eq!(got.status, 200, "{what}, round {round}: {}", got.text());
+                let stale = world.nodes[node].stale();
+                assert_eq!(stale, None, "{what}, round {round}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let revoking = async {
+            let sql = "SELECT max(writer_generation) FROM heartbeat";
+            let taken = || async { world.count(DomainId::Authz, sql).await > generation };
+            for _ in 0..4 {
+                // Written while there may be no writer at all.
+                let body = json!({ "subject": bob.subject(), "role": "viewer" });
+                let share = post(&format!("/resources/{folder}/shares"), body);
+                let share = share.idem(&fx::new_id());
+                let share = world.with_token(0, &alice.token, share).await;
+                if share.status == 201 {
+                    let path = format!("/resources/{folder}/shares/{}", share.id());
+                    let end = delete(&path).idem(&fx::new_id());
+                    let end = world.with_token(0, &alice.token, end).await;
+                    assert!([200, 503].contains(&end.status), "{}", end.text());
+                }
+            }
+            world.until("the other process takes over", 10, taken).await;
+            let gap = killed.elapsed();
+            world.settle(o.tenant).await;
+            over.store(true, Ordering::SeqCst);
+            gap
+        };
+        let (gap, (), ()) = tokio::join!(revoking, serving(0), serving(1));
+        gaps.push(gap);
+        w.add_control();
+        // The new one has to see the writer alive before it can replace it.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    record(&format!(
+        "takeover config={what} n={} max_ms={:.0} (kill to the first heartbeat of the next writer)",
+        gaps.len(),
+        ms(percentile(&mut gaps, 1.0))
+    ));
+
+    // Nothing is missing, nothing is there twice, and no older writer wrote after a newer one.
+    let authz = DomainId::Authz;
+    let sql = "SELECT count(*) FROM (SELECT feed_partition FROM revocation_records \
+         GROUP BY feed_partition HAVING count(*) <> max(sequence) OR min(sequence) <> 1) wrong";
+    assert_eq!(w.count(authz.clone(), sql).await, 0, "a gap in the feed");
+    let sql = "SELECT count(*) FROM revocation_partitions p WHERE next_sequence <> 1 + \
+         (SELECT count(*) FROM revocation_records r WHERE r.feed_partition = p.feed_partition)";
+    assert_eq!(
+        w.count(authz.clone(), sql).await,
+        0,
+        "a head without its record"
+    );
+    let sql = "SELECT count(*) - count(DISTINCT (event_id, kind, affected_id)) \
+         FROM revocation_records";
+    assert_eq!(
+        w.count(authz.clone(), sql).await,
+        0,
+        "a revocation was announced twice"
+    );
+    let sql = "SELECT count(*) FROM revocation_records a JOIN revocation_records b \
+         ON a.feed_partition = b.feed_partition AND a.sequence < b.sequence \
+         AND a.writer_generation > b.writer_generation";
+    assert_eq!(w.count(authz.clone(), sql).await, 0, "an old writer wrote");
+    let sql = "SELECT count(DISTINCT writer_generation) FROM revocation_records";
+    assert!(
+        w.count(authz, sql).await > 1,
+        "only one writer had anything to write"
+    );
+    w.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_makes_no_node_stale_and_loses_nothing() {
+    take_over("default", Opts::timed(2)).await;
+}
+
+/// Number 7: the shortest S, with times that `check-config` accepts for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_works_at_the_shortest_staleness() {
+    let opts = Opts {
+        staleness_ms: 1_000,
+        ..Opts::timed(2)
+    };
+    let opts = opts
+        .with(PolicyKey::HeartbeatIntervalMs, 100)
+        .with(PolicyKey::HeartbeatPublishBudgetMs, 100);
+    take_over("S=1s", opts).await;
+}

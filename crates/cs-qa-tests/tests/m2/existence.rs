@@ -1,9 +1,7 @@
 //! Contract §9.1 and §13, existence hiding (D.3-1): the answers. Their timing is measured by
 //! `existence_timing.rs`.
 
-use crate::fx::{
-    self, GUEST, Opts, World, bare, delete, get, if_match, new_id, post, put, version,
-};
+use crate::fx::{self, GUEST, Opts, World, bare, delete, get, if_match, new_id, post, put};
 use crate::scn::{Ids, every_request, org};
 use serde_json::json;
 
@@ -23,16 +21,16 @@ async fn a_hidden_resource_is_a_missing_one() {
     w.by(&o.alice, request).await.expect(200);
     let seen = o.alice.context().unwrap();
 
+    let mut trashed = 0;
     let states = ["active", "in a trashed folder", "trashed"];
     for state in states {
         match state {
             "in a trashed folder" => {
-                w.trash(&o.alice, &o.folder, 1).await.expect(200);
+                trashed = w.trash_now(&o.alice, &o.folder).await;
             }
             "trashed" => {
-                w.restore(&o.alice, &o.folder, 2).await.expect(200);
-                let sub = w.read(&o.alice, &o.sub).await.expect(200);
-                w.trash(&o.alice, &o.sub, sub.version()).await.expect(200);
+                w.restore(&o.alice, &o.folder, trashed).await.expect(200);
+                w.trash_now(&o.alice, &o.sub).await;
             }
             _ => {}
         }
@@ -126,7 +124,7 @@ async fn who_sees_a_resource_learns_what_is_wrong() {
     }
 
     // An ancestor in the trash comes before the version, and before the destination.
-    w.trash(&o.alice, &o.folder, 1).await.expect(200);
+    let trashed = w.trash_now(&o.alice, &o.folder).await;
     for (what, request) in everything(77) {
         let got = w.by(&o.alice, request).await;
         assert_eq!(
@@ -142,10 +140,10 @@ async fn who_sees_a_resource_learns_what_is_wrong() {
     listed.refused(409, "resource_trashed", "");
     // For someone without view it is still not there.
     w.read(&guest, &o.sub).await.not_found();
-    w.restore(&o.alice, &o.folder, 2).await.expect(200);
+    w.restore(&o.alice, &o.folder, trashed).await.expect(200);
 
     // The version comes before the state and before the destination.
-    let current = version(&w.read(&o.alice, &o.sub).await.expect(200).body);
+    let current = w.current(&o.alice, &o.sub).await;
     let into_itself = w.move_to(&o.alice, &o.sub, 77, &o.sub).await;
     into_itself.refused(412, "precondition_failed", "");
     let active = w.restore(&o.alice, &o.sub, 77).await;

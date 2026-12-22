@@ -439,6 +439,7 @@ impl Default for Opts {
             policy: vec![
                 (PolicyKey::ProjectionWaitBudgetMs, 10_000),
                 (PolicyKey::WriteDeadlineMs, 15_000),
+                (PolicyKey::ProjectionLagBoundMs, 29_000),
             ],
             bucketing: None,
         }
@@ -536,8 +537,8 @@ pub struct World {
     /// Why parts of the control side ended.
     pub ended: Arc<Mutex<Vec<String>>>,
     tasks: Vec<JoinHandle<()>>,
-    /// The processes of [`ControlSide::Real`].
-    controls: Vec<JoinHandle<()>>,
+    /// The processes of [`ControlSide::Real`] and their node IDs.
+    controls: Vec<(Uuid, JoinHandle<()>)>,
     log_start: usize,
 }
 
@@ -729,7 +730,8 @@ impl Builder<'_> {
         })
     }
 
-    fn control(&self, executor: &Arc<SagaExecutor>) -> JoinHandle<()> {
+    fn control(&self, executor: &Arc<SagaExecutor>) -> (Uuid, JoinHandle<()>) {
+        let node_id = new_v7().unwrap();
         let reconciler = Reconciler::new(executor.clone());
         let while_active: WhileActive = Arc::new(move || {
             let reconciler = reconciler.clone();
@@ -741,7 +743,7 @@ impl Builder<'_> {
         ];
         let control = Control {
             cluster_id: self.cluster,
-            node_id: new_v7().unwrap(),
+            node_id,
             timing: Timing::from_policy(self.policy),
             authz: self.pools.authz.clone(),
             sources: sources.to_vec(),
@@ -751,7 +753,8 @@ impl Builder<'_> {
             while_active,
             allow_broad_source_user: true,
         };
-        tokio::spawn(async move { control.run(std::future::pending()).await })
+        let running = tokio::spawn(async move { control.run(std::future::pending()).await });
+        (node_id, running)
     }
 }
 
@@ -983,7 +986,7 @@ impl World {
     /// Stop everything, give the databases back, and look for secrets in the log.
     pub async fn finish(mut self) {
         let mut tasks = std::mem::take(&mut self.tasks);
-        tasks.append(&mut self.controls);
+        tasks.extend(self.controls.drain(..).map(|(_, task)| task));
         for node in &self.nodes {
             tasks.extend(lock(&node.polling).take());
         }
@@ -1011,28 +1014,43 @@ impl World {
 
     // ------------------------------------------------------------------ databases
 
-    fn db(&self, domain: DomainId) -> &TestDb {
-        let index = DOMAINS.iter().position(|one| *one == domain);
-        &self.dbs[index.expect("a domain of this world")]
+    fn pool(&self, domain: DomainId) -> &DomainPool {
+        match domain {
+            DomainId::Identity => &self.pools.identity,
+            DomainId::Resources => &self.pools.resources,
+            DomainId::Authz => &self.pools.authz,
+            _ => &self.pools.operations,
+        }
     }
 
-    pub async fn exec(&self, domain: DomainId, sql: &str) {
-        self.db(domain).exec(sql).await;
+    /// One statement. Returns the number of rows it changed.
+    pub async fn exec(&self, domain: DomainId, sql: &str) -> u64 {
+        let statement = sql.to_owned();
+        let done = self.pool(domain).transaction(move |tx| {
+            let statement = sqlx::query(sqlx::AssertSqlSafe(statement.clone()));
+            Box::pin(async move { Ok(statement.execute(tx.conn()).await?.rows_affected()) })
+        });
+        done.await.unwrap_or_else(|error| panic!("{sql}: {error}"))
     }
 
     /// One `bigint`.
     pub async fn count(&self, domain: DomainId, sql: &str) -> i64 {
-        self.db(domain).scalar_i64(sql).await
+        let query = sql.to_owned();
+        let read = self.pool(domain).transaction(move |tx| {
+            let query = sqlx::query_scalar(sqlx::AssertSqlSafe(query.clone()));
+            Box::pin(async move { Ok(query.fetch_one(tx.conn()).await?) })
+        });
+        read.await.unwrap_or_else(|error| panic!("{sql}: {error}"))
     }
 
     /// The first column, a text, of every row.
     pub async fn texts(&self, domain: DomainId, sql: &str) -> Vec<String> {
-        let mut connection = self.db(domain).connect().await;
-        let found = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.to_owned()))
-            .fetch_all(&mut connection)
-            .await;
-        let _ = sqlx::Connection::close(connection).await;
-        found.unwrap_or_else(|error| panic!("{sql}: {error}"))
+        let query = sql.to_owned();
+        let read = self.pool(domain).transaction(move |tx| {
+            let query = sqlx::query_scalar(sqlx::AssertSqlSafe(query.clone()));
+            Box::pin(async move { Ok(query.fetch_all(tx.conn()).await?) })
+        });
+        read.await.unwrap_or_else(|error| panic!("{sql}: {error}"))
     }
 
     /// Wait until `done`, at most `seconds`.
@@ -1284,11 +1302,33 @@ impl World {
         writer.generation
     }
 
-    /// Kill one process of [`ControlSide::Real`].
-    pub async fn kill_control(&mut self, index: usize) {
-        let control = self.controls.remove(index);
+    /// One more process of [`ControlSide::Real`].
+    pub fn add_control(&mut self) {
+        let builder = Builder {
+            pools: &self.pools,
+            kms: self.kms.clone(),
+            policy: &self.policy,
+            bucketing: self.bucketing,
+            cluster: self.cluster,
+            crash: &self.crash,
+        };
+        let control = builder.control(&self.executor);
+        self.controls.push(control);
+    }
+
+    /// Kill the process of [`ControlSide::Real`] that is the writer. Returns its generation.
+    pub async fn kill_writer(&mut self) -> i64 {
+        let sql = "SELECT writer_node_id::text || ' ' || writer_generation FROM revocation_writer";
+        let writer = self.texts(DomainId::Authz, sql).await.remove(0);
+        let (node, generation) = writer.split_once(' ').unwrap();
+        let mut controls = self.controls.iter();
+        let index = controls.position(|(id, _)| id.to_string() == node);
+        let (_, control) = self
+            .controls
+            .remove(index.expect("a process of this world"));
         control.abort();
         let _ = control.await;
+        generation.parse().unwrap()
     }
 }
 
@@ -1469,6 +1509,17 @@ impl World {
     pub async fn trash(&self, user: &U, id: &str, version: i64) -> R {
         let request = bare("POST", &format!("/resources/{id}/trash"));
         self.by(user, if_match(request, version)).await
+    }
+
+    /// The version of a resource that is not in the trash.
+    pub async fn current(&self, user: &U, id: &str) -> i64 {
+        self.read(user, id).await.expect(200).version()
+    }
+
+    /// Trash the current version. Returns the new one.
+    pub async fn trash_now(&self, user: &U, id: &str) -> i64 {
+        let version = self.current(user, id).await;
+        self.trash(user, id, version).await.expect(200).version()
     }
 
     pub async fn restore(&self, user: &U, id: &str, version: i64) -> R {

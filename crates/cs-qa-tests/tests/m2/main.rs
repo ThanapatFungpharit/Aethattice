@@ -32,7 +32,9 @@ mod existence_probes;
 
 mod fixture;
 mod fx;
+mod revocation;
 mod scn;
+mod stale;
 
 mod cross_tenant;
 mod existence;
