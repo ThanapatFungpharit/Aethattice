@@ -1,7 +1,7 @@
 # M2 gate: test plan
 
 Maps every point of the M2 contract §13 and every number of §13.1 to the tests that cover it.
-Contract: `docs/contracts/M2-resources-authz.md` rev 25.
+Contract: `docs/contracts/M2-resources-authz.md` rev 26.
 
 **Status, 2026-12-23:** the suite compiles, clippy is clean, and every test that is not ignored has run at least once on the dev host in a debug build (§6). The timing and load runs (§5, 2 to 4) have not been made. Nothing here is evidence for the gate until the runs of §5 are recorded in `docs/qa/M2-gate.md`.
 
@@ -124,9 +124,15 @@ Passed: all but these three. The TL ruled on each in rev 24, and the tests follo
 
 `stale::a_takeover_makes_no_node_stale_and_loses_nothing` (S = 2 s) passed three times and failed once, next to another test.
 
+### Rev 26 (`m2/slice-8` at 8748845), the whole functional suite
+
+Dev host, debug build, 2 test threads, load average 5 to 9. Each of the 52 tests ran on this revision, in two commands (`rules::`, `stale::` and `existence::who_sees` first): **51 passed, 1 failed**. The three tests above passed. Load and timing tests were not run.
+
+`rules::a_slice_that_keeps_failing_is_left_out` failed twice: `relation "reconciler_state" does not exist`. The migrations `0103_reconcilers` (authz) and `0103_expiry_indexes` (resources) are files that no `migrations()` names, so no database gets them. With the table created by hand (diagnosis only, not in the suite) the test passed.
+
 ## 7. Rules of rev 23, and the challenge to GATE-F2
 
-Written on 2026-12-23, compiled, **not run yet**.
+Written on 2026-12-23. Results: §6, rev 26.
 
 | Rule (§15.11) | QA test |
 |---|---|
