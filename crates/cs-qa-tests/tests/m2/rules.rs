@@ -606,10 +606,14 @@ async fn a_policy_change_that_happened_is_never_refused() {
         };
         let change = patch("/admin/policy", json!({ "external_sharing": value }));
         let change = if_match(change, before.version()).idem(&new_id());
-        let changing = w.with_token(0, &o.admin.token, change.clone());
-        // The role goes away earlier or later during the change.
+        // The role goes away before, during or after the change.
+        let wait = |steps: u64| tokio::time::sleep(Duration::from_millis(steps * 15));
+        let changing = async {
+            wait(6_u64.saturating_sub(round)).await;
+            w.with_token(0, &o.admin.token, change.clone()).await
+        };
         let ending = async {
-            tokio::time::sleep(Duration::from_millis(round * 8)).await;
+            wait(round.saturating_sub(6)).await;
             w.by(&second, delete(&role)).await.expect(200);
         };
         let (answer, ()) = tokio::join!(changing, ending);
