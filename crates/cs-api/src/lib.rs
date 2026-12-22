@@ -117,6 +117,17 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Give a problem that has the field error `code` the token of the state it depends on (App. D.1).
+/// The problem must not have been rendered yet.
+pub fn attach_consistency_token(response: &mut Response, code: &str, token: &str) {
+    let pending = response.extensions_mut().get_mut::<PendingProblem>();
+    if let Some(error) = pending.and_then(|pending| Arc::get_mut(&mut pending.0))
+        && error.field_errors().iter().any(|field| field.code == code)
+    {
+        error.set_consistency_token(token);
+    }
+}
+
 /// Render a problem response (also usable outside the middleware, e.g. by tests or adapters).
 pub fn problem_response(
     err: &CsError,
