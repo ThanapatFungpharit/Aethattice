@@ -426,6 +426,67 @@ async fn mass_revocation_beside_another_tenant() {
     w.finish().await;
 }
 
+/// §2.5 (rev 25): a stuck tenant is refused alone. Many clients ask for it once a second and wait
+/// for its first sample to be applied; another tenant on the same node must not notice. The same
+/// clients ask before that, while nothing is stuck, so a host that is too slow shows itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "load measurement; command in the module documentation"]
+async fn waiting_for_a_stuck_tenant_beside_another_one() {
+    let Some(w) = World::new(Opts::timed(1)).await else {
+        return;
+    };
+    let (a, b) = (scn::org(&w).await, scn::org(&w).await);
+    let share = w.share(&a.alice, &a.file, &a.bob, "viewer").await;
+    w.settle(a.tenant).await;
+    w.settle(b.tenant).await;
+    let clients = from_env("CS_QA_WAITING", 200);
+    let lasts = Duration::from_secs(15);
+    let ask = async |token: &str, id: &str, every: Duration| {
+        let end = Instant::now() + lasts;
+        let mut answers = Vec::new();
+        while Instant::now() < end {
+            let asked = Instant::now();
+            let got = w.with_token(0, token, get(&format!("/resources/{id}")));
+            let status = got.await.status;
+            answers.push((status, asked.elapsed()));
+            tokio::time::sleep(every.saturating_sub(asked.elapsed())).await;
+        }
+        answers
+    };
+    let run = async |what: &str| {
+        let crowd = (0..clients).map(|_| ask(&a.bob.token, &a.file, Duration::from_secs(1)));
+        let neighbour = ask(&b.alice.token, &b.file, Duration::from_millis(50));
+        let (crowd, neighbour) = tokio::join!(join_all(crowd), neighbour);
+        let crowd: Vec<_> = crowd.into_iter().flatten().collect();
+        for (who, answers) in [("crowd", &crowd), ("neighbour", &neighbour)] {
+            let mut times: Vec<_> = answers.iter().map(|answer| answer.1).collect();
+            let ok = answers.iter().filter(|answer| answer.0 == 200).count();
+            report(
+                &format!("{what} clients={clients} {who} ok={ok}"),
+                &mut times,
+            );
+        }
+        (crowd, neighbour)
+    };
+    let refused = |answers: &[(u16, Duration)]| answers.iter().filter(|a| a.0 != 200).count();
+
+    let (crowd, neighbour) = run("nothing_stuck").await;
+    assert_eq!(
+        (refused(&crowd), refused(&neighbour)),
+        (0, 0),
+        "the host is too slow for this measurement"
+    );
+    crate::stale::stick_a_revocation(&w, &a, &share).await;
+    // Until the node has forgotten the tenant.
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    let (crowd, neighbour) = run("stuck").await;
+    let node = w.nodes[0].stale();
+    w.finish().await;
+    assert_eq!(refused(&crowd), crowd.len(), "a stuck tenant was served");
+    assert_eq!(refused(&neighbour), 0, "the other tenant was refused");
+    assert_eq!(node, None, "the whole node is stale");
+}
+
 /// The latencies of App. H.2 that M2 has, on this host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "load measurement; command in the module documentation"]

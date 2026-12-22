@@ -275,7 +275,24 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
     assert!(answered.is_empty(), "a stale node answered: {answered:#?}");
 }
 
-/// §2.5: "zero stale allows beyond S", also for a tenant that nobody used for a while. One source
+/// Alice takes `share` back, and the updater cannot apply that: the event has a version it does not
+/// know, so only its source partition stands still (§2.1). Returns when it was taken back.
+pub async fn stick_a_revocation(w: &World, o: &Org, share: &str) -> Instant {
+    w.updater.stop().await;
+    w.unshare(&o.alice, &o.file, share).await.expect(200);
+    let revoked = Instant::now();
+    let unknown = format!(
+        "UPDATE outbox SET event_version = 99 WHERE tenant_id = '{0}' AND partition_key = '{1}' \
+         AND sequence = (SELECT max(sequence) FROM outbox \
+         WHERE tenant_id = '{0}' AND partition_key = '{1}')",
+        o.tenant, o.file
+    );
+    assert_eq!(w.exec(DomainId::Resources, &unknown).await, 1);
+    w.updater.start();
+    revoked
+}
+
+/// §2.5 (rev 25): "zero stale allows beyond S", also for a tenant that nobody used for a while. One source
 /// partition of the tenant stands still, because of an event that the updater does not know, and
 /// the updater itself lives. The revocation in it is older than S when the first request comes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -295,39 +312,37 @@ async fn an_idle_tenant_is_not_served_from_before_a_stuck_revocation() {
     read().await.expect(200);
 
     // L_p is 5 s here, so the node does not notice that the updater stands still for a moment.
-    w.updater.stop().await;
-    w.unshare(&o.alice, &o.file, &share).await.expect(200);
-    let revoked = Instant::now();
-    let unknown = format!(
-        "UPDATE outbox SET event_version = 99 WHERE tenant_id = '{0}' AND partition_key = '{1}' \
-         AND sequence = (SELECT max(sequence) FROM outbox \
-         WHERE tenant_id = '{0}' AND partition_key = '{1}')",
-        o.tenant, o.file
-    );
-    assert_eq!(w.exec(DomainId::Resources, &unknown).await, 1);
-    w.updater.start();
+    let revoked = stick_a_revocation(&w, &o, &share).await;
     // Longer than S, and longer than a tenant without requests is sampled (10 s).
     tokio::time::sleep(old + Duration::from_secs(3)).await;
     assert_eq!(w.nodes[0].stale(), None, "the updater lives");
-    let mut allowed = Vec::new();
+    let lag_bound = u64::try_from(w.policy.get(PolicyKey::ProjectionLagBoundMs)).unwrap();
+    let lag_bound = Duration::from_millis(lag_bound);
+    let (mut allowed, mut longest) = (Vec::new(), Duration::ZERO);
     let end = Instant::now() + old;
     while Instant::now() < end {
+        let asked = Instant::now();
         let got = read().await;
+        longest = longest.max(asked.elapsed());
         if got.status == 200 {
             allowed.push(revoked.elapsed());
         } else {
-            assert!([404, 503].contains(&got.status), "{}", got.text());
+            assert!(is_stale(&got), "{}", got.text());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     record(&format!(
-        "idle tenant, stuck revocation: allowed n={} from_ms={:.0} to_ms={:.0} after it, S=10000",
+        "idle tenant, stuck revocation: allowed n={} from_ms={:.0} to_ms={:.0} after it, S=10000, \
+         longest answer_ms={:.0}",
         allowed.len(),
         allowed.first().map_or(0.0, |at| ms(*at)),
-        allowed.last().map_or(0.0, |at| ms(*at))
+        allowed.last().map_or(0.0, |at| ms(*at)),
+        ms(longest)
     ));
     w.finish().await;
     assert!(allowed.is_empty(), "allowed after S: {allowed:?}");
+    // "The request waits for that at most L_p, then it is `unavailable`."
+    assert!(longest <= lag_bound + ANSWER, "answered after {longest:?}");
 }
 
 /// Rev 22: disabling a user returns a consistency token. A read that carries it never sees the

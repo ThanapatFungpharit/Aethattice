@@ -1,7 +1,7 @@
 # M2 gate: test plan
 
 Maps every point of the M2 contract §13 and every number of §13.1 to the tests that cover it.
-Contract: `docs/contracts/M2-resources-authz.md` rev 24.
+Contract: `docs/contracts/M2-resources-authz.md` rev 25.
 
 **Status, 2026-12-23:** the suite compiles, clippy is clean, and every test that is not ignored has run at least once on the dev host in a debug build (§6). The timing and load runs (§5, 2 to 4) have not been made. Nothing here is evidence for the gate until the runs of §5 are recorded in `docs/qa/M2-gate.md`.
 
@@ -140,6 +140,7 @@ Written on 2026-12-23, compiled, **not run yet**.
 | the last administrator | `rules::the_last_administrator_is_a_user` |
 | S68-F9 a slice that keeps failing | `rules::a_slice_that_keeps_failing_is_left_out` (takes more than a minute) |
 | S68-F10 keys of members on one link | `rules::members_on_one_link_have_their_own_keys`. Their rate limits are not tested |
-| GATE-F2, revocations of an idle tenant | `stale::an_idle_tenant_is_not_served_from_before_a_stuck_revocation` |
+| GATE-N1 (rev 25), revocations of an idle tenant | `stale::an_idle_tenant_is_not_served_from_before_a_stuck_revocation`; also that a request is answered within L_p. `load::waiting_for_a_stuck_tenant_beside_another_one` (load run): 200 waiting clients do not harm another tenant |
+| GATE-N2 (rev 25), the position of the expiry pass | `rules::stuck_shares_do_not_keep_others_from_ending` |
 
 S68-F8 and the referrer part of S68-F11 are rules of the shell and not covered here.
