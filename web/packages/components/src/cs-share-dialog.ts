@@ -80,7 +80,7 @@ const isPast = (at: string): boolean => Date.parse(at) <= Date.now();
 
 /**
  * Share dialog (contract M2 §5, §8.4, §10; 6.5-1, 6.5-5): one dialog for every resource type.
- * - What the caller may do comes from the resource's capabilities: without `share` the lists are read-only, only an
+ * - What the caller may do comes from the resource's capabilities: without `share` the list of people is read-only and links are not shown, only an
  *   owner may give, change or remove the Owner role, and inheritance needs `manage_inheritance`.
  * - People with access: each share with its role (change in place) and Remove.
  * - Add people (cs-people-picker) with a role, an optional message and an optional end date.
@@ -321,7 +321,9 @@ export class CsShareDialog extends LitElement {
     this.abort = ctl;
     this.loadProblem = undefined;
     try {
-      const [resource, shares, links] = await Promise.all([source.getResource(ctl.signal), source.listShares(ctl.signal), source.listLinks(ctl.signal)]);
+      const resource = await source.getResource(ctl.signal);
+      // The links of a resource are listed only for those who may share it (§8.4).
+      const [shares, links] = await Promise.all([source.listShares(ctl.signal), can(resource, "share") ? source.listLinks(ctl.signal) : []]);
       if (ctl.signal.aborted) return;
       this.resource = resource;
       this.shares = shares;
@@ -386,7 +388,7 @@ export class CsShareDialog extends LitElement {
         : nothing}
       ${resource && shares && links
         ? html`${this.renderInheritance(resource)} ${can(resource, "share") ? this.renderAdd(resource) : nothing} ${this.renderShares(resource, shares)}
-          ${this.renderLinks(resource, links)}`
+          ${can(resource, "share") ? this.renderLinks(links) : nothing}`
         : this.loadProblem
           ? nothing
           : html`<cs-spinner label=${t("share.loading")}></cs-spinner>`}
@@ -583,17 +585,16 @@ export class CsShareDialog extends LitElement {
 
   // ---- links (6.5-3) ----
 
-  private renderLinks(resource: Resource, links: readonly LinkShare[]): TemplateResult {
-    const editable = can(resource, "share");
+  private renderLinks(links: readonly LinkShare[]): TemplateResult {
     return html`<section aria-labelledby="links-h">
       <h3 id="links-h">${t("share.links_heading")}</h3>
       ${this.renderCreated()} ${this.renderFailure(...links.map((l) => l.id))}
       ${links.length === 0
         ? html`<p class="muted no-links">${t("share.no_links")}</p>`
         : html`<ul class="rows">
-            ${links.map((l) => this.renderLink(l, editable))}
+            ${links.map((l) => this.renderLink(l))}
           </ul>`}
-      ${editable ? this.renderLinkForm() : nothing}
+      ${this.renderLinkForm()}
     </section>`;
   }
 
@@ -607,17 +608,15 @@ export class CsShareDialog extends LitElement {
     ].join(" · ");
   }
 
-  private renderLink(l: LinkShare, editable: boolean): TemplateResult {
+  private renderLink(l: LinkShare): TemplateResult {
     const summary = this.linkSummary(l);
     return html`<li class="row link" data-link=${l.id}>
       <span class="who"><span>${t("share.link_label")}</span><span class="meta">${summary}</span></span>
-      ${editable
-        ? html`<cs-button variant="ghost" class="revoke-link" ?busy=${this.busy === l.id} label=${t("share.revoke_link_named", { summary })}
-            @click=${() => void this.change(l.id, async (source) => {
-              await source.revokeLink(l.id);
-              return t("share.link_revoked");
-            })}>${t("share.revoke_link")}</cs-button>`
-        : nothing}
+      <cs-button variant="ghost" class="revoke-link" ?busy=${this.busy === l.id} label=${t("share.revoke_link_named", { summary })}
+        @click=${() => void this.change(l.id, async (source) => {
+          await source.revokeLink(l.id);
+          return t("share.link_revoked");
+        })}>${t("share.revoke_link")}</cs-button>
     </li>`;
   }
 

@@ -19,7 +19,7 @@ export interface TrashEntryDetail {
 /**
  * The caller's trash (contract M2 §7.3, §8.3): what they trashed and can still restore, paged with opaque cursors,
  * with "Restore" and "Restore to…" per row.
- * - "Restore to…" fires `cs-restore-to` (the host picks a folder, e.g. with cs-resource-picker, then calls
+ * - "Restore to…" (not for a space, which has no folder) fires `cs-restore-to` (the host picks a folder, e.g. with cs-resource-picker, then calls
  *   {@link restoreTo}). It is offered again when the original folder is in the trash as well.
  * - Results are announced in a polite live region; failures show the error banner with a reload, because an entry
  *   may have changed since it was listed (`precondition_failed`).
@@ -210,7 +210,7 @@ export class CsTrashView extends LitElement {
   private renderProblem(problem: Problem): TemplateResult {
     const { failed } = this;
     // The folder it came from is in the trash as well (or gone): another place is the way out.
-    const elsewhere = failed !== undefined && (problem.code === "resource_trashed" || problem.code === "conflict");
+    const elsewhere = failed !== undefined && failed.parent_id !== null && (problem.code === "resource_trashed" || problem.code === "conflict");
     return html`<cs-error-banner .problem=${problem}></cs-error-banner>
       <div class="actions after-problem">
         ${elsewhere
@@ -257,10 +257,12 @@ export class CsTrashView extends LitElement {
         <div class="actions">
           <cs-button variant="secondary" class="restore" label=${t("trash.restore_named", { name: e.name })} ?busy=${busy} ?disabled=${disabled}
             @click=${() => void this.runRestore(e, undefined)}>${t("trash.restore")}</cs-button>
-          <cs-button variant="ghost" class="restore-to" label=${t("trash.restore_to_named", { name: e.name })} ?disabled=${disabled}
+          ${e.parent_id === null
+            ? nothing
+            : html`<cs-button variant="ghost" class="restore-to" label=${t("trash.restore_to_named", { name: e.name })} ?disabled=${disabled}
             @click=${() => {
               this.emitRestoreTo(e);
-            }}>${t("trash.restore_to")}</cs-button>
+            }}>${t("trash.restore_to")}</cs-button>`}
         </div>
       </td>
     </tr>`;

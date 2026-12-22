@@ -144,6 +144,18 @@ describe("AdminClient (§8.6)", () => {
     expect(calls[0]?.headers.get("If-Match")).toBe('"7"');
   });
 
+  it("names users by ID, also disabled ones, and groups from the list; whoever is gone is left out", async () => {
+    const { opts } = setup((c) =>
+      c.path === "/api/v2/admin/groups"
+        ? json({ items: [{ id: "g1", name: "Staff" }], next_cursor: null })
+        : c.path.endsWith("/gone")
+          ? problem("not_found", 404)
+          : json({ ...USER, id: c.path.split("/").pop(), state: "disabled" }),
+    );
+    const subjects = [...["u1", "u2", "gone"].map((id) => ({ kind: "user" as const, id })), { kind: "group" as const, id: "g1" }];
+    expect([...(await new AdminClient(opts).describe(subjects)).keys()].sort()).toEqual(["g1", "u1", "u2"]);
+  });
+
   describe("access", () => {
     const role = (r: string, kind: string, id: string): object => ({ role: r, subject: { kind, id } });
     const access = (roles: object[], members: Record<string, object[]> = {}) => {

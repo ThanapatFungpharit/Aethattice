@@ -292,11 +292,15 @@ describe("cs-share-dialog", () => {
     expect(row?.querySelector("cs-button.remove")?.getAttribute("label")).toBe("Remove access for Ann Lee");
   });
 
-  it("is read-only without `share`", async () => {
-    const el = await mountDialog(fakeSource({ capabilities: ["view", "view_shares"], links: [link({ id: "l1" })] }));
+  it("is read-only without `share`, and does not ask for the links", async () => {
+    const src = fakeSource({ capabilities: ["view", "view_shares"], links: [link({ id: "l1" })] });
+    src.listLinks.mockRejectedValue(apiError("permission_denied", 403));
+    const el = await mountDialog(src);
     expect(sr(el).querySelectorAll("li.share")).toHaveLength(4);
     expect(sr(el).querySelectorAll("select, input, textarea, cs-people-picker, .remove, .revoke-link, .create-link")).toHaveLength(0);
-    expect(sr(el).querySelector("li.link .meta")?.textContent).toBe("Viewer · People in your organization");
+    // Listing links needs `share` (§8.4).
+    expect(src.listLinks).not.toHaveBeenCalled();
+    expect(sr(el).querySelector("#links-h")).toBeNull();
     expect(sr(el).querySelector(".inherit-state")?.getAttribute("data-inherit")).toBe("on");
   });
 

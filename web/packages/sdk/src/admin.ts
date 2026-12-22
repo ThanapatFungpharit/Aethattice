@@ -135,6 +135,11 @@ function decodeContextOnly(v: unknown): { consistency_token?: string } {
   return v === undefined ? {} : optToken(record(v, "answer"));
 }
 
+/** Pages of 1,000 groups read when looking for names by ID. */
+const GROUP_PAGES = 5;
+/** Users read at the same time. */
+const USER_READS = 4;
+
 /** Requests spent on finding out through which groups the caller is an administrator. */
 const ACCESS_REQUESTS = 50;
 
@@ -224,6 +229,39 @@ export class AdminClient {
 
   updatePolicy(change: Partial<Omit<TenantPolicy, "version">>, version: number, opts: WriteOptions = {}): Promise<TenantPolicy> {
     return this.caller.call(ADMIN_ROUTES.adminUpdatePolicy, { body: change, version, decode: decodeTenantPolicy, ...callOpts(opts) });
+  }
+
+  // -- names --
+
+  /**
+   * The names of subjects, by ID, disabled users included. Users have a lookup by ID, groups have none, so groups are
+   * read from the start, at most 5,000 of them; whoever is not found is missing from the result.
+   */
+  async describe(subjects: readonly Subject[], signal?: AbortSignal): Promise<Map<string, AdminUser | DirectoryGroup>> {
+    const found = new Map<string, AdminUser | DirectoryGroup>();
+    const opts = signal !== undefined ? { signal } : {};
+    const users = [...new Set(subjects.filter((s) => s.kind === "user").map((s) => s.id))];
+    const readUsers = async (): Promise<void> => {
+      for (let id = users.pop(); id !== undefined; id = users.pop()) {
+        try {
+          found.set(id, await this.getUser(id, opts));
+        } catch (e) {
+          if (!isApiError(e) || e.problem.code !== "not_found") throw e;
+        }
+      }
+    };
+    const readGroups = async (): Promise<void> => {
+      const missing = new Set(subjects.filter((s) => s.kind === "group").map((s) => s.id));
+      let cursor: string | undefined;
+      for (let n = 0; n < GROUP_PAGES && missing.size > 0; n++) {
+        const page = await this.listGroups({ pageSize: MAX_PAGE_SIZE, ...(cursor !== undefined && { cursor }), ...opts });
+        for (const g of page.items) if (missing.delete(g.id)) found.set(g.id, g);
+        if (page.next_cursor === null) return;
+        cursor = page.next_cursor;
+      }
+    };
+    await Promise.all([readGroups(), ...Array.from({ length: USER_READS }, readUsers)]);
+    return found;
   }
 
   // -- access --
