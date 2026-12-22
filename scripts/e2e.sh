@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M1 end-to-end suite: the real web SDK (@cs/sdk + opaque-wasm) against a real `cs serve --dev`.
+# End-to-end suite (M1 identity, M2 workspace): the real web SDK (@cs/sdk + opaque-wasm) against a real `cs serve --dev`.
 # Usage: scripts/e2e.sh            (called by scripts/ci.sh --with-db)
 #
 # Needs the dev YugabyteDB (localhost:5433) and Valkey (localhost:6379) of dev/docker-compose.yml; it never
@@ -100,11 +100,20 @@ echo "== e2e: migrate, tenant, setup link"
 "$CS" check-config --config "$cfg" --dev >/dev/null
 "$CS" migrate --config "$cfg" >/dev/null
 suffix=$(node -e 'console.log(require("crypto").randomBytes(4).toString("hex"))')
-TENANT=$("$CS" admin --config "$cfg" tenant create --name "e2e-$suffix" | sed -n 's/^tenant_id=//p')
-LOGIN="e2e-$suffix@example.test"
-USER=$("$CS" admin --config "$cfg" user create --tenant "$TENANT" --login "$LOGIN" | sed -n 's/^user_id=//p')
-LINK=$("$CS" admin --config "$cfg" setup-link --tenant "$TENANT" --user "$USER" | sed -n 's/^[a-z_]*token=//p')
-[[ -n "$TENANT" && -n "$USER" && -n "$LINK" ]] || { echo "e2e: cs admin output not understood" >&2; exit 1; }
+# One tenant per test file: prints the login and the setup link of its first administrator.
+new_tenant() {
+  local tenant login user link
+  tenant=$("$CS" admin --config "$cfg" tenant create --name "e2e-$1-$suffix" | sed -n 's/^tenant_id=//p')
+  login="e2e-$1-$suffix@example.test"
+  user=$("$CS" admin --config "$cfg" user create --tenant "$tenant" --login "$login" | sed -n 's/^user_id=//p')
+  link=$("$CS" admin --config "$cfg" setup-link --tenant "$tenant" --user "$user" | sed -n 's/^[a-z_]*token=//p')
+  [[ -n "$tenant" && -n "$user" && -n "$link" ]] || { echo "e2e: cs admin output not understood" >&2; return 1; }
+  echo "$tenant $login $link"
+}
+identity=$(new_tenant identity)
+workspace=$(new_tenant workspace)
+read -r TENANT LOGIN LINK <<<"$identity"
+read -r WS_TENANT WS_LOGIN WS_LINK <<<"$workspace"
 
 echo "== e2e: cs serve --dev on 127.0.0.1:$PORT"
 "$CS" serve --config "$cfg" --dev >"$run/serve.log" 2>&1 &
@@ -120,7 +129,8 @@ curl -fsS "http://127.0.0.1:$PORT/readyz" >/dev/null || { echo "e2e: cs serve no
 echo "== e2e: vitest (web/e2e)"
 status=0
 (cd web && CS_E2E_UPSTREAM="http://127.0.0.1:$PORT" CS_E2E_DOMAIN="$DOMAIN" CS_E2E_TENANT="$TENANT" \
-  CS_E2E_LOGIN="$LOGIN" CS_E2E_SETUP_LINK="$LINK" npm run --silent test:e2e) || status=$?
+  CS_E2E_LOGIN="$LOGIN" CS_E2E_SETUP_LINK="$LINK" \
+  CS_E2E_WS_TENANT="$WS_TENANT" CS_E2E_WS_LOGIN="$WS_LOGIN" CS_E2E_WS_SETUP_LINK="$WS_LINK" npm run --silent test:e2e) || status=$?
 if [[ $status -ne 0 ]]; then
   echo "e2e: FAILED; server log tail ($run/serve.log):"
   grep -v "DEV-ONLY SECRET" "$run/serve.log" | tail -40

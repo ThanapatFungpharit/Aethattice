@@ -61,6 +61,10 @@ export const E2E = {
   get login(): string {
     return env("CS_E2E_LOGIN");
   },
+  /** The workspace tests' own tenant and its first administrator. */
+  get workspace(): { tenant: string; login: string; setupLink: string } {
+    return { tenant: env("CS_E2E_WS_TENANT"), login: env("CS_E2E_WS_LOGIN"), setupLink: env("CS_E2E_WS_SETUP_LINK") };
+  },
 };
 
 let engine: OpaqueEngine | undefined;
