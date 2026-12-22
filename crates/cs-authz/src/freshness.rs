@@ -319,6 +319,8 @@ struct Tenant {
     used_at: Instant,
     sampled_at: Instant,
     trail: Trail<ConsistencyVector>,
+    /// The heads of the first sample, until they are applied: nobody knows how old they are.
+    unproven: Option<ConsistencyVector>,
     epoch: i64,
     /// Another one after every lapse, and never one that was used before.
     era: u64,
@@ -345,15 +347,22 @@ impl Tenants {
         }
     }
 
-    /// Note a request of the tenant. False when it has to be sampled first.
+    /// Note a request of the tenant. False when it has to be sampled first: it is not known, or what
+    /// its first sample found is not applied yet.
     pub fn touch(&mut self, tenant: Uuid, now: Instant) -> bool {
         match self.tenants.get_mut(&tenant) {
             Some(known) => {
                 known.used_at = now;
-                true
+                known.unproven.is_none()
             }
             None => false,
         }
+    }
+
+    /// Whether another request has just sampled the tenant.
+    pub fn sampled_within(&self, tenant: Uuid, age: Duration, now: Instant) -> bool {
+        let known = self.tenants.get(&tenant);
+        known.is_some_and(|known| now.saturating_duration_since(known.sampled_at) < age)
     }
 
     /// Take a sample: `heads` were requested at `at`; `applied` and the tenant's `epoch` were read
@@ -374,6 +383,7 @@ impl Tenants {
             used_at: at,
             sampled_at: at,
             trail: Trail::new(),
+            unproven: Some(heads.clone()),
             epoch,
             era: self.last_era,
         });
@@ -382,6 +392,7 @@ impl Tenants {
         }
         known.epoch = epoch;
         known.sampled_at = known.sampled_at.max(at);
+        known.unproven.take_if(|heads| applied.dominates(heads));
         known.trail.observe(at, heads);
         known.trail.settle(|heads| applied.dominates(heads));
     }
@@ -394,7 +405,8 @@ impl Tenants {
 
     pub fn stale(&self, tenant: Uuid, now: Instant) -> bool {
         self.tenants.get(&tenant).is_none_or(|known| {
-            now.saturating_duration_since(known.sampled_at) > self.sample_age
+            known.unproven.is_some()
+                || now.saturating_duration_since(known.sampled_at) > self.sample_age
                 || known.trail.older_than(self.lag_bound, now)
         })
     }
@@ -615,6 +627,9 @@ mod tests {
         let mut tenants = Tenants::new(ms(100), LAG);
         assert!(!tenants.touch(tenant, start));
         assert!(tenants.stale(tenant, start), "not sampled");
+        // Nobody knows how long this has been waiting.
+        tenants.sample(tenant, (start, start), heads(4), &heads(3), 1);
+        assert!(tenants.stale(tenant, start) && !tenants.touch(tenant, start));
         tenants.sample(tenant, (start, start), heads(5), &heads(4), 1);
         let first = tenants.revision(tenant);
         assert!(tenants.touch(tenant, start));

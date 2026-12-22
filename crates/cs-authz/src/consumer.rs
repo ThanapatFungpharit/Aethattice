@@ -28,6 +28,8 @@ use uuid::Uuid;
 const RECORDS_PER_PARTITION: i64 = 500;
 /// A tenant without a request for this long is no longer sampled.
 const SERVED_WINDOW: Duration = Duration::from_secs(10);
+/// Time between two samples of a tenant whose first one found something unapplied.
+const FIRST_SAMPLE_RETRY: Duration = Duration::from_millis(20);
 /// Time between two reports to `consumers`.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -165,16 +167,28 @@ impl Consumer {
     }
 
     /// Like [`Self::check`], for the start of a request: a tenant that is not sampled yet is sampled
-    /// first.
+    /// first, until what the first sample finds is applied or L_p is over. It may have been waiting
+    /// for any time.
     pub async fn admit(&self, tenant: TenantId) -> Result<(), Box<Error>> {
         if let Some(reason) = self.stale() {
             return Err(revocation_stale(reason));
         }
-        let known = lock(&self.tenants).touch(tenant.into_uuid(), Instant::now());
-        if !known {
-            self.sample(&[tenant.into_uuid()])
-                .await
-                .map_err(|error| Box::new(error.into()))?;
+        let id = tenant.into_uuid();
+        let end = Instant::now() + self.times.lag_bound;
+        while !lock(&self.tenants).touch(id, Instant::now()) {
+            let now = Instant::now();
+            // Requests that wait for the same tenant share the samples.
+            let recent = lock(&self.tenants).sampled_within(id, FIRST_SAMPLE_RETRY, now);
+            if !recent {
+                self.sample(&[id])
+                    .await
+                    .map_err(|error| Box::new(error.into()))?;
+            }
+            let proven = lock(&self.tenants).touch(id, Instant::now());
+            if proven || Instant::now() >= end {
+                break;
+            }
+            tokio::time::sleep(FIRST_SAMPLE_RETRY).await;
         }
         self.check(tenant)
     }
