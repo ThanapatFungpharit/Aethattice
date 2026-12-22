@@ -42,9 +42,9 @@ pub enum AuthzError {
     #[error("{0} took longer than its budget")]
     TooSlow(&'static str),
     #[error(
-        "the updater's database user has too many rights in {domain}: {tables} (grants: crates/cs-authz/sql/updater_source_grants.sql)"
+        "the updater's database user has too many rights in {domain}: {rights} (grants: crates/cs-authz/sql/updater_source_grants.sql)"
     )]
-    BroadSourceUser { domain: String, tables: String },
+    BroadSourceUser { domain: String, rights: String },
     #[error(
         "the updater's database user cannot use {tables} in {domain} (grants: crates/cs-authz/sql/updater_source_grants.sql; the domain must be migrated)"
     )]

@@ -96,6 +96,25 @@ async fn heartbeat_with(
     }
 }
 
+/// Wait until the check of the source's user finds `excess`, or nothing: other sessions see changed
+/// rights a moment later.
+async fn source_user_becomes(source: &SourceDomain, excess: Option<&str>) {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = check_source_user(source).await;
+        match (&found, excess) {
+            (Ok(()), None) => return,
+            (Err(AuthzError::BroadSourceUser { rights, .. }), Some(excess))
+                if rights.contains(excess) =>
+            {
+                return;
+            }
+            _ => assert!(Instant::now() < end, "want {excess:?}, found {found:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_standby_takes_over_from_a_killed_writer_without_gaps() {
     // Shown when the test fails: the role reports its problems only in the log.
@@ -160,19 +179,57 @@ async fn a_standby_takes_over_from_a_killed_writer_without_gaps() {
         ..sources[0].clone()
     };
     match check_source_user(&broad).await {
-        Err(AuthzError::BroadSourceUser { tables, .. }) => assert!(tables.contains("users")),
+        Err(AuthzError::BroadSourceUser { rights, .. }) => assert!(rights.contains("table users")),
         other => panic!("{other:?}"),
     }
 
+    // Rights that a look at the outbox tables alone would miss.
+    let group = format!("{user}_group");
+    let identity = domains.pool(&DomainId::Identity);
+    execute(identity, format!("CREATE ROLE {group}")).await;
+    for (grant, revoke, found) in [
+        (
+            format!("ALTER ROLE {user} NOINHERIT; GRANT {group} TO {user}"),
+            format!("REVOKE {group} FROM {user}"),
+            "member of",
+        ),
+        (
+            format!("ALTER ROLE {user} CREATEROLE"),
+            format!("ALTER ROLE {user} NOCREATEROLE"),
+            "role attributes",
+        ),
+        (
+            format!("GRANT TRIGGER ON outbox TO {user}"),
+            format!("REVOKE TRIGGER ON outbox FROM {user}"),
+            "table outbox",
+        ),
+        (
+            format!("GRANT SELECT (tenant_id) ON users TO {user}"),
+            format!("REVOKE SELECT (tenant_id) ON users FROM {user}"),
+            "table users",
+        ),
+        (
+            format!("GRANT CREATE ON SCHEMA public TO {user}"),
+            format!("REVOKE CREATE ON SCHEMA public FROM {user}"),
+            "CREATE in schema public",
+        ),
+    ] {
+        execute(identity, grant).await;
+        source_user_becomes(&sources[0], Some(found)).await;
+        execute(identity, revoke).await;
+        source_user_becomes(&sources[0], None).await;
+    }
+    execute(identity, format!("DROP ROLE {group}")).await;
+
     let active = Arc::new(AtomicUsize::new(0));
-    let process = || {
+    let process = |sources: &[SourceDomain]| {
         let active = active.clone();
         let control = Control {
             cluster_id,
             node_id: id(),
             timing: TIMING,
             authz: authz.clone(),
-            sources: sources.clone(),
+            sources: sources.to_vec(),
             // Each process opens the key store itself.
             kms: Arc::new(LocalSoftwareKms::open(&root_key, None).unwrap()),
             provisioner: Arc::new(Ignore),
@@ -185,10 +242,15 @@ async fn a_standby_takes_over_from_a_killed_writer_without_gaps() {
         tokio::spawn(async move { control.run(std::future::pending()).await })
     };
     let kms = LocalSoftwareKms::open(&root_key, None).unwrap();
-    let first = process();
+    // A process whose updater has too many rights never becomes the writer.
+    let refused = process(&[broad]);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    refused.abort();
+    assert!(heartbeat(authz, &kms).await.is_none());
+    let first = process(&sources);
     let began = heartbeat_with(authz, &kms, "a tick", |h| h.updater_tick > 0).await;
     assert_eq!(began.writer_generation, 1);
-    let second = process();
+    let second = process(&sources);
 
     // A revocation, applied by the first writer.
     let admin = IdentityAdmin::new(domains.pool(&DomainId::Identity).clone()).unwrap();

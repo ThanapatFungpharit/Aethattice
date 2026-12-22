@@ -8,12 +8,12 @@ use cs_common::id::{TenantId, UserId};
 use cs_common::vector::DomainId;
 use cs_db::outbox::{MAX_PAYLOAD_BYTES, OutboxRecord};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use uuid::Uuid;
 
 const EVENT_VERSION: i32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Resource(ResourceChange),
     UserCreated(UserCreated),
@@ -39,8 +39,10 @@ pub enum Event {
     NoEffect,
 }
 
-/// The state of a resource after a mutation.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// The state of a resource after a mutation. Every field of the event is listed: a field this build
+/// does not know could take a right away, so the event is refused.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceChange {
     tenant_id: Uuid,
     pub resource_id: Uuid,
@@ -52,6 +54,10 @@ pub struct ResourceChange {
     pub generation: i64,
     pub version: i64,
     pub tuples_added: Vec<Tuple>,
+    #[serde(rename = "actor")]
+    _actor: IgnoredAny,
+    #[serde(rename = "journal")]
+    _journal: IgnoredAny,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -245,4 +251,63 @@ pub fn decode(domain: &DomainId, record: &OutboxRecord) -> Result<Event, AuthzEr
 pub(crate) fn tenant_of(record: &OutboxRecord) -> Result<TenantId, AuthzError> {
     TenantId::from_uuid(record.tenant_id)
         .map_err(|error| AuthzError::Event(format!("{}: {error}", record.event_type)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct Resource {
+        tenant_id: Uuid,
+        resource_id: Uuid,
+        actor: Option<Uuid>,
+        type_name: &'static str,
+        parent_id: Option<Uuid>,
+        state: &'static str,
+        inherit: bool,
+        acl_version: i64,
+        generation: i64,
+        version: i64,
+        journal: (i32, i64),
+        tuples_added: [(); 0],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tuples_removed: Option<[(); 0]>,
+    }
+
+    #[test]
+    fn a_resource_event_with_an_unknown_field_is_refused() {
+        let tenant = Uuid::from_bytes([1; 16]);
+        let decoded = |tuples_removed| {
+            let resource = Resource {
+                tenant_id: tenant,
+                resource_id: tenant,
+                actor: None,
+                type_name: "core.folder",
+                parent_id: None,
+                state: "active",
+                inherit: true,
+                acl_version: 1,
+                generation: 1,
+                version: 1,
+                journal: (0, 1),
+                tuples_added: [],
+                tuples_removed,
+            };
+            let record = OutboxRecord {
+                tenant_id: tenant,
+                partition: 0,
+                sequence: 1,
+                event_id: tenant,
+                event_type: "resources.resource.permissions_changed".into(),
+                event_version: EVENT_VERSION,
+                partition_key: tenant,
+                payload: cs_crypto::cbor::to_canonical(&resource).unwrap(),
+            };
+            decode(&DomainId::Resources, &record)
+        };
+        assert!(matches!(decoded(None), Ok(Event::Resource(_))));
+        assert!(matches!(decoded(Some([])), Err(AuthzError::Event(_))));
+    }
 }

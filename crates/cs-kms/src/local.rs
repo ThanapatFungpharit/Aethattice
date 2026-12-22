@@ -338,10 +338,19 @@ impl LocalSoftwareKms {
     fn refresh(&self) -> Result<(), KmsError> {
         let now = stamp(&self.store_path)?;
         let seen = self.loaded.read().map_err(|_| KmsError::Poisoned)?.stamp;
-        // A store that disappeared is no reason to forget keys that are in use.
         if now.is_some() && now != seen {
-            let fresh = load(&self.root, &self.store_path)?;
-            *self.loaded.write().map_err(|_| KmsError::Poisoned)? = fresh;
+            self.reload(&mut *self.loaded.write().map_err(|_| KmsError::Poisoned)?)?;
+        }
+        Ok(())
+    }
+
+    /// Bring `loaded` up to the file. It takes the locked value, so that a slow reader can never
+    /// put an older store back over a newer one.
+    fn reload(&self, loaded: &mut Loaded) -> Result<(), KmsError> {
+        let now = stamp(&self.store_path)?;
+        // A store that disappeared is no reason to forget keys that are in use.
+        if now.is_some() && now != loaded.stamp {
+            *loaded = load(&self.root, &self.store_path)?;
         }
         Ok(())
     }
@@ -364,8 +373,8 @@ impl LocalSoftwareKms {
             .map_err(store_err)?;
         // Held until `lock` is dropped. Writers are brief: one small file.
         lock.lock().map_err(store_err)?;
-        self.refresh()?;
         let mut loaded = self.loaded.write().map_err(|_| KmsError::Poisoned)?;
+        self.reload(&mut loaded)?;
         let (id, purpose) = next(&loaded.keys)?;
         loaded.keys.insert(id.clone(), Entry { purpose, material });
         if let Err(e) = self.persist(&loaded.keys) {
@@ -695,5 +704,46 @@ mod tests {
                 .count()
         });
         assert_eq!(created, 1);
+    }
+
+    /// A reader that loaded an older store must not make a creator write that one back.
+    #[test]
+    fn busy_readers_never_make_a_new_key_disappear() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = tmp();
+        let root = d.path().join("root.key");
+        let a = LocalSoftwareKms::init(&root, None).unwrap();
+        let b = LocalSoftwareKms::open(&root, None).unwrap();
+        let id = KeyId::new("signer", 1).unwrap();
+        let signer = a.create_version(|_| Ok((id, KeyPurpose::Signing))).unwrap();
+        let done = AtomicBool::new(false);
+        let made: Vec<KeyId> = std::thread::scope(|scope| {
+            for kms in [&a, &a, &a, &b, &b, &b] {
+                let (signer, done) = (&signer, &done);
+                scope.spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        kms.sign_sync(signer, b"x").unwrap();
+                    }
+                });
+            }
+            let creators = [(&a, "a"), (&b, "b")].map(|(kms, name)| {
+                scope.spawn(move || {
+                    (0..60)
+                        .map(|i| {
+                            let id = KeyId::new(&format!("{name}{i}"), 1).unwrap();
+                            kms.create_version(|_| Ok((id, KeyPurpose::Signing)))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+            });
+            let made = creators.map(|creator| creator.join().unwrap());
+            done.store(true, Ordering::Relaxed);
+            made.into_iter().flat_map(Result::unwrap).collect()
+        });
+        let reopened = LocalSoftwareKms::open(&root, None).unwrap();
+        assert_eq!(made.len(), 120);
+        for key in &made {
+            reopened.public_key_sync(key).unwrap();
+        }
     }
 }

@@ -261,82 +261,21 @@ pub struct ActivityRow {
 pub struct OutboxActivity;
 
 impl OutboxActivity {
-    /// Read up to `limit` activity rows of one shard through
-    /// `outbox_activity_activity_shard_idx`, in `(tenant_id, partition)` order, starting after
-    /// `resume_after` (the last `(tenant_id, partition)` of the previous page, if any).
-    pub async fn poll_shard(
-        pool: &DomainPool,
-        activity_shard: i32,
-        resume_after: Option<(Uuid, i32)>,
-        limit: i64,
-    ) -> Result<Vec<ActivityRow>, DbError> {
-        let shard_upper_bound = i32::try_from(ACTIVITY_SHARDS).unwrap_or(i32::MAX);
-        if !(0..shard_upper_bound).contains(&activity_shard) {
-            return Err(DbError::Invalid(format!(
-                "activity shard {activity_shard} outside 0..{ACTIVITY_SHARDS}"
-            )));
-        }
-        if limit < 1 {
-            return Err(DbError::Invalid("limit must be >= 1".into()));
-        }
-        let rows = match resume_after {
-            None => sqlx::query_as(
-                "SELECT tenant_id, partition, activity_shard, last_sequence FROM outbox_activity \
-                     WHERE activity_shard = $1 ORDER BY tenant_id ASC, partition ASC LIMIT $2",
-            )
-            .bind(activity_shard)
-            .bind(limit)
-            .fetch_all(pool.raw())
-            .await?,
-            Some((after_tenant_id, after_partition)) => sqlx::query_as(
-                "SELECT tenant_id, partition, activity_shard, last_sequence FROM outbox_activity \
-                     WHERE activity_shard = $1 AND (tenant_id, partition) > ($2, $3) \
-                     ORDER BY tenant_id ASC, partition ASC LIMIT $4",
-            )
-            .bind(activity_shard)
-            .bind(after_tenant_id)
-            .bind(after_partition)
-            .bind(limit)
-            .fetch_all(pool.raw())
-            .await?,
-        };
-        Ok(rows)
-    }
+    /// The statement of [`Self::poll_all_shards`]. The hint is needed: with statistics the planner
+    /// prefers a sequential scan, which reads every tablet and every deleted row.
+    pub const POLL_ALL_SHARDS: &str = "/*+ IndexScan(outbox_activity outbox_activity_activity_shard_idx) */ \
+         SELECT tenant_id, partition, activity_shard, last_sequence FROM outbox_activity \
+         WHERE activity_shard = ANY($1)";
 
-    /// Every activity row, in pages of `page_size`. Each page is one statement over all shards,
-    /// which reads them through the same index as [`Self::poll_shard`] without a round trip each.
-    pub async fn poll_all_shards(
-        pool: &DomainPool,
-        page_size: i64,
-    ) -> Result<Vec<ActivityRow>, DbError> {
-        if page_size < 1 {
-            return Err(DbError::Invalid("page size must be >= 1".into()));
-        }
+    /// Every activity row, in no particular order: one statement over all shards, through
+    /// `outbox_activity_activity_shard_idx`. Only partitions with events not yet taken have a row.
+    pub async fn poll_all_shards(pool: &DomainPool) -> Result<Vec<ActivityRow>, DbError> {
         let shard_count = i32::try_from(ACTIVITY_SHARDS).unwrap_or(i32::MAX);
         let shards: Vec<i32> = (0..shard_count).collect();
-        let mut rows: Vec<ActivityRow> = Vec::new();
-        loop {
-            let (shard, tenant, partition) = rows.last().map_or((-1, Uuid::nil(), -1), |row| {
-                (row.activity_shard, row.tenant_id, row.partition)
-            });
-            let page: Vec<ActivityRow> = sqlx::query_as(
-                "SELECT tenant_id, partition, activity_shard, last_sequence FROM outbox_activity \
-                 WHERE activity_shard = ANY($1) AND (activity_shard, tenant_id, partition) > ($2, $3, $4) \
-                 ORDER BY activity_shard ASC, tenant_id ASC, partition ASC LIMIT $5",
-            )
+        Ok(sqlx::query_as(Self::POLL_ALL_SHARDS)
             .bind(&shards)
-            .bind(shard)
-            .bind(tenant)
-            .bind(partition)
-            .bind(page_size)
             .fetch_all(pool.raw())
-            .await?;
-            let full = page.len() as i64 == page_size;
-            rows.extend(page);
-            if !full {
-                return Ok(rows);
-            }
-        }
+            .await?)
     }
 
     /// The partition's head: the latest committed sequence of `(tenant_id, partition)`, 0 when

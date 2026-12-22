@@ -122,6 +122,7 @@ pub fn build(
         kms,
         provisioner: Arc::new(Sagas(executor)),
         while_active,
-        allow_broad_source_user: dev,
+        // Only `--dev` comes here without [control.sources].
+        allow_broad_source_user: cfg.control.is_none(),
     })
 }

@@ -35,11 +35,15 @@ const PLENTY: Duration = Duration::from_secs(60);
 struct Requests {
     seen: Mutex<Vec<Provision>>,
     refuse: AtomicBool,
+    hang: AtomicBool,
 }
 
 impl Provisioner for Requests {
     fn request(&self, work: Provision) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
+            if self.hang.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             if self.refuse.load(Ordering::SeqCst) {
                 return Err(Error::new(ErrorCode::Unavailable));
             }
@@ -117,6 +121,7 @@ impl Env {
             sources.into(),
             sequencer,
             self.requests.clone(),
+            Duration::from_millis(100),
         )
     }
 
@@ -611,6 +616,20 @@ async fn a_replaced_writer_applies_nothing_and_the_new_one_resumes() {
     env.requests.refuse.store(true, Ordering::SeqCst);
     assert_eq!(drain(&mut new).await, 1);
     assert_eq!(activity_rows(env.identity()).await, 0);
+    // Nor does an operations domain that does not answer, and it costs one wait in a cycle.
+    env.requests.hang.store(true, Ordering::SeqCst);
+    for login in ["b", "c", "d"] {
+        env.user(tenant, login, UserKind::Member).await;
+    }
+    assert_eq!(drain(&mut new).await, 3);
+    // All of it is requested later.
+    env.requests.hang.store(false, Ordering::SeqCst);
+    env.requests.refuse.store(false, Ordering::SeqCst);
+    // So far: the tenant, and "a" by the old writer, which asks before it finds out that it is not
+    // the writer any more. Requests are repeated, so they have to be idempotent.
+    assert_eq!(env.requests.seen.lock().unwrap().len(), 2);
+    drain(&mut new).await;
+    assert_eq!(env.requests.seen.lock().unwrap().len(), 6);
     env.domains.cleanup().await;
 }
 
@@ -644,18 +663,66 @@ async fn a_source_that_cannot_be_read_gives_no_tick_and_leaves_the_other_one_alo
     let Some(env) = Env::new().await else { return };
     env.tenant().await;
     let mut updater = env.updater(None).await;
-    execute(
-        env.resources(),
-        "ALTER TABLE outbox_activity RENAME TO hidden".into(),
-    )
-    .await;
+    let rename = async |pool, from: &str, to: &str| {
+        execute(pool, format!("ALTER TABLE {from} RENAME TO {to}")).await;
+    };
+    rename(env.resources(), "outbox_activity", "hidden").await;
     let cycle = updater.cycle(PLENTY).await.unwrap();
     assert_eq!((cycle.applied, cycle.polled), (1, false));
-    execute(
-        env.resources(),
-        "ALTER TABLE hidden RENAME TO outbox_activity".into(),
+    rename(env.resources(), "hidden", "outbox_activity").await;
+    assert!(updater.cycle(PLENTY).await.unwrap().polled);
+
+    // The poll finds the partition, but its events cannot be read.
+    env.tenant().await;
+    rename(env.identity(), "outbox", "hidden").await;
+    let cycle = updater.cycle(PLENTY).await.unwrap();
+    assert_eq!((cycle.applied, cycle.polled), (0, false));
+    rename(env.identity(), "hidden", "outbox").await;
+    // Everything can be read, but nothing can be applied.
+    rename(env.authz(), "applied_positions", "hidden").await;
+    let cycle = updater.cycle(PLENTY).await.unwrap();
+    assert_eq!((cycle.applied, cycle.polled), (0, false));
+    rename(env.authz(), "hidden", "applied_positions").await;
+    let cycle = updater.cycle(PLENTY).await.unwrap();
+    assert_eq!((cycle.applied, cycle.polled), (1, true));
+    env.domains.cleanup().await;
+}
+
+/// A crash between applying the last event and deleting the activity row.
+#[tokio::test]
+async fn an_applied_event_that_is_found_again_changes_nothing() {
+    let Some(env) = Env::new().await else { return };
+    let tenant = env.tenant().await;
+    let user = env.user(tenant, "a", UserKind::Member).await;
+    let group = env.group(tenant).await;
+    env.admin
+        .add_member(tenant, group, Member::User(user), None)
+        .await
+        .unwrap();
+    env.admin
+        .remove_member(tenant, group, Member::User(user), None)
+        .await
+        .unwrap();
+    let activity: Vec<(Uuid, i32, i32, i64)> = rows(
+        env.identity(),
+        "SELECT tenant_id, partition, activity_shard, last_sequence FROM outbox_activity".into(),
     )
     .await;
-    assert!(updater.cycle(PLENTY).await.unwrap().polled);
+    let mut updater = env.updater(None).await;
+    drain(&mut updater).await;
+    let records = env.records(tenant).await;
+    assert_eq!(records.len(), 1);
+    for (tenant, partition, shard, last) in activity {
+        execute(
+            env.identity(),
+            format!(
+                "INSERT INTO outbox_activity VALUES ('{tenant}', {partition}, {shard}, {last})"
+            ),
+        )
+        .await;
+    }
+    assert_eq!(drain(&mut env.updater(Some(1)).await).await, 0);
+    assert_eq!(env.records(tenant).await, records);
+    assert_eq!(activity_rows(env.identity()).await, 0);
     env.domains.cleanup().await;
 }

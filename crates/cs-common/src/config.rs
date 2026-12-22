@@ -805,6 +805,13 @@ impl Policy {
                 "policy: H + L_p <= S - q fails: {tenant_sampling_interval} + {projection_lag_bound} = {sampling_and_lag} ms > {revocation_staleness} - {consumer_poll_interval} ms (M2 contract §2.5)"
             ));
         }
+        let slowest_tick =
+            heartbeat_interval + heartbeat_publish_budget + 3 * consumer_poll_interval;
+        if projection_lag_bound < slowest_tick {
+            violations.push(format!(
+                "policy: L_p >= h + p + 3q fails: {projection_lag_bound} ms < {slowest_tick} ms (M2 contract §2.5)"
+            ));
+        }
         let write_deadline = self.get(PolicyKey::WriteDeadlineMs);
         if write_deadline >= revocation_staleness {
             violations.push(format!(
@@ -1916,12 +1923,12 @@ policy = ["idempotency_retention_hours"]
         let explicit = Policy::default()
             .with_value(PolicyKey::TakeoverDelayMs, 700)
             .unwrap()
-            .with_value(PolicyKey::ProjectionLagBoundMs, 400)
+            .with_value(PolicyKey::ProjectionLagBoundMs, 750)
             .unwrap()
             .with_value(PolicyKey::TenantSamplingIntervalMs, 250)
             .unwrap();
         assert_eq!(explicit.takeover_delay_ms(), 700);
-        assert_eq!(explicit.projection_lag_bound_ms(), 400);
+        assert_eq!(explicit.projection_lag_bound_ms(), 750);
         assert_eq!(explicit.tenant_sampling_interval_ms(), 250);
         assert!(explicit.timing_constraint_violations().is_empty());
 
@@ -1936,6 +1943,12 @@ policy = ["idempotency_retention_hours"]
         assert!(
             takeover_too_long.contains("3q + T_t + c + p < S fails"),
             "{takeover_too_long}"
+        );
+        // L_p >= h + p + 3q (750 ms at the defaults), or a live updater would look stopped.
+        let lag_too_short = invalid(&with_policy_lines("projection_lag_bound_ms = 749"));
+        assert!(
+            lag_too_short.contains("L_p >= h + p + 3q fails: 749 ms < 750 ms"),
+            "{lag_too_short}"
         );
         // H + L_p <= S - q: at S = 2000 and q = 100 the sum may reach 1900 ms.
         let lag_at_limit = with_policy_lines(
