@@ -194,6 +194,25 @@ describe("cs-dialog", () => {
     return { dialog, opener, first, last };
   }
 
+  it("gives the focus to the topmost of two open dialogs, and back when it closes", async () => {
+    const { dialog, first } = await openDialog();
+    const over = await mount("cs-dialog", (d) => {
+      d.heading = "Confirm";
+      d.innerHTML = `<input id="over" />`;
+    });
+    over.open = true;
+    await over.updateComplete;
+    const field = over.querySelector<HTMLInputElement>("#over");
+    expect(document.activeElement).toBe(field);
+    first.focus();
+    expect(document.activeElement).toBe(field);
+    expect(Number(over.style.getPropertyValue("--cs-dialog-level"))).toBeGreaterThan(Number(dialog.style.getPropertyValue("--cs-dialog-level")));
+    over.close();
+    await over.updateComplete;
+    field?.focus();
+    expect(document.activeElement).toBe(first);
+  });
+
   it("renders nothing while closed", async () => {
     const d = await mount("cs-dialog");
     expect(shadow(d).querySelector('[role="dialog"]')).toBeNull();
