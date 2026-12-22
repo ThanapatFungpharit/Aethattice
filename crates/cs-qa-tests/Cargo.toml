@@ -37,6 +37,7 @@ cs-db = { path = "../cs-db" }
 cs-crypto = { path = "../cs-crypto" }
 cs-ops = { path = "../cs-ops" }
 cs-resources = { path = "../cs-resources" }
+cs-authz = { path = "../cs-authz" }
 cs-kms = { path = "../cs-kms" }
 cs-api = { path = "../cs-api" }
 cs-identity = { path = "../cs-identity" }

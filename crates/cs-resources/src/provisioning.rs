@@ -15,7 +15,7 @@ use crate::model::SpaceKind;
 use crate::name::ResourceName;
 use crate::types;
 use cs_common::error::{Error as PlatformError, ErrorCode};
-use cs_common::id::{PrincipalId, ResourceId, TenantId, UserId};
+use cs_common::id::{OperationId, PrincipalId, ResourceId, TenantId, UserId};
 use cs_common::idempotency::IdempotencyKey;
 use cs_db::{DbError, DomainTx};
 use cs_ops::saga::{
@@ -46,13 +46,31 @@ struct Input {
     user: Option<UserId>,
 }
 
+/// Record that the tenant needs its `core.tenant` resource; a saga driver creates it.
+pub async fn request_tenant_resource(
+    executor: &SagaExecutor,
+    tenant: TenantId,
+) -> Result<(), ResourceError> {
+    request(executor, TENANT_BOOTSTRAP, tenant, None).await?;
+    Ok(())
+}
+
+/// Record that a member user needs a personal space; a saga driver creates it.
+pub async fn request_personal_space(
+    executor: &SagaExecutor,
+    tenant: TenantId,
+    user: UserId,
+) -> Result<(), ResourceError> {
+    request(executor, PERSONAL_SPACE, tenant, Some(user)).await?;
+    Ok(())
+}
+
 /// Make sure the tenant has its `core.tenant` resource.
 pub async fn bootstrap_tenant(
     executor: &SagaExecutor,
     tenant: TenantId,
 ) -> Result<ResourceId, ResourceError> {
-    let key = format!("tenant-resource:{tenant}");
-    provision(executor, TENANT_BOOTSTRAP, tenant, None, &key).await
+    provision(executor, TENANT_BOOTSTRAP, tenant, None).await
 }
 
 /// Make sure the user has a personal space. Only for member users: guests get none (`OQ-M2-13`), and
@@ -62,32 +80,38 @@ pub async fn provision_personal_space(
     tenant: TenantId,
     user: UserId,
 ) -> Result<ResourceId, ResourceError> {
-    let key = format!("personal-space:{tenant}:{user}");
-    provision(executor, PERSONAL_SPACE, tenant, Some(user), &key).await
+    provision(executor, PERSONAL_SPACE, tenant, Some(user)).await
 }
 
-async fn provision(
+fn internal(error: PlatformError) -> ResourceError {
+    ResourceError::Platform(Box::new(error))
+}
+
+/// Start the saga, or find the one that was started before under the fixed key.
+async fn request(
     executor: &SagaExecutor,
     saga_type: &str,
     tenant: TenantId,
     user: Option<UserId>,
-    key: &str,
-) -> Result<ResourceId, ResourceError> {
-    let internal = |error| ResourceError::Platform(Box::new(error));
+) -> Result<OperationId, ResourceError> {
+    let key = match user {
+        Some(user) => format!("personal-space:{tenant}:{user}"),
+        None => format!("tenant-resource:{tenant}"),
+    };
     let input = Input {
         resource_id: ResourceId::generate()
             .map_err(DbError::from)
             .map_err(ResourceError::from_db)?,
         user,
     };
-    let operation_id = executor
+    executor
         .start(StartSaga {
             saga_type: saga_type.to_owned(),
             tenant_id: tenant,
             // No user may read this operation (§7.6).
             actor: PrincipalId::from_uuid(tenant.into_uuid())
                 .map_err(|e| internal(PlatformError::internal(e)))?,
-            idempotency_key: IdempotencyKey::parse(key)
+            idempotency_key: IdempotencyKey::parse(&key)
                 .map_err(|e| internal(PlatformError::internal(e)))?,
             // Not over the input: every attempt proposes another resource ID.
             request_digest: *blake3::hash(key.as_bytes()).as_bytes(),
@@ -95,7 +119,16 @@ async fn provision(
             input: encode(&input).map_err(ResourceError::from_db)?,
         })
         .await
-        .map_err(from_ops)?;
+        .map_err(from_ops)
+}
+
+async fn provision(
+    executor: &SagaExecutor,
+    saga_type: &str,
+    tenant: TenantId,
+    user: Option<UserId>,
+) -> Result<ResourceId, ResourceError> {
+    let operation_id = request(executor, saga_type, tenant, user).await?;
     executor
         .drive(tenant, operation_id)
         .await

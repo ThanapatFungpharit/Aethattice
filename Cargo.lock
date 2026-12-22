@@ -859,13 +859,16 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "cs-api",
+ "cs-authz",
  "cs-common",
  "cs-db",
  "cs-identity",
  "cs-kms",
  "cs-ops",
  "cs-resources",
+ "futures",
  "serde_json",
+ "sqlx",
  "tempfile",
  "tokio",
  "tracing",
@@ -907,6 +910,26 @@ dependencies = [
 [[package]]
 name = "cs-authz"
 version = "0.0.0"
+dependencies = [
+ "blake3",
+ "cs-common",
+ "cs-crypto",
+ "cs-db",
+ "cs-identity",
+ "cs-kms",
+ "cs-ops",
+ "cs-resources",
+ "futures",
+ "metrics",
+ "serde",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "cs-common"
@@ -1021,6 +1044,7 @@ dependencies = [
  "chacha20poly1305",
  "cs-crypto",
  "ed25519-dalek 3.0.0",
+ "futures",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -1074,6 +1098,7 @@ dependencies = [
  "base64 0.22.1",
  "ciborium",
  "cs-api",
+ "cs-authz",
  "cs-common",
  "cs-crypto",
  "cs-db",

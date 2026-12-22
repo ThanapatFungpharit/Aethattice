@@ -10,6 +10,8 @@ name = "cs"
 path = "src/main.rs"
 
 [dependencies]
+cs-authz.workspace = true
+futures.workspace = true
 clap.workspace = true
 cs-api.workspace = true
 cs-common.workspace = true
@@ -26,6 +28,7 @@ uuid.workspace = true
 cs-common.workspace = true
 cs-db = { workspace = true, features = ["testing"] }
 serde_json.workspace = true
+sqlx.workspace = true
 tempfile.workspace = true
 yaml-rust2.workspace = true
 

@@ -1671,9 +1671,7 @@ async fn late_delete_with_lower_applied_position_removes_nothing_new() {
         .expect("row survives the late delete");
     assert_eq!(row.last_sequence, newest.sequence);
     // The surviving row is found by the poll, and the new event is readable from it.
-    let polled = OutboxActivity::poll_shard(pool, row.activity_shard, None, 1000)
-        .await
-        .unwrap();
+    let polled = OutboxActivity::poll_all_shards(pool).await.unwrap();
     assert!(polled.contains(&row));
     let unapplied_events = Outbox::read(
         pool,
@@ -1782,36 +1780,42 @@ async fn activity_poll_reads_the_shard_index_never_a_sequential_scan() {
         )
         .await;
     }
-    let plans: Vec<String> = pool
-        .transaction(|tx| {
+    // With statistics the planner would scan a table this small.
+    pool.transaction(|tx| {
+        Box::pin(async move {
+            sqlx::query("ANALYZE outbox_activity")
+                .execute(tx.conn())
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+    let shards: Vec<String> = (0..ACTIVITY_SHARDS)
+        .map(|shard| shard.to_string())
+        .collect();
+    let statement = OutboxActivity::POLL_ALL_SHARDS
+        .replace("$1", &format!("'{{{}}}'::int[]", shards.join(",")));
+    let plan: Vec<String> = pool
+        .transaction(move |tx| {
+            let statement = format!("EXPLAIN {statement}");
             Box::pin(async move {
-                let mut plans = Vec::new();
-                for statement in [
-                    "EXPLAIN SELECT tenant_id, partition, activity_shard, last_sequence FROM outbox_activity \
-                     WHERE activity_shard = 5 ORDER BY tenant_id ASC, partition ASC LIMIT 100",
-                    "EXPLAIN SELECT tenant_id, partition, activity_shard, last_sequence FROM outbox_activity \
-                     WHERE activity_shard = 5 AND (tenant_id, partition) > ('00000000-0000-0000-0000-000000000000', 0) \
-                     ORDER BY tenant_id ASC, partition ASC LIMIT 100",
-                ] {
-                    let lines: Vec<String> =
-                        sqlx::query_scalar(statement).fetch_all(tx.conn()).await?;
-                    plans.push(lines.join("\n"));
-                }
-                Ok(plans)
+                Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(statement))
+                    .fetch_all(tx.conn())
+                    .await?)
             })
         })
         .await
         .unwrap();
-    for plan in plans {
-        assert!(
-            plan.contains("outbox_activity_activity_shard_idx"),
-            "poll must read the shard index:\n{plan}"
-        );
-        assert!(
-            !plan.contains("Seq Scan"),
-            "poll must never scan sequentially:\n{plan}"
-        );
-    }
+    let plan = plan.join("\n");
+    assert!(
+        plan.contains("outbox_activity_activity_shard_idx"),
+        "poll must read the shard index:\n{plan}"
+    );
+    assert!(
+        !plan.contains("Seq Scan"),
+        "poll must never scan sequentially:\n{plan}"
+    );
     t.cleanup().await;
 }
 
@@ -1825,38 +1829,13 @@ async fn poll_all_shards_finds_every_partition_with_new_events() {
         let position = append(pool, tenant, Uuid::from_bytes([index; 16]), 0).await;
         expected_partitions.insert(position.partition);
     }
-    let polled = OutboxActivity::poll_all_shards(pool, 1000).await.unwrap();
+    let polled = OutboxActivity::poll_all_shards(pool).await.unwrap();
     let polled_partitions: std::collections::BTreeSet<i32> = polled
         .iter()
         .filter(|row| row.tenant_id == tenant.into_uuid())
         .map(|row| row.partition)
         .collect();
     assert_eq!(polled_partitions, expected_partitions);
-    // Paging within a shard resumes after the last row and never repeats one.
-    let busiest_shard = polled[0].activity_shard;
-    let whole_shard = OutboxActivity::poll_shard(pool, busiest_shard, None, 1000)
-        .await
-        .unwrap();
-    let mut paged = Vec::new();
-    let mut resume_after = None;
-    loop {
-        let page = OutboxActivity::poll_shard(pool, busiest_shard, resume_after, 1)
-            .await
-            .unwrap();
-        let Some(last) = page.last() else { break };
-        resume_after = Some((last.tenant_id, last.partition));
-        paged.extend(page);
-    }
-    assert_eq!(paged, whole_shard);
-    // Out-of-range shards and limits are refused.
-    let shard_count = i32::try_from(ACTIVITY_SHARDS).unwrap();
-    assert!(
-        OutboxActivity::poll_shard(pool, shard_count, None, 1)
-            .await
-            .is_err()
-    );
-    assert!(OutboxActivity::poll_shard(pool, -1, None, 1).await.is_err());
-    assert!(OutboxActivity::poll_shard(pool, 0, None, 0).await.is_err());
     t.cleanup().await;
 }
 
@@ -1924,7 +1903,7 @@ async fn seeding_creates_one_row_per_counter_and_is_safe_to_rerun() {
         assert_eq!(row.activity_shard, sql_shard);
     }
     // Seeded rows are found by the poll.
-    let polled = OutboxActivity::poll_all_shards(pool, 1000).await.unwrap();
+    let polled = OutboxActivity::poll_all_shards(pool).await.unwrap();
     assert_eq!(polled.len(), 3);
 
     // Re-running the seeding step is harmless: existing rows keep their values, and a row a

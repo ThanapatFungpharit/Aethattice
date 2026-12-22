@@ -5,6 +5,8 @@
 //! - Key store: every generated key version, encrypted under the root key with
 //!   XChaCha20-Poly1305 (random 192-bit nonce, associated data binds name, version and
 //!   purpose), written atomically (temp file 0600, fsync, rename, fsync dir).
+//! - Several processes of the node may share one key store. A new key version is made under a lock
+//!   file and added to what the file holds then; readers reload the file once it was replaced.
 //! - In memory, key material lives in `Zeroizing` buffers.
 
 use crate::{KeyPurpose, Kms, KmsError, WrappedKey};
@@ -20,7 +22,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use zeroize::Zeroizing;
@@ -57,11 +59,36 @@ struct StoreFile {
     keys: Vec<StoredKey>,
 }
 
+type Keys = BTreeMap<KeyId, Entry>;
+
+/// Tells one key store file from the one that replaced it: inode, size, modification time.
+type FileStamp = (u64, u64, i64, i64);
+
+#[derive(Default)]
+struct Loaded {
+    keys: Keys,
+    /// `None` when there was no file.
+    stamp: Option<FileStamp>,
+}
+
 /// Local software KMS. See module docs.
 pub struct LocalSoftwareKms {
     root: Zeroizing<[u8; ROOT_KEY_LEN]>,
     store_path: PathBuf,
-    keys: RwLock<BTreeMap<KeyId, Entry>>,
+    loaded: RwLock<Loaded>,
+}
+
+fn stamp(store_path: &Path) -> Result<Option<FileStamp>, KmsError> {
+    match fs::metadata(store_path) {
+        Ok(file) => Ok(Some((
+            file.ino(),
+            file.size(),
+            file.mtime(),
+            file.mtime_nsec(),
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(store_err(e)),
+    }
 }
 
 impl fmt::Debug for LocalSoftwareKms {
@@ -167,6 +194,49 @@ fn open(
         .map_err(|_| KmsError::UnwrapFailed)
 }
 
+/// Read and decrypt the key store; no file means no keys.
+fn load(root: &[u8; ROOT_KEY_LEN], store_path: &Path) -> Result<Loaded, KmsError> {
+    // Before the content: if the file is replaced in between, the next look reloads it.
+    let Some(stamp) = stamp(store_path)? else {
+        return Ok(Loaded::default());
+    };
+    check_mode(store_path)?;
+    let bytes = fs::read(store_path).map_err(store_err)?;
+    let file: StoreFile = cbor::from_canonical(&bytes, 64 * 1024 * 1024).map_err(store_err)?;
+    if file.format != STORE_FORMAT {
+        return Err(store_err("unsupported key store format"));
+    }
+    let mut keys = Keys::new();
+    for k in file.keys {
+        let id = KeyId::new(&k.name, k.version).map_err(|_| KmsError::InvalidKeyId)?;
+        let ad = store_ad(&k.name, k.version, k.purpose);
+        let plaintext = open(root, &k.nonce, &k.ciphertext, &ad).map_err(|_| {
+            store_err("key store entry failed authentication (wrong root key or tampering)")
+        })?;
+        let material: [u8; 32] = plaintext
+            .as_slice()
+            .try_into()
+            .map_err(|_| store_err("bad key length"))?;
+        let entry = Entry {
+            purpose: k.purpose,
+            material: Zeroizing::new(material),
+        };
+        keys.insert(id, entry);
+    }
+    Ok(Loaded {
+        keys,
+        stamp: Some(stamp),
+    })
+}
+
+/// Highest version of the named key.
+fn newest(keys: &Keys, name: &str) -> Option<KeyId> {
+    keys.keys()
+        .filter(|k| k.name() == name)
+        .max_by_key(|k| k.version())
+        .cloned()
+}
+
 impl LocalSoftwareKms {
     /// Create a new root key file (mode 0600; fails if the file exists) and open the KMS.
     pub fn init(root_key_path: &Path, store_path: Option<&Path>) -> Result<Self, KmsError> {
@@ -209,48 +279,16 @@ impl LocalSoftwareKms {
             p.push(".keys");
             PathBuf::from(p)
         });
-        let mut keys = BTreeMap::new();
-        if store_path.exists() {
-            check_mode(&store_path)?;
-            let bytes = fs::read(&store_path).map_err(store_err)?;
-            let file: StoreFile =
-                cbor::from_canonical(&bytes, 64 * 1024 * 1024).map_err(store_err)?;
-            if file.format != STORE_FORMAT {
-                return Err(store_err("unsupported key store format"));
-            }
-            for k in file.keys {
-                let id = KeyId::new(&k.name, k.version).map_err(|_| KmsError::InvalidKeyId)?;
-                let pt = open(
-                    &root,
-                    &k.nonce,
-                    &k.ciphertext,
-                    &store_ad(&k.name, k.version, k.purpose),
-                )
-                .map_err(|_| {
-                    store_err("key store entry failed authentication (wrong root key or tampering)")
-                })?;
-                let material: [u8; 32] = pt
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| store_err("bad key length"))?;
-                keys.insert(
-                    id,
-                    Entry {
-                        purpose: k.purpose,
-                        material: Zeroizing::new(material),
-                    },
-                );
-            }
-        }
+        let loaded = load(&root, &store_path)?;
         tracing::warn!(target: "cs_kms", "{SINGLE_NODE_WARNING}");
         Ok(Self {
             root,
             store_path,
-            keys: RwLock::new(keys),
+            loaded: RwLock::new(loaded),
         })
     }
 
-    fn persist(&self, keys: &BTreeMap<KeyId, Entry>) -> Result<(), KmsError> {
+    fn persist(&self, keys: &Keys) -> Result<(), KmsError> {
         let mut out = Vec::with_capacity(keys.len());
         for (id, e) in keys {
             let (nonce, ciphertext) = seal(
@@ -281,8 +319,10 @@ impl LocalSoftwareKms {
         operation: &'static str,
         f: impl FnOnce(&Entry) -> Result<T, KmsError>,
     ) -> Result<T, KmsError> {
-        let keys = self.keys.read().map_err(|_| KmsError::Poisoned)?;
-        let e = keys
+        self.refresh()?;
+        let loaded = self.loaded.read().map_err(|_| KmsError::Poisoned)?;
+        let e = loaded
+            .keys
             .get(id)
             .ok_or_else(|| KmsError::UnknownKey(id.to_string()))?;
         if e.purpose != purpose {
@@ -294,27 +334,61 @@ impl LocalSoftwareKms {
         f(e)
     }
 
-    fn insert_version(&self, id: KeyId, purpose: KeyPurpose) -> Result<KeyId, KmsError> {
-        let material = Zeroizing::new(rand::bytes::<32>()?);
-        let mut keys = self.keys.write().map_err(|_| KmsError::Poisoned)?;
-        if keys.contains_key(&id) {
-            return Err(KmsError::KeyExists(id.to_string()));
+    /// Take over what another process wrote.
+    fn refresh(&self) -> Result<(), KmsError> {
+        let now = stamp(&self.store_path)?;
+        let seen = self.loaded.read().map_err(|_| KmsError::Poisoned)?.stamp;
+        if now.is_some() && now != seen {
+            self.reload(&mut *self.loaded.write().map_err(|_| KmsError::Poisoned)?)?;
         }
-        keys.insert(id.clone(), Entry { purpose, material });
-        if let Err(e) = self.persist(&keys) {
-            keys.remove(&id);
+        Ok(())
+    }
+
+    /// Bring `loaded` up to the file. It takes the locked value, so that a slow reader can never
+    /// put an older store back over a newer one.
+    fn reload(&self, loaded: &mut Loaded) -> Result<(), KmsError> {
+        let now = stamp(&self.store_path)?;
+        // A store that disappeared is no reason to forget keys that are in use.
+        if now.is_some() && now != loaded.stamp {
+            *loaded = load(&self.root, &self.store_path)?;
+        }
+        Ok(())
+    }
+
+    /// Create the version that `next` picks from the keys in the store, with no other process
+    /// creating one meanwhile.
+    fn create_version(
+        &self,
+        next: impl FnOnce(&Keys) -> Result<(KeyId, KeyPurpose), KmsError>,
+    ) -> Result<KeyId, KmsError> {
+        let material = Zeroizing::new(rand::bytes::<32>()?);
+        let mut lock_path = self.store_path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(PathBuf::from(lock_path))
+            .map_err(store_err)?;
+        // Held until `lock` is dropped. Writers are brief: one small file.
+        lock.lock().map_err(store_err)?;
+        let mut loaded = self.loaded.write().map_err(|_| KmsError::Poisoned)?;
+        self.reload(&mut loaded)?;
+        let (id, purpose) = next(&loaded.keys)?;
+        loaded.keys.insert(id.clone(), Entry { purpose, material });
+        if let Err(e) = self.persist(&loaded.keys) {
+            loaded.keys.remove(&id);
             return Err(e);
         }
+        loaded.stamp = stamp(&self.store_path)?;
         Ok(id)
     }
 
     fn current_sync(&self, name: &str) -> Result<KeyId, KmsError> {
-        let keys = self.keys.read().map_err(|_| KmsError::Poisoned)?;
-        keys.keys()
-            .filter(|k| k.name() == name)
-            .max_by_key(|k| k.version())
-            .cloned()
-            .ok_or_else(|| KmsError::UnknownKey(name.to_owned()))
+        self.refresh()?;
+        let loaded = self.loaded.read().map_err(|_| KmsError::Poisoned)?;
+        newest(&loaded.keys, name).ok_or_else(|| KmsError::UnknownKey(name.to_owned()))
     }
 
     fn sign_sync(&self, key_id: &KeyId, bytes: &[u8]) -> Result<Signature, KmsError> {
@@ -334,10 +408,10 @@ impl LocalSoftwareKms {
 impl Kms for LocalSoftwareKms {
     async fn generate_key(&self, name: &str, purpose: KeyPurpose) -> Result<KeyId, KmsError> {
         let id = KeyId::new(name, 1).map_err(|_| KmsError::InvalidKeyId)?;
-        if self.current_sync(name).is_ok() {
-            return Err(KmsError::KeyExists(name.to_owned()));
-        }
-        self.insert_version(id, purpose)
+        self.create_version(|keys| match newest(keys, name) {
+            Some(_) => Err(KmsError::KeyExists(name.to_owned())),
+            None => Ok((id, purpose)),
+        })
     }
 
     async fn wrap(&self, kek_id: &KeyId, plaintext_key: &[u8]) -> Result<WrappedKey, KmsError> {
@@ -375,15 +449,16 @@ impl Kms for LocalSoftwareKms {
     }
 
     async fn rotate(&self, name: &str) -> Result<KeyId, KmsError> {
-        let cur = self.current_sync(name)?;
-        let purpose = {
-            let keys = self.keys.read().map_err(|_| KmsError::Poisoned)?;
-            keys.get(&cur)
+        self.create_version(|keys| {
+            let current =
+                newest(keys, name).ok_or_else(|| KmsError::UnknownKey(name.to_owned()))?;
+            let next = current.next_version().map_err(|_| KmsError::InvalidKeyId)?;
+            let purpose = keys
+                .get(&current)
                 .map(|e| e.purpose)
-                .ok_or_else(|| KmsError::UnknownKey(cur.to_string()))?
-        };
-        let next = cur.next_version().map_err(|_| KmsError::InvalidKeyId)?;
-        self.insert_version(next, purpose)
+                .ok_or_else(|| KmsError::UnknownKey(current.to_string()))?;
+            Ok((next, purpose))
+        })
     }
 
     async fn current(&self, name: &str) -> Result<KeyId, KmsError> {
@@ -584,5 +659,91 @@ mod tests {
             kms.wrap(&kek, &[0u8; 32]).await,
             Err(KmsError::Rand(_))
         ));
+    }
+
+    /// `api` and `control` may be two processes with one key store (M2 contract §2.8).
+    #[tokio::test]
+    async fn two_processes_share_one_key_store() {
+        let d = tmp();
+        let root = d.path().join("root.key");
+        let a = LocalSoftwareKms::init(&root, None).unwrap();
+        let b = LocalSoftwareKms::open(&root, None).unwrap();
+        let from_a = a.generate_key("a", KeyPurpose::Signing).await.unwrap();
+        let from_b = b.generate_key("b", KeyPurpose::Signing).await.unwrap();
+        // Each sees the other's key, and neither write lost one.
+        assert_eq!(b.current("a").await.unwrap(), from_a);
+        assert_eq!(
+            a.public_key(&from_b).await.unwrap(),
+            b.public_key(&from_b).await.unwrap()
+        );
+        assert!(matches!(
+            b.generate_key("a", KeyPurpose::Signing).await,
+            Err(KmsError::KeyExists(_))
+        ));
+        let rotated = b.rotate("a").await.unwrap();
+        assert_eq!(a.current("a").await.unwrap(), rotated);
+        let reopened = LocalSoftwareKms::open(&root, None).unwrap();
+        for key in [&from_a, &from_b, &rotated] {
+            reopened.public_key(key).await.unwrap();
+        }
+
+        // Many at once: one creates the key, the others find it.
+        let created = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let kms = LocalSoftwareKms::open(&root, None).unwrap();
+                        futures::executor::block_on(kms.generate_key("c", KeyPurpose::Signing))
+                            .is_ok()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .filter_map(|thread| thread.join().unwrap().then_some(()))
+                .count()
+        });
+        assert_eq!(created, 1);
+    }
+
+    /// A reader that loaded an older store must not make a creator write that one back.
+    #[test]
+    fn busy_readers_never_make_a_new_key_disappear() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = tmp();
+        let root = d.path().join("root.key");
+        let a = LocalSoftwareKms::init(&root, None).unwrap();
+        let b = LocalSoftwareKms::open(&root, None).unwrap();
+        let id = KeyId::new("signer", 1).unwrap();
+        let signer = a.create_version(|_| Ok((id, KeyPurpose::Signing))).unwrap();
+        let done = AtomicBool::new(false);
+        let made: Vec<KeyId> = std::thread::scope(|scope| {
+            for kms in [&a, &a, &a, &b, &b, &b] {
+                let (signer, done) = (&signer, &done);
+                scope.spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        kms.sign_sync(signer, b"x").unwrap();
+                    }
+                });
+            }
+            let creators = [(&a, "a"), (&b, "b")].map(|(kms, name)| {
+                scope.spawn(move || {
+                    (0..60)
+                        .map(|i| {
+                            let id = KeyId::new(&format!("{name}{i}"), 1).unwrap();
+                            kms.create_version(|_| Ok((id, KeyPurpose::Signing)))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+            });
+            let made = creators.map(|creator| creator.join().unwrap());
+            done.store(true, Ordering::Relaxed);
+            made.into_iter().flat_map(Result::unwrap).collect()
+        });
+        let reopened = LocalSoftwareKms::open(&root, None).unwrap();
+        assert_eq!(made.len(), 120);
+        for key in &made {
+            reopened.public_key_sync(key).unwrap();
+        }
     }
 }

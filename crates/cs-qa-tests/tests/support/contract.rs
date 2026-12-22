@@ -420,6 +420,10 @@ fn migration_set(domain: &DomainId) -> Result<MigrationSet, String> {
         DomainId::Resources => common
             .merge(cs_resources::migrations().map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string()),
+        // M2: so does the authz domain (M2 contract §1.2).
+        DomainId::Authz => common
+            .merge(cs_authz::migrations().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string()),
         _ => Ok(common),
     }
 }

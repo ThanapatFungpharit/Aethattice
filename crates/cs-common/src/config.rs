@@ -14,6 +14,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use thiserror::Error;
+use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -804,6 +805,13 @@ impl Policy {
                 "policy: H + L_p <= S - q fails: {tenant_sampling_interval} + {projection_lag_bound} = {sampling_and_lag} ms > {revocation_staleness} - {consumer_poll_interval} ms (M2 contract §2.5)"
             ));
         }
+        let slowest_tick =
+            heartbeat_interval + heartbeat_publish_budget + 3 * consumer_poll_interval;
+        if projection_lag_bound < slowest_tick {
+            violations.push(format!(
+                "policy: L_p >= h + p + 3q fails: {projection_lag_bound} ms < {slowest_tick} ms (M2 contract §2.5)"
+            ));
+        }
         let write_deadline = self.get(PolicyKey::WriteDeadlineMs);
         if write_deadline >= revocation_staleness {
             violations.push(format!(
@@ -1044,6 +1052,25 @@ fn validate_notifier(n: &NotifierConfig, has_api: bool, errs: &mut Vec<String>) 
 pub struct ClusterConfig {
     #[serde(default = "d_node_count")]
     pub node_count: i64,
+    /// The cluster's ID, the same on every node and never changed: it is part of source positions,
+    /// revocation records and heartbeats (M0 §4). Required by the control role.
+    #[serde(default)]
+    pub id: Option<Uuid>,
+}
+
+/// The control role (M2 contract §0.2). Functions of it that are not built have no key here.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlConfig {
+    pub sources: ControlSources,
+}
+
+/// Connections of the projection updater's restricted database user (M2 contract §0.4).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlSources {
+    pub identity: DomainConfig,
+    pub resources: DomainConfig,
 }
 
 fn d_node_count() -> i64 {
@@ -1052,7 +1079,10 @@ fn d_node_count() -> i64 {
 
 impl Default for ClusterConfig {
     fn default() -> Self {
-        Self { node_count: 1 }
+        Self {
+            node_count: 1,
+            id: None,
+        }
     }
 }
 
@@ -1145,6 +1175,8 @@ struct RawConfig {
     #[serde(default)]
     cluster: ClusterConfig,
     #[serde(default)]
+    control: Option<ControlConfig>,
+    #[serde(default)]
     telemetry: TelemetryConfig,
     #[serde(default)]
     policy: BTreeMap<String, toml::Value>,
@@ -1164,9 +1196,38 @@ pub struct Config {
     /// Recovery-link notifier; `None` means nothing is sent (M1 contract §4, rev 13).
     pub notifier: Option<NotifierConfig>,
     pub cluster: ClusterConfig,
+    pub control: Option<ControlConfig>,
     pub telemetry: TelemetryConfig,
     pub policy: Policy,
     pub locked_policy: BTreeSet<&'static str>,
+}
+
+/// Checks of one database connection; `at` is its place in the file.
+fn validate_domain(at: &str, d: &DomainConfig, errs: &mut Vec<String>) {
+    let url = d.url.expose_secret();
+    if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
+        errs.push(format!(
+            "{at}.url: must be a postgres:// or postgresql:// URL"
+        ));
+    }
+    let p = &d.pool;
+    if !(1..=1000).contains(&p.max_connections) {
+        errs.push(format!("{at}.pool.max_connections: must be 1..=1000"));
+    }
+    if p.min_connections > p.max_connections {
+        errs.push(format!(
+            "{at}.pool.min_connections: must not exceed max_connections"
+        ));
+    }
+    for (k, v, max) in [
+        ("acquire_timeout_ms", p.acquire_timeout_ms, 300_000),
+        ("idle_timeout_ms", p.idle_timeout_ms, 86_400_000),
+        ("statement_timeout_ms", p.statement_timeout_ms, 3_600_000),
+    ] {
+        if v == 0 || v > max {
+            errs.push(format!("{at}.pool.{k}: must be 1..={max}"));
+        }
+    }
 }
 
 fn valid_dns_name(s: &str) -> bool {
@@ -1251,32 +1312,7 @@ impl Config {
                     continue;
                 }
             };
-            let url = d.url.expose_secret();
-            if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
-                errs.push(format!(
-                    "domains.{name}.url: must be a postgres:// or postgresql:// URL"
-                ));
-            }
-            let p = &d.pool;
-            if !(1..=1000).contains(&p.max_connections) {
-                errs.push(format!(
-                    "domains.{name}.pool.max_connections: must be 1..=1000"
-                ));
-            }
-            if p.min_connections > p.max_connections {
-                errs.push(format!(
-                    "domains.{name}.pool.min_connections: must not exceed max_connections"
-                ));
-            }
-            for (k, v, max) in [
-                ("acquire_timeout_ms", p.acquire_timeout_ms, 300_000),
-                ("idle_timeout_ms", p.idle_timeout_ms, 86_400_000),
-                ("statement_timeout_ms", p.statement_timeout_ms, 3_600_000),
-            ] {
-                if v == 0 || v > max {
-                    errs.push(format!("domains.{name}.pool.{k}: must be 1..={max}"));
-                }
-            }
+            validate_domain(&format!("domains.{name}"), &d, &mut errs);
             domains.insert(id, d);
         }
 
@@ -1318,6 +1354,15 @@ impl Config {
             validate_notifier(n, raw.api.is_some(), &mut errs);
         }
 
+        if let Some(control) = &raw.control {
+            for (name, source) in [
+                ("identity", &control.sources.identity),
+                ("resources", &control.sources.resources),
+            ] {
+                validate_domain(&format!("control.sources.{name}"), source, &mut errs);
+            }
+        }
+
         if raw.cluster.node_count < 1 {
             errs.push("cluster.node_count: must be at least 1 (rate-limit fallback limit/N, M1 contract §5)".to_owned());
         }
@@ -1351,6 +1396,7 @@ impl Config {
                 valkey: raw.valkey,
                 notifier: raw.notifier,
                 cluster: raw.cluster,
+                control: raw.control,
                 telemetry: raw.telemetry,
                 policy,
                 locked_policy,
@@ -1359,15 +1405,65 @@ impl Config {
         }
     }
 
+    /// The roles to run: `--dev` starts `control` together with `api` (M2 contract §2.8).
+    pub fn effective_roles(&self, dev: bool) -> BTreeSet<Role> {
+        let mut roles = self.roles.clone();
+        if dev && roles.contains(&Role::Api) {
+            roles.insert(Role::Control);
+        }
+        roles
+    }
+
+    /// What the control role needs and this configuration lacks.
+    fn missing_for_control(&self, dev: bool) -> Vec<String> {
+        let mut missing: Vec<String> = [
+            DomainId::Identity,
+            DomainId::Operations,
+            DomainId::Resources,
+            DomainId::Authz,
+        ]
+        .into_iter()
+        .filter(|domain| !self.domains.contains_key(domain))
+        .map(|domain| format!("domains.{domain}: required by the control role"))
+        .collect();
+        if self.kms.is_none() {
+            missing.push("kms: section required by the control role".to_owned());
+        }
+        if self.cluster.id.is_none() {
+            missing.push(
+                "cluster.id: required by the control role (a UUID, the same on every node)"
+                    .to_owned(),
+            );
+        }
+        if self.control.is_none() && !dev {
+            missing.push(
+                "control.sources: required by the control role; only --dev reads the source domains with their own users"
+                    .to_owned(),
+            );
+        }
+        missing
+    }
+
     /// Checks that depend on the run profile. `[R7]` the `dev_log` notifier writes bearer
     /// secrets, so it is refused unless `cs serve` / `cs check-config` run with `--dev`.
     pub fn check_profile(&self, dev: bool) -> Result<(), ConfigError> {
-        match &self.notifier {
-            Some(n) if n.kind == NotifierKind::DevLog && !dev => Err(ConfigError::Invalid(vec![
+        let mut errs = Vec::new();
+        if let Some(n) = &self.notifier
+            && n.kind == NotifierKind::DevLog
+            && !dev
+        {
+            errs.push(
                 "notifier.kind: \"dev_log\" writes bearer secrets and is only allowed with --dev ([R7])"
                     .to_owned(),
-            ])),
-            _ => Ok(()),
+            );
+        }
+        if self.effective_roles(dev).contains(&Role::Control) {
+            errs.extend(self.missing_for_control(dev));
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError::Invalid(errs))
         }
     }
 
@@ -1827,12 +1923,12 @@ policy = ["idempotency_retention_hours"]
         let explicit = Policy::default()
             .with_value(PolicyKey::TakeoverDelayMs, 700)
             .unwrap()
-            .with_value(PolicyKey::ProjectionLagBoundMs, 400)
+            .with_value(PolicyKey::ProjectionLagBoundMs, 750)
             .unwrap()
             .with_value(PolicyKey::TenantSamplingIntervalMs, 250)
             .unwrap();
         assert_eq!(explicit.takeover_delay_ms(), 700);
-        assert_eq!(explicit.projection_lag_bound_ms(), 400);
+        assert_eq!(explicit.projection_lag_bound_ms(), 750);
         assert_eq!(explicit.tenant_sampling_interval_ms(), 250);
         assert!(explicit.timing_constraint_violations().is_empty());
 
@@ -1847,6 +1943,12 @@ policy = ["idempotency_retention_hours"]
         assert!(
             takeover_too_long.contains("3q + T_t + c + p < S fails"),
             "{takeover_too_long}"
+        );
+        // L_p >= h + p + 3q (750 ms at the defaults), or a live updater would look stopped.
+        let lag_too_short = invalid(&with_policy_lines("projection_lag_bound_ms = 749"));
+        assert!(
+            lag_too_short.contains("L_p >= h + p + 3q fails: 749 ms < 750 ms"),
+            "{lag_too_short}"
         );
         // H + L_p <= S - q: at S = 2000 and q = 100 the sum may reach 1900 ms.
         let lag_at_limit = with_policy_lines(
@@ -1994,7 +2096,52 @@ projection_lag_bound_ms = 1500",
         let dev = Config::from_toml_str(&format!("{g}\n[notifier]\nkind = \"dev_log\"\n")).unwrap();
         let e = dev.check_profile(false).unwrap_err().to_string();
         assert!(e.contains("--dev"), "{e}");
-        assert!(dev.check_profile(true).is_ok());
+        // With --dev the notifier is fine; what is left is about the control role.
+        let left = dev.check_profile(true).unwrap_err().to_string();
+        assert!(
+            !left.contains("dev_log") && left.contains("cluster.id"),
+            "{left}"
+        );
         assert!(invalid(&format!("{}\n[notifier]\nkind = \"dev_log\"\n[notifier.smtp]\nhost = \"h\"\nport = 25\ntls = \"tls\"\nfrom = \"a@b\"\n", g)).contains("not allowed"));
+    }
+
+    #[test]
+    fn the_control_role_names_everything_it_lacks() {
+        let control = good().replace("roles = [\"api\"]", "roles = [\"control\"]");
+        let config = Config::from_toml_str(&control).unwrap();
+        let message = config.check_profile(false).unwrap_err().to_string();
+        for missing in [
+            "domains.resources",
+            "domains.authz",
+            "cluster.id",
+            "control.sources",
+        ] {
+            assert!(message.contains(missing), "{missing}: {message}");
+        }
+        assert!(!message.contains("domains.identity"), "{message}");
+
+        let url = "url = \"postgres://u@localhost:5433/x\"";
+        let complete = format!(
+            "{control}\n[domains.resources]\n{url}\n[domains.authz]\n{url}\n\
+             [cluster]\nid = \"0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\"\n"
+        );
+        // The updater's own database users are optional in development only.
+        let dev = Config::from_toml_str(&complete).unwrap();
+        dev.check_profile(true).unwrap();
+        assert!(dev.check_profile(false).is_err());
+        let sources =
+            format!("[control.sources.identity]\n{url}\n[control.sources.resources]\n{url}\n");
+        let config = Config::from_toml_str(&format!("{complete}{sources}")).unwrap();
+        config.check_profile(false).unwrap();
+        // Functions that are not built cannot be configured (M2 contract §0.2).
+        let placement = format!("{complete}{sources}[control.placement]\n");
+        assert!(invalid(&placement).contains("unknown field"));
+    }
+
+    #[test]
+    fn dev_runs_control_with_api() {
+        let api = Config::from_toml_str(&good()).unwrap();
+        assert!(!api.effective_roles(false).contains(&Role::Control));
+        assert!(api.effective_roles(true).contains(&Role::Control));
     }
 }
