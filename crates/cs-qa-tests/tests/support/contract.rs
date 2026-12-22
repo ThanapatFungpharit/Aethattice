@@ -73,6 +73,9 @@ pub fn server_prepare_args(config: &Path) -> Vec<Vec<String>> {
     ]]
 }
 
+/// Any UUID, the same on every node (M0 rev 11).
+const CLUSTER_ID: &str = "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+
 pub fn config_toml(
     listen_port: u16,
     roles: &[&str],
@@ -91,6 +94,7 @@ pub fn config_toml(
         "[node]\nid = \"{node}\"\nroles = [{roles}]\n\n\
          [api]\nlisten = \"127.0.0.1:{listen_port}\"\nadmin_listen = \"127.0.0.1:{}\"\ndeployment_domain = \"{DEPLOYMENT_DOMAIN}\"\n\n\
          [telemetry]\nlog_format = \"json\"\n\n\
+         [cluster]\nid = \"{CLUSTER_ID}\"\n\n\
          [kms]\nbackend = \"local_software\"\nroot_key_path = \"{}\"\n\n[policy]\n\n[locks]\n\n",
         super::server::free_port(),
         state_dir.join("root.key").display()

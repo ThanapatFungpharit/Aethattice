@@ -248,3 +248,4 @@ OpenTelemetry tracing with W3C trace context propagation, structured JSON logs, 
 - 2026-12-22 rev 13 (TL; from the M2 write fence, `M2-resources-authz.md` §4.5):
   - **Saga steps (§5.4).** `SagaDefinition` gains the optional `prepare`, `is_outdated` and `before_commit`. Stored records do not change.
   - **Outbox (§5.2).** `Outbox::heads` reads the committed heads of a set of tenants by point reads.
+  - **Configuration (§6).** An `api` process with `[domains.authz]` also needs `[cluster].id`, `[kms]` and the domains identity and resources, for the revocation consumer (`M2-resources-authz.md` §2.5). `check-config` names what is missing.

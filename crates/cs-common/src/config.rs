@@ -1444,6 +1444,29 @@ impl Config {
         missing
     }
 
+    /// What an api process with an authz domain lacks for permission decisions, which need the
+    /// revocation feed and the heads of the source domains (M2 contract §2.5).
+    fn missing_for_decisions(&self) -> Vec<String> {
+        if !self.domains.contains_key(&DomainId::Authz) {
+            return Vec::new();
+        }
+        let mut missing: Vec<String> = [DomainId::Identity, DomainId::Resources]
+            .into_iter()
+            .filter(|domain| !self.domains.contains_key(domain))
+            .map(|domain| format!("domains.{domain}: required by the api role with domains.authz"))
+            .collect();
+        if self.kms.is_none() {
+            missing.push("kms: section required by the api role with domains.authz".to_owned());
+        }
+        if self.cluster.id.is_none() {
+            missing.push(
+                "cluster.id: required by the api role with domains.authz (a UUID, the same on every node)"
+                    .to_owned(),
+            );
+        }
+        missing
+    }
+
     /// Checks that depend on the run profile. `[R7]` the `dev_log` notifier writes bearer
     /// secrets, so it is refused unless `cs serve` / `cs check-config` run with `--dev`.
     pub fn check_profile(&self, dev: bool) -> Result<(), ConfigError> {
@@ -1459,6 +1482,8 @@ impl Config {
         }
         if self.effective_roles(dev).contains(&Role::Control) {
             errs.extend(self.missing_for_control(dev));
+        } else if self.roles.contains(&Role::Api) {
+            errs.extend(self.missing_for_decisions());
         }
         if errs.is_empty() {
             Ok(())
@@ -2136,6 +2161,26 @@ projection_lag_bound_ms = 1500",
         // Functions that are not built cannot be configured (M2 contract §0.2).
         let placement = format!("{complete}{sources}[control.placement]\n");
         assert!(invalid(&placement).contains("unknown field"));
+    }
+
+    #[test]
+    fn an_api_process_with_an_authz_domain_names_everything_it_lacks() {
+        // Without an authz domain it takes no decisions.
+        let plain = Config::from_toml_str(&good()).unwrap();
+        plain.check_profile(false).unwrap();
+        let url = "url = \"postgres://u@localhost:5433/x\"";
+        let authz = format!("{}\n[domains.authz]\n{url}\n", good());
+        let config = Config::from_toml_str(&authz).unwrap();
+        let message = config.check_profile(false).unwrap_err().to_string();
+        for missing in ["domains.resources", "cluster.id"] {
+            assert!(message.contains(missing), "{missing}: {message}");
+        }
+        let complete = format!(
+            "{authz}[domains.resources]\n{url}\n\
+             [cluster]\nid = \"0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\"\n"
+        );
+        let config = Config::from_toml_str(&complete).unwrap();
+        config.check_profile(false).unwrap();
     }
 
     #[test]

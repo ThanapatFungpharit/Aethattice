@@ -51,7 +51,7 @@ fn write_config(dir: &tempfile::TempDir, toml: &str) -> PathBuf {
 }
 
 /// Output goes to a file (not a pipe) so a chatty server can never block on a full pipe.
-fn spawn(config_path: &std::path::Path, dir: &tempfile::TempDir) -> Child {
+fn spawn(config_path: &std::path::Path, dir: &tempfile::TempDir, extra: &[&str]) -> Child {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -59,6 +59,7 @@ fn spawn(config_path: &std::path::Path, dir: &tempfile::TempDir) -> Child {
         .expect("log file");
     let mut cmd = Command::new(cs_binary());
     cmd.args(super::contract::server_args(config_path))
+        .args(extra)
         .current_dir(dir.path())
         .env("RUST_BACKTRACE", "1")
         .stdin(Stdio::null())
@@ -93,10 +94,20 @@ fn read_log(dir: &tempfile::TempDir) -> String {
 impl Server {
     /// Start the binary with `config` (built with the listen port `port`) and wait for /healthz.
     pub async fn start(config: &str, port: u16) -> Server {
+        Self::start_with(config, port, &[]).await
+    }
+
+    /// With `--dev`, which runs the control role beside the api role (M2 contract §2.8).
+    #[allow(dead_code)]
+    pub async fn start_dev(config: &str, port: u16) -> Server {
+        Self::start_with(config, port, &["--dev"]).await
+    }
+
+    async fn start_with(config: &str, port: u16, extra: &[&str]) -> Server {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_config(&dir, config);
         prepare(&path, &dir).await;
-        let mut child = spawn(&path, &dir);
+        let mut child = spawn(&path, &dir, extra);
         let base = format!("http://127.0.0.1:{port}");
         let client = http();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -146,7 +157,7 @@ pub async fn run_expect_exit(config: &str, timeout: Duration) -> (ExitStatus, St
             .output()
             .await;
     }
-    let mut child = spawn(&path, &dir);
+    let mut child = spawn(&path, &dir, &[]);
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(s) => s.expect("wait cs"),
         Err(_) => {
