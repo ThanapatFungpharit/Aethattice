@@ -177,7 +177,12 @@ pub struct StepContext {
     pub actor: PrincipalId,
     pub step: &'static str,
     pub input: Arc<Vec<u8>>,
+    /// What [`SagaDefinition::prepare`] returned for this run of the step.
+    pub prepared: Option<Prepared>,
 }
+
+/// A value that a definition hands from `prepare` to its own `apply` and `before_commit`.
+pub type Prepared = Arc<dyn std::any::Any + Send + Sync>;
 
 /// Result of a definition's reconciliation predicate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +210,29 @@ pub trait SagaDefinition: Send + Sync + 'static {
     fn protocol_version(&self) -> i32;
     fn steps(&self) -> Vec<StepDef>;
     fn pivot(&self) -> &'static str;
+
+    /// Before each run of a step's transaction, with no transaction open: work that must not happen
+    /// inside one, such as a permission decision in another domain. An error counts as the step's.
+    /// `again`: the last run was refused because what was prepared [`Self::is_outdated`]. Also runs
+    /// for a step that has committed already but is not recorded; its result is not needed then.
+    fn prepare<'c>(
+        &'c self,
+        _ctx: &'c StepContext,
+        _again: bool,
+    ) -> BoxFuture<'c, Result<Option<Prepared>, DbError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Whether `apply` failed only because what was prepared is outdated. The step is then prepared
+    /// and run once more.
+    fn is_outdated(&self, _error: &DbError) -> bool {
+        false
+    }
+
+    /// The last thing before COMMIT of a step that `apply` ran. An error rolls the step back.
+    fn before_commit(&self, _ctx: &StepContext) -> Result<(), DbError> {
+        Ok(())
+    }
 
     /// Apply `ctx.step` inside `tx` (its domain). Must write at least one outbox event via
     /// `cs_db::outbox::Outbox::append`. Return `Err(DbError::App(..))` for a permanent
@@ -782,6 +810,7 @@ impl SagaExecutor {
             actor: rec.actor,
             step,
             input: Arc::new(rec.doc.input.clone()),
+            prepared: None,
         }
     }
 
@@ -794,33 +823,42 @@ impl SagaExecutor {
     ) -> Result<Option<StepDone>, OpsError> {
         let pool = self.pool(&step.domain)?;
         let (tenant, op) = (rec.tenant_id.into_uuid(), rec.operation_id.into_uuid());
-        let ctx = Arc::new(Self::ctx(rec, step.name));
-        let def = def.clone();
-        let out = pool
-            .transaction(move |tx| {
-                let (def, ctx) = (def.clone(), ctx.clone());
-                Box::pin(async move {
-                    match claim_receipt(tx, tenant, op, ctx.step).await? {
-                        Receipt::Existing(b) => Ok(b.done),
-                        Receipt::Claimed => {
-                            let done = def.apply(&ctx, tx).await?;
-                            if done.outbox.is_empty() {
-                                return Err(DbError::Invalid(format!(
-                                    "step {} wrote no outbox event",
-                                    ctx.step
-                                )));
+        let mut again = false;
+        let out = loop {
+            let mut ctx = Self::ctx(rec, step.name);
+            ctx.prepared = def.prepare(&ctx, again).await?;
+            let ctx = Arc::new(ctx);
+            let result = pool
+                .transaction(|tx| {
+                    let (def, ctx) = (def.clone(), ctx.clone());
+                    Box::pin(async move {
+                        match claim_receipt(tx, tenant, op, ctx.step).await? {
+                            Receipt::Existing(b) => Ok(b.done),
+                            Receipt::Claimed => {
+                                let done = def.apply(&ctx, tx).await?;
+                                if done.outbox.is_empty() {
+                                    return Err(DbError::Invalid(format!(
+                                        "step {} wrote no outbox event",
+                                        ctx.step
+                                    )));
+                                }
+                                let body = StepRecordBody {
+                                    committed: true,
+                                    done: Some(done.clone()),
+                                };
+                                write_receipt(tx, tenant, op, ctx.step, &body).await?;
+                                def.before_commit(&ctx)?;
+                                Ok(Some(done))
                             }
-                            let body = StepRecordBody {
-                                committed: true,
-                                done: Some(done.clone()),
-                            };
-                            write_receipt(tx, tenant, op, ctx.step, &body).await?;
-                            Ok(Some(done))
                         }
-                    }
+                    })
                 })
-            })
-            .await?;
+                .await;
+            match result {
+                Err(error) if !again && def.is_outdated(&error) => again = true,
+                result => break result?,
+            }
+        };
         self.crash_at(CrashPoint::AfterStepTx {
             step: step.name.to_owned(),
             kind: "apply",

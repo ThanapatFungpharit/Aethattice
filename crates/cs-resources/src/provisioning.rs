@@ -9,6 +9,7 @@ use crate::creation::{
     decode, encode, from_ops, resources_pool, resources_step, silent_step, verdict,
 };
 use crate::error::ResourceError;
+use crate::fence::Authority;
 use crate::folder::BucketingPolicy;
 use crate::hierarchy::{self, NewResource, WriteContext};
 use crate::model::SpaceKind;
@@ -17,7 +18,7 @@ use crate::types;
 use cs_common::error::{Error as PlatformError, ErrorCode};
 use cs_common::id::{OperationId, PrincipalId, ResourceId, TenantId, UserId};
 use cs_common::idempotency::IdempotencyKey;
-use cs_db::{DbError, DomainTx};
+use cs_db::{DbError, DomainPool, DomainTx};
 use cs_ops::saga::{
     OpsError, OutboxRef, ReconcileContext, ReconcileVerdict, SagaDefinition, SagaExecutor,
     SagaState, StartSaga, StepContext, StepDef, StepDone,
@@ -183,6 +184,7 @@ impl ProvisioningSaga {
             tenant: ctx.tenant_id,
             actor: None,
             bucketing: self.bucketing,
+            authority: Authority::System,
         };
         let new = NewResource {
             resource_id: input.resource_id,
@@ -202,6 +204,15 @@ impl ProvisioningSaga {
 
 /// The tenant resource, or the personal space of `user`. Two creations at once are stopped by the
 /// unique indexes; the loser finds the other's resource when it is repeated.
+/// The tenant's `core.tenant` resource, once it is provisioned.
+pub async fn tenant_resource(
+    pool: &DomainPool,
+    tenant: TenantId,
+) -> Result<Option<ResourceId>, DbError> {
+    pool.transaction(move |tx| Box::pin(find(tx, tenant, None)))
+        .await
+}
+
 async fn find(
     tx: &mut DomainTx,
     tenant: TenantId,

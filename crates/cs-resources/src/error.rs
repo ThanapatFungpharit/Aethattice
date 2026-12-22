@@ -40,12 +40,25 @@ pub enum ResourceError {
     SpaceHasNoParent,
     #[error(transparent)]
     InvalidName(#[from] crate::name::InvalidName),
+    /// The permission decision of this write is outdated (§4.5). Nothing was written; decide again.
+    #[error("the permission decision is outdated")]
+    StaleDecision,
     /// Any other error (database, encoding, random numbers).
     #[error("{0}")]
     Platform(Box<PlatformError>),
 }
 
 impl ResourceError {
+    /// Whether a transaction failed with [`ResourceError::StaleDecision`].
+    pub fn is_stale(error: &DbError) -> bool {
+        let DbError::App(platform) = error else {
+            return false;
+        };
+        std::error::Error::source(platform.as_ref())
+            .and_then(|cause| cause.downcast_ref())
+            .is_some_and(|cause| matches!(cause, ResourceError::StaleDecision))
+    }
+
     pub fn from_db(error: DbError) -> Self {
         let platform = match error {
             DbError::App(platform) => *platform,
@@ -88,6 +101,8 @@ impl From<ResourceError> for PlatformError {
             }
             ResourceError::CrossSpaceMoveDenied => PlatformError::new(ErrorCode::PermissionDenied)
                 .with_field_error(field("/parent_id", "cross_space_move_denied")),
+            ResourceError::StaleDecision => PlatformError::new(ErrorCode::Unavailable)
+                .with_field_error(field("", "projection_behind")),
             // §9.2 has no errors[] code for these.
             ResourceError::SpaceHasNoParent | ResourceError::InvalidName(_) => {
                 invalid().with_detail(error.to_string())
@@ -153,6 +168,11 @@ mod tests {
                 ResourceError::SpaceHasNoParent,
                 ErrorCode::InvalidRequest,
                 None,
+            ),
+            (
+                ResourceError::StaleDecision,
+                ErrorCode::Unavailable,
+                Some("projection_behind"),
             ),
         ] {
             let recovered = ResourceError::from_db(error.clone().into());

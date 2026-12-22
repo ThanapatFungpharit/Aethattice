@@ -173,6 +173,7 @@ Step idempotency is the framework's job, not the saga author's (rev 2):
 - The framework writes the receipt in the same local transaction as the step's effect.
 - When a step is delivered again, the framework finds the receipt and returns the stored result without re-running the step.
 - The saga author implements only the step body against the transaction handle.
+- Work that must not happen inside a transaction, such as a permission decision in another domain, goes into `prepare` (rev 13). It runs before each run of a step's transaction and hands a value to the step body. If the step fails only because that value is outdated (`is_outdated`), the framework prepares and runs it once more. `before_commit` is the last thing before COMMIT and can still roll the step back. All three are optional.
 
 - The state machine is enforced by compare-and-set on `version`.
   - `compensating` is reachable only from pre-pivot states.
@@ -244,3 +245,6 @@ OpenTelemetry tracing with W3C trace context propagation, structured JSON logs, 
 - 2026-12-22 rev 12 (TL; from the QA review of M2 slice 3, `M2-resources-authz.md` §15.8):
   - **Local KMS (§9).** A process reads the store again under the same lock with which it changes its copy. In rev 11 a slow reader could put an older copy back, and the next key creation then wrote that one.
   - **Outbox activity poll.** `poll_all_shards` is one statement without pages and carries an index hint, because with table statistics the planner scans the table. `poll_shard` is removed.
+- 2026-12-22 rev 13 (TL; from the M2 write fence, `M2-resources-authz.md` §4.5):
+  - **Saga steps (§5.4).** `SagaDefinition` gains the optional `prepare`, `is_outdated` and `before_commit`. Stored records do not change.
+  - **Outbox (§5.2).** `Outbox::heads` reads the committed heads of a set of tenants by point reads.

@@ -2,7 +2,7 @@
 //!
 //! Spec: §6. Contract: `docs/contracts/M2-resources-authz.md` §1.2, §2, §8.7. Status: M2 in progress
 //! (domain schema, permission schemas, projection updater, revocation feed and heartbeat, permission
-//! check).
+//! check, authorized writes).
 
 pub mod artifact;
 pub mod control;
@@ -15,6 +15,7 @@ pub mod heartbeat;
 pub mod projection;
 pub mod schema;
 pub mod updater;
+pub mod write;
 pub mod writer;
 
 use cs_db::migrate::{MigrationError, MigrationSet};

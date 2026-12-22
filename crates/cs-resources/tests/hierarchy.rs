@@ -12,6 +12,7 @@ use cs_db::testing::TestDomains;
 use cs_db::{DbError, DomainPool, DomainTx, TxFuture};
 use cs_resources::error::ResourceError;
 use cs_resources::events::{self, ResourceEvent, SpaceCreated, SpacePolicyChanged};
+use cs_resources::fence::Authority;
 use cs_resources::folder::{BucketingPolicy, bucket_of};
 use cs_resources::hierarchy::{self, NewResource, WriteContext, Written};
 use cs_resources::journal::{self, Operation};
@@ -32,7 +33,7 @@ const FILE: &str = "drive.file";
 #[derive(Clone)]
 struct Tree {
     pool: DomainPool,
-    ctx: WriteContext,
+    ctx: WriteContext<'static>,
 }
 
 async fn setup() -> Option<(TestDomains, Tree)> {
@@ -49,6 +50,7 @@ async fn setup() -> Option<(TestDomains, Tree)> {
             tenant: TenantId::generate().unwrap(),
             actor: Some(id().into_uuid()),
             bucketing: BucketingPolicy::from_policy(&Policy::default()),
+            authority: Authority::System,
         },
     };
     Some((domains, tree))

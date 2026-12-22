@@ -3,8 +3,8 @@
 //! Every function is one step inside the caller's resources-domain transaction (READ COMMITTED) and
 //! writes the resource row, its folder entry, one journal entry and its outbox event together.
 //!
-//! **Authorization is the caller's.** Until the §4.5 write fence exists, no API route may call these
-//! functions.
+//! **Authorization** is decided before the transaction; [`Authority`] fences it (§4.5): every locked
+//! target and ancestor is compared with the decision before anything is written.
 //!
 //! Lock order: the changed resource `FOR UPDATE`, then ancestor chains `FOR SHARE`, then `spaces`
 //! and folder rows, then the journal and outbox counters as late as possible. Two moves that would
@@ -14,6 +14,7 @@
 use crate::ancestors::Chain;
 use crate::error::ResourceError;
 use crate::events::{self, ResourceEvent, SpaceCreated, Tuple};
+use crate::fence::{Authority, RowVersion};
 use crate::folder::{self, BucketingPolicy};
 use crate::journal::{self, JournalPosition, Operation};
 use crate::model::{self, Lock, Resource, ResourceImage, ResourceState, SpaceKind};
@@ -27,11 +28,12 @@ use uuid::Uuid;
 
 /// Who writes, in which tenant, under which policy.
 #[derive(Debug, Clone, Copy)]
-pub struct WriteContext {
+pub struct WriteContext<'a> {
     pub tenant: TenantId,
     /// `None` for system actions.
     pub actor: Option<Uuid>,
     pub bucketing: BucketingPolicy,
+    pub authority: Authority<'a>,
 }
 
 /// A resource to create.
@@ -58,16 +60,18 @@ pub struct Written {
 /// Saga step S1: insert the resource in `creating`, with its owner tuple. No caller can see it.
 pub async fn reserve(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     new: &NewResource,
 ) -> Result<(), DbError> {
     if let Some(parent) = new.parent_id {
-        let parent = destination(tx, ctx.tenant, parent).await?;
+        let parent = destination(tx, ctx, parent).await?;
         let resource_type = types::require(tx, &new.type_name).await?;
         check_accepts(tx, &parent, &new.type_name).await?;
         parent.check_depth(resource_type.container.then_some(0))?;
     } else if new.type_name != types::SPACE && new.type_name != types::TENANT {
         return Err(ResourceError::TypeNotAccepted.into());
+    } else {
+        ctx.authority.check_all(tx, ctx.tenant).await?;
     }
     if new.owner.is_none() != (new.type_name == types::TENANT) {
         return Err(DbError::Invalid(
@@ -108,7 +112,7 @@ pub async fn reserve(
 /// moved since [`reserve`].
 pub async fn activate(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     resource: ResourceId,
     space: Option<SpaceKind>,
 ) -> Result<Written, DbError> {
@@ -131,10 +135,12 @@ pub async fn activate(
     let mut space_id = resource;
     let mut candidate = None;
     if let Some(parent) = before.parent_id {
-        let chain = destination(tx, ctx.tenant, parent).await?;
+        let chain = destination(tx, ctx, parent).await?;
         chain.check_depth(height)?;
         space_id = chain.space();
         candidate = attach(tx, ctx, &after, &chain, height).await?;
+    } else {
+        ctx.authority.check_all(tx, ctx.tenant).await?;
     }
     if resource_type.container {
         folder::create_layout(tx, ctx.tenant, resource).await?;
@@ -207,12 +213,12 @@ pub async fn discard(
 /// Rename. `expected_version` is the caller's `If-Match`.
 pub async fn rename(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     resource: ResourceId,
     name: &ResourceName,
     expected_version: Option<i64>,
 ) -> Result<Written, DbError> {
-    let (before, space_id) = lock_visible(tx, ctx.tenant, resource).await?;
+    let (before, space_id) = lock_visible(tx, ctx, resource).await?;
     if before.state != ResourceState::Active {
         return Err(ResourceError::Trashed.into());
     }
@@ -234,12 +240,12 @@ pub async fn rename(
 /// it.
 pub async fn move_to(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     resource: ResourceId,
     new_parent: ResourceId,
     expected_version: Option<i64>,
 ) -> Result<Written, DbError> {
-    let (before, space_id) = lock_visible(tx, ctx.tenant, resource).await?;
+    let (before, space_id) = lock_visible(tx, ctx, resource).await?;
     if before.state != ResourceState::Active {
         return Err(ResourceError::Trashed.into());
     }
@@ -264,14 +270,14 @@ pub async fn move_to(
 /// trashed (§7.3).
 pub async fn trash(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     resource: ResourceId,
     expected_version: Option<i64>,
 ) -> Result<Written, DbError> {
     let actor = ctx
         .actor
         .ok_or_else(|| DbError::Invalid("a trashed resource records who trashed it".into()))?;
-    let (before, space_id) = lock_visible(tx, ctx.tenant, resource).await?;
+    let (before, space_id) = lock_visible(tx, ctx, resource).await?;
     check_version(&before, expected_version)?;
     let resource_type = types::require(tx, &before.type_name).await?;
     if !before.state.can_become(ResourceState::Trashed)
@@ -296,19 +302,16 @@ pub async fn trash(
 /// Restore: `trashed → active`, under the old parent or under `new_parent` with the move checks.
 pub async fn restore(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     resource: ResourceId,
     new_parent: Option<ResourceId>,
     expected_version: Option<i64>,
 ) -> Result<Written, DbError> {
-    let before = model::load(tx, ctx.tenant, resource, Lock::Update)
-        .await?
-        .filter(|r| !r.state.is_invisible())
-        .ok_or(ResourceError::NotFound)?;
+    let before = lock_target(tx, ctx, resource).await?;
     let new_parent = new_parent.filter(|parent| before.parent_id != Some(*parent));
     // In place, a trashed ancestor is reported before anything about the resource itself (§7.5).
     let space_id = match before.parent_id {
-        Some(parent) if new_parent.is_none() => destination(tx, ctx.tenant, parent).await?.space(),
+        Some(parent) if new_parent.is_none() => destination(tx, ctx, parent).await?.space(),
         _ => resource,
     };
     check_version(&before, expected_version)?;
@@ -321,7 +324,7 @@ pub async fn restore(
     if let Some(new_parent) = new_parent {
         // The old parent may itself be trashed: only its space matters here.
         let source_space = match before.parent_id {
-            Some(parent) => Chain::lock(tx, ctx.tenant, parent)
+            Some(parent) => Chain::lock(tx, ctx.tenant, parent, ctx.authority)
                 .await?
                 .ok_or_else(|| DbError::Invalid("corrupt hierarchy: missing parent".into()))?
                 .space(),
@@ -348,7 +351,7 @@ pub async fn restore(
 /// entries, counters and heights.
 async fn relocate(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     operation: Operation,
     before: &Resource,
     mut after: Resource,
@@ -358,7 +361,7 @@ async fn relocate(
     let Some(old_parent) = before.parent_id else {
         return Err(ResourceError::SpaceHasNoParent.into());
     };
-    let chain = Chain::lock(tx, ctx.tenant, new_parent)
+    let chain = Chain::lock(tx, ctx.tenant, new_parent, ctx.authority)
         .await?
         .ok_or(ResourceError::NotFound)?;
     // Before the visibility check: a trashed resource is on its own chain during a restore.
@@ -384,7 +387,7 @@ async fn relocate(
 /// more buckets.
 async fn attach(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     resource: &Resource,
     chain: &Chain,
     height: Option<i16>,
@@ -400,7 +403,7 @@ async fn attach(
 
 async fn report(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     candidate: Option<ResourceId>,
 ) -> Result<(), DbError> {
     match candidate {
@@ -409,19 +412,33 @@ async fn report(
     }
 }
 
+/// Lock the resource being changed and compare it with the decision. `not_found` when no caller can
+/// see it.
+async fn lock_target(
+    tx: &mut DomainTx,
+    ctx: &WriteContext<'_>,
+    resource: ResourceId,
+) -> Result<Resource, DbError> {
+    let found = model::load(tx, ctx.tenant, resource, Lock::Update)
+        .await?
+        .ok_or(ResourceError::NotFound)?;
+    ctx.authority.check(resource, &RowVersion::from(&found))?;
+    if found.state.is_invisible() {
+        return Err(ResourceError::NotFound.into());
+    }
+    Ok(found)
+}
+
 /// Lock a resource for a write and return it with its space. `not_found` when no caller can see it,
 /// `resource_trashed` when an ancestor is trashed; its own state is the caller's to check.
 async fn lock_visible(
     tx: &mut DomainTx,
-    tenant: TenantId,
+    ctx: &WriteContext<'_>,
     resource: ResourceId,
 ) -> Result<(Resource, ResourceId), DbError> {
-    let found = model::load(tx, tenant, resource, Lock::Update)
-        .await?
-        .filter(|r| !r.state.is_invisible())
-        .ok_or(ResourceError::NotFound)?;
+    let found = lock_target(tx, ctx, resource).await?;
     let space = match found.parent_id {
-        Some(parent) => destination(tx, tenant, parent).await?.space(),
+        Some(parent) => destination(tx, ctx, parent).await?.space(),
         None => resource,
     };
     Ok((found, space))
@@ -430,10 +447,10 @@ async fn lock_visible(
 /// Lock a container and its ancestors; all of them have to be active.
 async fn destination(
     tx: &mut DomainTx,
-    tenant: TenantId,
+    ctx: &WriteContext<'_>,
     container: ResourceId,
 ) -> Result<Chain, DbError> {
-    let chain = Chain::lock(tx, tenant, container)
+    let chain = Chain::lock(tx, ctx.tenant, container, ctx.authority)
         .await?
         .ok_or(ResourceError::NotFound)?;
     chain.check_visible()?;
@@ -508,7 +525,7 @@ async fn append_event(
 /// Record the mutation and emit its event and, if any, the bucketing candidate.
 async fn finish(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     operation: Operation,
     before: &Resource,
     after: Resource,
@@ -528,7 +545,7 @@ async fn finish(
 /// Write the journal entry and the resource row. Returns the row as stored and its event.
 async fn record(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     operation: Operation,
     before: &Resource,
     mut after: Resource,

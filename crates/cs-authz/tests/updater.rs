@@ -17,6 +17,7 @@ use cs_db::outbox::{NewEvent, Outbox, OutboxActivity};
 use cs_db::testing::TestDomains;
 use cs_identity::admin::{IdentityAdmin, Member, NewUser, UserKind};
 use cs_kms::{Kms, LocalSoftwareKms};
+use cs_resources::fence::Authority;
 use cs_resources::folder::BucketingPolicy;
 use cs_resources::hierarchy::{self, NewResource, WriteContext};
 use cs_resources::model::SpaceKind;
@@ -168,7 +169,7 @@ impl Env {
 
     async fn create(
         &self,
-        ctx: WriteContext,
+        ctx: WriteContext<'static>,
         type_name: &'static str,
         parent: Option<ResourceId>,
     ) -> ResourceId {
@@ -410,6 +411,7 @@ async fn resources_are_projected_and_a_subtree_is_revoked_by_one_record() {
         tenant: TenantId::generate().unwrap(),
         actor: Some(owner),
         bucketing: BucketingPolicy::from_policy(&Policy::default()),
+        authority: Authority::System,
     };
     let space = env.create(ctx, "core.space", None).await;
     let folder = env.create(ctx, "drive.folder", Some(space)).await;

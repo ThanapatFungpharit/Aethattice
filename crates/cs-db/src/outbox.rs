@@ -186,6 +186,26 @@ impl Outbox {
         })
     }
 
+    /// The statement of [`Self::heads`]: point reads, whatever the statistics say.
+    pub const HEADS: &str = "/*+ IndexScan(outbox_counters outbox_counters_pkey) */ \
+         SELECT tenant_id, partition, next_sequence - 1 FROM outbox_counters \
+         WHERE tenant_id = ANY($1) AND partition = ANY($2)";
+
+    /// The heads `(tenant, partition, sequence)` of every source partition of `tenants` that has
+    /// events. Every sequence up to a head has committed.
+    pub async fn heads(
+        pool: &DomainPool,
+        tenants: &[Uuid],
+    ) -> Result<Vec<(Uuid, i32, i64)>, DbError> {
+        let count = i32::try_from(OUTBOX_PARTITIONS).unwrap_or(i32::MAX);
+        let partitions: Vec<i32> = (0..count).collect();
+        Ok(sqlx::query_as(Self::HEADS)
+            .bind(tenants)
+            .bind(partitions)
+            .fetch_all(pool.raw())
+            .await?)
+    }
+
     /// Read up to `limit` events of source partition `(tenant_id, partition)` with
     /// `sequence > after`, in order. Fails with [`DbError::OutboxGap`] if any sequence between
     /// `after` and the committed head is missing. `tenant_id = Uuid::nil()` reads domain-level

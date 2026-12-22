@@ -2,8 +2,10 @@
 //! saga driver.
 
 use cs_authz::control::{Control, Timing, WhileActive};
+use cs_authz::decision::Decisions;
 use cs_authz::updater::{Provision, Provisioner, SourceDomain};
-use cs_common::config::Config;
+use cs_authz::write::Writes;
+use cs_common::config::{Config, PolicyKey};
 use cs_common::error::Error;
 use cs_common::vector::DomainId;
 use cs_db::{DomainPool, RetryPolicy};
@@ -41,11 +43,33 @@ impl Provisioner for Sagas {
     }
 }
 
-fn executor(cfg: &Config, pools: &BTreeMap<DomainId, DomainPool>) -> Result<SagaExecutor, String> {
+fn executor(
+    cfg: &Config,
+    cluster_id: uuid::Uuid,
+    pools: &BTreeMap<DomainId, DomainPool>,
+) -> Result<SagaExecutor, String> {
     let operations = pool(pools, &DomainId::Operations)?;
     let bucketing = BucketingPolicy::from_policy(&cfg.policy);
+    let own = |domain: DomainId| -> Result<SourceDomain, String> {
+        Ok(SourceDomain {
+            pool: pool(pools, &domain)?,
+            cluster_id,
+            domain,
+        })
+    };
+    let budget = |key| Duration::from_millis(cfg.policy.get(key).unsigned_abs());
+    let authz = pool(pools, &DomainId::Authz)?;
+    let authorizer = Arc::new(Writes::new(
+        Decisions::new(authz, budget(PolicyKey::ProjectionWaitBudgetMs)),
+        own(DomainId::Identity)?,
+        own(DomainId::Resources)?,
+        budget(PolicyKey::WriteDeadlineMs),
+    ));
     let definitions: [Arc<dyn SagaDefinition>; 3] = [
-        Arc::new(CreationSaga { bucketing }),
+        Arc::new(CreationSaga {
+            bucketing,
+            authorizer,
+        }),
         Arc::new(ProvisioningSaga::tenant_bootstrap(bucketing)),
         Arc::new(ProvisioningSaga::personal_space(bucketing)),
     ];
@@ -106,7 +130,7 @@ pub fn build(
             "[control.sources] not configured: the updater reads the source domains with their own users (--dev only)"
         );
     }
-    let executor = Arc::new(executor(cfg, &pools)?);
+    let executor = Arc::new(executor(cfg, cluster_id, &pools)?);
     let reconciler = Reconciler::new(executor.clone());
     let while_active: WhileActive = Arc::new(move || {
         let reconciler = reconciler.clone();

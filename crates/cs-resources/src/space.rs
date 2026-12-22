@@ -7,6 +7,7 @@
 use crate::ancestors::Chain;
 use crate::error::ResourceError;
 use crate::events::{self, SpacePolicyChanged};
+use crate::fence::Authority;
 use crate::hierarchy::WriteContext;
 use crate::model::SpaceKind;
 use crate::types;
@@ -68,7 +69,7 @@ pub async fn policy(
     tenant: TenantId,
     space: ResourceId,
 ) -> Result<SpacePolicy, DbError> {
-    check_space(tx, tenant, space).await?;
+    check_space(tx, tenant, space, Authority::System).await?;
     load(tx, tenant, space, Lock::Share).await
 }
 
@@ -76,13 +77,13 @@ pub async fn policy(
 /// position when nothing had to change.
 pub async fn change_policy(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     space: ResourceId,
     moves_in: Option<MoveRule>,
     moves_out: Option<MoveRule>,
     expected_version: Option<i64>,
 ) -> Result<(SpacePolicy, Option<OutboxPosition>), DbError> {
-    check_space(tx, ctx.tenant, space).await?;
+    check_space(tx, ctx.tenant, space, ctx.authority).await?;
     let before = load(tx, ctx.tenant, space, Lock::Update).await?;
     if expected_version.is_some_and(|version| version != before.version) {
         return Err(ResourceError::PreconditionFailed.into());
@@ -162,8 +163,9 @@ async fn check_space(
     tx: &mut DomainTx,
     tenant: TenantId,
     space: ResourceId,
+    authority: Authority<'_>,
 ) -> Result<(), DbError> {
-    let chain = Chain::lock(tx, tenant, space)
+    let chain = Chain::lock(tx, tenant, space, authority)
         .await?
         .filter(|chain| chain.container().type_name == types::SPACE)
         .ok_or(ResourceError::NotFound)?;

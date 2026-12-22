@@ -1,6 +1,7 @@
 //! Ancestor walk, depth rule and container heights (M2 contract §7.2, §7.4).
 
 use crate::error::ResourceError;
+use crate::fence::{Authority, RowVersion};
 use crate::model::ResourceState;
 use cs_common::id::{ResourceId, TenantId};
 use cs_db::{DbError, DomainTx};
@@ -17,6 +18,8 @@ pub struct Ancestor {
     pub container_height: i16,
 }
 
+type LockedRow = (Option<Uuid>, String, String, i16, i64, i64, bool);
+
 /// A container and its ancestors up to the space root; never empty. Its length is the depth of
 /// the container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,11 +27,13 @@ pub struct Chain(Vec<Ancestor>);
 
 impl Chain {
     /// Read `start` and its ancestors, one `SELECT … FOR SHARE` per hop, so each hop reads the
-    /// latest committed row after locking it. `None` when `start` does not exist.
+    /// latest committed row after locking it, and compare each with the decision behind the write
+    /// (§4.5). `None` when `start` does not exist.
     pub async fn lock(
         tx: &mut DomainTx,
         tenant: TenantId,
         start: ResourceId,
+        authority: Authority<'_>,
     ) -> Result<Option<Self>, DbError> {
         let corrupt = |what: &str| DbError::Invalid(format!("corrupt hierarchy: {what}"));
         let mut chain: Vec<Ancestor> = Vec::new();
@@ -37,24 +42,43 @@ impl Chain {
             if chain.len() == MAX_DEPTH {
                 return Err(corrupt("deeper than 256"));
             }
-            let row: Option<(Option<Uuid>, String, String, i16)> = sqlx::query_as(
-                "SELECT parent_id, type_name, state, container_height FROM resources \
+            let row: Option<LockedRow> = sqlx::query_as(
+                "SELECT parent_id, type_name, state, container_height, acl_version, generation, \
+                 inherit FROM resources \
                  WHERE tenant_id = $1 AND resource_id = $2 FOR SHARE",
             )
             .bind(tenant.as_uuid())
             .bind(resource_id.as_uuid())
             .fetch_optional(tx.conn())
             .await?;
-            let Some((parent_id, type_name, state, container_height)) = row else {
+            let Some((
+                parent_id,
+                type_name,
+                state,
+                container_height,
+                acl_version,
+                generation,
+                inherit,
+            )) = row
+            else {
                 if chain.is_empty() {
                     return Ok(None);
                 }
                 return Err(corrupt("missing ancestor"));
             };
+            let state = ResourceState::parse(&state).ok_or_else(|| corrupt("state"))?;
+            let version = RowVersion {
+                parent_id,
+                acl_version,
+                generation,
+                inherit,
+                state,
+            };
+            authority.check(resource_id, &version)?;
             chain.push(Ancestor {
                 resource_id,
                 type_name,
-                state: ResourceState::parse(&state).ok_or_else(|| corrupt("state"))?,
+                state,
                 container_height,
             });
             next = parent_id

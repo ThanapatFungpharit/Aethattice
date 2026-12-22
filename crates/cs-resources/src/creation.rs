@@ -4,11 +4,12 @@
 //! resources-domain steps today; M3 puts the content steps between them. Before the pivot a failure
 //! is compensated to `purged`.
 //!
-//! **Authorization is the caller's.** The §4.5 write fence has to run inside both steps; until it
-//! exists no API route may call [`create`].
+//! **Authorization**: each step takes its own permission decision before its transaction and is fenced
+//! by it (§4.5), so a revocation between the steps stops the creation.
 
 use crate::error::ResourceError;
 use crate::events::{self, SagaStep};
+use crate::fence::{Authority, Authorizer, Fence, StepRequest};
 use crate::folder::BucketingPolicy;
 use crate::hierarchy::{self, NewResource, WriteContext};
 use crate::model::{self, Lock, Resource, ResourceState, SpaceKind};
@@ -17,17 +18,18 @@ use crate::types;
 use cs_common::error::{Error as PlatformError, ErrorCode};
 use cs_common::id::{OperationId, PrincipalId, ResourceId, TenantId};
 use cs_common::idempotency::IdempotencyKey;
-use cs_common::vector::DomainId;
+use cs_common::vector::{ConsistencyVector, DomainId};
 use cs_db::idempotency::RequestDigest;
 use cs_db::{DbError, DomainPool, DomainTx};
 use cs_ops::saga::{
-    MAX_DOC_BYTES, OpsError, OutboxRef, ReconcileContext, ReconcileVerdict, SagaDefinition,
-    SagaExecutor, SagaState, StartSaga, StepContext, StepDef, StepDone,
+    MAX_DOC_BYTES, OpsError, OutboxRef, Prepared, ReconcileContext, ReconcileVerdict,
+    SagaDefinition, SagaExecutor, SagaState, StartSaga, StepContext, StepDef, StepDone,
 };
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 
 pub const SAGA_TYPE: &str = "resources.create";
 const PROTOCOL_VERSION: i32 = 1;
@@ -51,6 +53,9 @@ pub struct CreateRequest {
     pub tenant: TenantId,
     /// The caller, who becomes creator and owner.
     pub principal: PrincipalId,
+    pub session: Option<Uuid>,
+    /// The positions the request depends on (§3.4).
+    pub context: ConsistencyVector,
     pub key: IdempotencyKey,
     pub digest: RequestDigest,
     pub target: Target,
@@ -83,6 +88,8 @@ struct Input {
     /// `None` for a shared space.
     parent_id: Option<ResourceId>,
     name: String,
+    session: Option<Uuid>,
+    context: ConsistencyVector,
 }
 
 /// The pivot's stored result. Records live at least 24 hours, so new fields need a serde default.
@@ -114,6 +121,8 @@ pub async fn create(
         type_name,
         parent_id,
         name: request.name.as_str().to_owned(),
+        session: request.session,
+        context: request.context,
     };
     let operation_id = executor
         .start(StartSaga {
@@ -200,6 +209,7 @@ fn principal_key(
 #[derive(Debug, Clone)]
 pub struct CreationSaga {
     pub bucketing: BucketingPolicy,
+    pub authorizer: Arc<dyn Authorizer>,
 }
 
 impl CreationSaga {
@@ -210,6 +220,7 @@ impl CreationSaga {
             tenant: ctx.tenant_id,
             actor: Some(actor),
             bucketing: self.bucketing,
+            authority: Authority::Decided(fence_of(ctx)?),
         };
         match ctx.step {
             RESERVE => {
@@ -255,6 +266,38 @@ impl SagaDefinition for CreationSaga {
         ACTIVATE
     }
 
+    fn prepare<'c>(
+        &'c self,
+        ctx: &'c StepContext,
+        again: bool,
+    ) -> BoxFuture<'c, Result<Option<Prepared>, DbError>> {
+        Box::pin(async move {
+            let input: Input = decode(&ctx.input)?;
+            let request = StepRequest {
+                tenant: ctx.tenant_id,
+                user: ctx.actor.into_uuid(),
+                session: input.session,
+                resource: input.parent_id,
+                permission: match input.parent_id {
+                    Some(_) => "create_child",
+                    None => "create_space",
+                },
+                context: input.context,
+                again,
+            };
+            let fence = self.authorizer.authorize(request).await;
+            Ok(Some(Arc::new(fence.map_err(DbError::App)?) as Prepared))
+        })
+    }
+
+    fn is_outdated(&self, error: &DbError) -> bool {
+        ResourceError::is_stale(error)
+    }
+
+    fn before_commit(&self, ctx: &StepContext) -> Result<(), DbError> {
+        Ok(fence_of(ctx)?.check_deadline()?)
+    }
+
     fn apply<'c>(
         &'c self,
         ctx: &'c StepContext,
@@ -298,6 +341,14 @@ impl SagaDefinition for CreationSaga {
             Ok(verdict(consistent, ctx.state, &state))
         })
     }
+}
+
+/// The decision that `prepare` took for this run.
+fn fence_of(ctx: &StepContext) -> Result<&Fence, DbError> {
+    ctx.prepared
+        .as_deref()
+        .and_then(|prepared| prepared.downcast_ref())
+        .ok_or_else(|| DbError::Invalid("a creation step has no permission decision".into()))
 }
 
 // Shared with the provisioning sagas.
