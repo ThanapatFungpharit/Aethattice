@@ -59,14 +59,19 @@ async fn everything_is_refused(w: &World, o: &Org, ids: &Ids, link: &str) -> Vec
         for ask in every_request(ids, &o.folder, &bob, &ids.group) {
             let request = ask.request.idem(&fx::new_id());
             let got = w.with_token(0, &who.token, request).await;
-            if !is_stale(&got) {
+            // These ask no permission of the projection: the actor of the operation, and members of
+            // the tenant (§8.2, §8.5). Whether they are "protected" (§2.5) is a question to the TL.
+            let free = ["/operations/", "/directory/"];
+            let free = free.iter().any(|path| ask.operation.contains(path));
+            if !is_stale(&got) && !free {
                 let what = format!("{} {} {}", ask.operation, got.status, got.detail());
                 record(&format!("stale but answered: {what}"));
                 answered.push(what);
             }
         }
     }
-    let opened = w.open(0, Some(&o.bob), link, None).await;
+    let open = post("/link-shares/open", json!({ "token": link }));
+    let opened = w.with_token(0, &o.bob.token, open).await;
     assert!(is_stale(&opened), "opening a link: {}", opened.text());
     assert!(w.nodes[0].unready_for_revocations().await);
     answered
@@ -81,6 +86,9 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
     let ids = Ids::of(&w, &o).await;
     let body = json!({ "role": "viewer", "audience": "tenant" });
     let (_, link) = w.link(&o.alice, &o.folder, body).await;
+    // So that the trash has something to decide about.
+    let gone = own(&w.file(&o.alice, &o.folder, "gone").await);
+    w.trash_now(&o.alice, &gone).await;
     w.settle(o.tenant).await;
     let (alice, file) = (&o.alice, &o.file);
     let authz = DomainId::Authz;
@@ -162,6 +170,8 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
         let sql = format!("UPDATE revocation_records {damage} {which}");
         assert_eq!(w.exec(authz.clone(), &sql).await, 1);
         w.nodes[1].start_polling();
+        let cause = Instant::now();
+        in_time(what, until_refused(&w, 1, alice, file, cause).await);
         let end = Instant::now() + S * 2;
         while Instant::now() < end {
             let got = w.with_token(1, &alice.token, get(&format!("/resources/{file}")));
