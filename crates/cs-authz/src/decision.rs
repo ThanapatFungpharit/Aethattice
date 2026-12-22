@@ -538,6 +538,15 @@ impl Decisions {
             .await
     }
 
+    /// Whether this process may serve requests of the tenant now (§2.5). Every decision asks it too;
+    /// this is for requests that are answered without one.
+    pub async fn admit(&self, tenant: TenantId) -> Result<(), Box<Error>> {
+        match &self.currency {
+            Currency::Consumer(consumer) => consumer.admit(tenant).await,
+            Currency::WriteHeads => Ok(()),
+        }
+    }
+
     /// The epochs in force, for a consistency context.
     pub async fn epochs(&self, tenant: TenantId) -> Result<Epochs, Box<Error>> {
         if let Currency::Consumer(consumer) = &self.currency
