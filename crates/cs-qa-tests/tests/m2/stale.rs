@@ -204,6 +204,11 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
     let old = w.texts(authz.clone(), read).await.remove(0);
     let (envelope, sequence) = old.split_once(' ').unwrap();
     let generation = w.usurp_writer().await;
+    // Something to apply, for the updater of the old writer.
+    let body = json!({ "subject": o.bob.subject(), "role": "viewer" });
+    let share = post(&format!("/resources/{file}/shares"), body);
+    let share = share.idem(&fx::new_id());
+    w.with_token(0, &alice.token, share).await.expect(201);
     let both_ended = || async { fx::lock(&w.ended).len() == 2 };
     w.until("updater and publisher stop", 10, both_ended).await;
     let newest = "SELECT max(writer_generation) FROM heartbeat";

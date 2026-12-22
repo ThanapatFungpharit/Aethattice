@@ -23,7 +23,7 @@ pub struct Org {
 }
 
 pub async fn org(w: &World) -> Org {
-    let tenant = w.tenant("org").await;
+    let tenant = w.tenant().await;
     let admin = w.user(tenant, &fx::uniq("admin"), MEMBER).await;
     w.grant_admin(&admin).await;
     let alice = w.user(tenant, &fx::uniq("alice"), MEMBER).await;

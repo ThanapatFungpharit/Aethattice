@@ -1090,14 +1090,15 @@ impl World {
 
     // ------------------------------------------------------------------ tenants and users
 
+    /// A tenant as identity makes it; its resources follow by sagas.
+    pub async fn bare_tenant(&self) -> TenantId {
+        let made = self.admin.create_tenant(&uniq("tenant")).await;
+        made.unwrap().tenant_id
+    }
+
     /// A tenant whose tenant resource is there.
-    pub async fn tenant(&self, name: &str) -> TenantId {
-        let tenant = self
-            .admin
-            .create_tenant(&uniq(name))
-            .await
-            .unwrap()
-            .tenant_id;
+    pub async fn tenant(&self) -> TenantId {
+        let tenant = self.bare_tenant().await;
         self.until("the tenant resource", 60, || async move {
             let found = provisioning::tenant_resource(&self.pools.resources, tenant).await;
             found.unwrap().is_some()
