@@ -52,21 +52,26 @@ fn in_time(what: &str, refused: Duration) {
 }
 
 /// Every protected endpoint refuses, and `/readyz` says why.
-async fn everything_is_refused(w: &World, o: &Org, ids: &Ids, link: &str) -> Vec<String> {
+/// Rev 24: every request with an access token to a route of M2, also those that this process does
+/// not decide, and `replay`, a creation that was carried out before.
+async fn everything_is_refused(
+    w: &World,
+    o: &Org,
+    ids: &Ids,
+    link: &str,
+    replay: &Req,
+) -> Vec<String> {
     let mut answered = Vec::new();
+    let again = w.with_token(0, &o.alice.token, replay.clone()).await;
+    if !is_stale(&again) {
+        answered.push(format!("a repeated creation {}", again.status));
+    }
     let bob = o.bob.id.to_string();
     for who in [&o.alice, &o.admin] {
         for ask in every_request(ids, &o.folder, &bob, &ids.group) {
             let request = ask.request.idem(&fx::new_id());
             let got = w.with_token(0, &who.token, request).await;
-            // These ask no permission of the projection: the actor of the operation, and members of
-            // the tenant (§8.2, §8.5). Whether they are "protected" (§2.5) is a question to the TL.
-            let free = ["/operations/", "/directory/"];
-            let free = free.iter().any(|path| ask.operation.contains(path));
-            // An empty trash: there was nothing to decide.
-            let empty = ask.operation == "GET /trash" && got.status == 200;
-            let free = free || empty && got.items().is_empty();
-            if !is_stale(&got) && !free {
+            if !is_stale(&got) {
                 let what = format!("{} {} {}", ask.operation, got.status, got.detail());
                 record(&format!("stale but answered: {what}"));
                 answered.push(what);
@@ -89,6 +94,10 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
     let ids = Ids::of(&w, &o).await;
     let body = json!({ "role": "viewer", "audience": "tenant" });
     let (_, link) = w.link(&o.alice, &o.folder, body).await;
+    let body = json!({ "parent_id": o.folder, "type": "drive.file", "name": "once" });
+    let replay = post("/resources", body).idem(&fx::new_id());
+    let made = w.with_token(0, &o.alice.token, replay.clone()).await;
+    let made = made.expect(201).id();
     // So that the trash has something to decide about.
     let gone = own(&w.file(&o.alice, &o.folder, "gone").await);
     w.trash_now(&o.alice, &gone).await;
@@ -101,6 +110,8 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
         }
     };
     current().await;
+    let again = w.with_token(0, &alice.token, replay.clone()).await;
+    assert_eq!(again.expect(201).id(), made);
     assert_eq!(w.nodes[0].ready().await.status, 200);
 
     // (a) No heartbeat.
@@ -112,7 +123,7 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
             until_refused(&w, node, alice, file, cause).await,
         );
     }
-    let mut answered = everything_is_refused(&w, &o, &ids, &link).await;
+    let mut answered = everything_is_refused(&w, &o, &ids, &link, &replay).await;
     w.heartbeat.start();
     let recovered = until_answered(&w, 0, alice, file, Instant::now()).await;
     record(&format!(
@@ -133,7 +144,7 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
             until_refused(&w, node, alice, file, cause).await,
         );
     }
-    answered.extend(everything_is_refused(&w, &o, &ids, &link).await);
+    answered.extend(everything_is_refused(&w, &o, &ids, &link, &replay).await);
     w.updater.start();
     current().await;
 
@@ -257,11 +268,66 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
             w.nodes[node].stale()
         ));
     }
-    answered.extend(everything_is_refused(&w, &o, &ids, &link).await);
+    answered.extend(everything_is_refused(&w, &o, &ids, &link, &replay).await);
     w.finish().await;
     answered.sort();
     answered.dedup();
     assert!(answered.is_empty(), "a stale node answered: {answered:#?}");
+}
+
+/// §2.5: "zero stale allows beyond S", also for a tenant that nobody used for a while. One source
+/// partition of the tenant stands still, because of an event that the updater does not know, and
+/// the updater itself lives. The revocation in it is older than S when the first request comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_tenant_is_not_served_from_before_a_stuck_revocation() {
+    let old = Duration::from_secs(10);
+    let opts = Opts {
+        staleness_ms: 10_000,
+        ..Opts::timed(1)
+    };
+    let Some(w) = World::new(opts).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    let share = w.share(&o.alice, &o.file, &o.bob, "viewer").await;
+    w.settle(o.tenant).await;
+    let read = || w.with_token(0, &o.bob.token, get(&format!("/resources/{}", o.file)));
+    read().await.expect(200);
+
+    // L_p is 5 s here, so the node does not notice that the updater stands still for a moment.
+    w.updater.stop().await;
+    w.unshare(&o.alice, &o.file, &share).await.expect(200);
+    let revoked = Instant::now();
+    let unknown = format!(
+        "UPDATE outbox SET event_version = 99 WHERE tenant_id = '{0}' AND partition_key = '{1}' \
+         AND sequence = (SELECT max(sequence) FROM outbox \
+         WHERE tenant_id = '{0}' AND partition_key = '{1}')",
+        o.tenant, o.file
+    );
+    assert_eq!(w.exec(DomainId::Resources, &unknown).await, 1);
+    w.updater.start();
+    // Longer than S, and longer than a tenant without requests is sampled (10 s).
+    tokio::time::sleep(old + Duration::from_secs(3)).await;
+    assert_eq!(w.nodes[0].stale(), None, "the updater lives");
+    let mut allowed = Vec::new();
+    let end = Instant::now() + old;
+    while Instant::now() < end {
+        let got = read().await;
+        if got.status == 200 {
+            allowed.push(revoked.elapsed());
+        } else {
+            assert!([404, 503].contains(&got.status), "{}", got.text());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    record(&format!(
+        "idle tenant, stuck revocation: allowed n={} from_ms={:.0} to_ms={:.0} after it, S=10000",
+        allowed.len(),
+        allowed.first().map_or(0.0, |at| ms(*at)),
+        allowed.last().map_or(0.0, |at| ms(*at))
+    ));
+    w.finish().await;
+    assert!(allowed.is_empty(), "allowed after S: {allowed:?}");
 }
 
 /// Rev 22: disabling a user returns a consistency token. A read that carries it never sees the

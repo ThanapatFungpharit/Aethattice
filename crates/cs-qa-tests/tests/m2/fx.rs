@@ -40,7 +40,7 @@ use cs_common::id::{OperationId, ResourceId, SessionId, TenantId, UserId, new_v7
 use cs_common::secret::Secret;
 use cs_common::vector::{ConsistencyVector, DomainId};
 use cs_db::migrate::{Migrator, common_migrations};
-use cs_db::outbox::OutboxActivity;
+use cs_db::outbox::{NewEvent, Outbox, OutboxActivity};
 use cs_db::{DomainPool, RetryPolicy};
 use cs_identity::admin::{IdentityAdmin, NewUser, UserKind};
 use cs_identity::auth::{AuthService, AuthzEpochs};
@@ -207,6 +207,17 @@ pub struct Node {
     auth: Arc<AuthService>,
     decisions: Decisions,
     polling: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl m1fx::Caller for Node {
+    async fn call(&self, request: Req) -> m1fx::Resp {
+        let answer = Node::call(self, request).await;
+        m1fx::Resp {
+            status: answer.status,
+            headers: answer.headers,
+            body: answer.body,
+        }
+    }
 }
 
 impl Node {
@@ -1295,6 +1306,97 @@ impl World {
         );
         let pass = reconciler.compare(0, 65_535).await.unwrap();
         (pass.divergent, pass.repaired)
+    }
+
+    /// The projection reconciler in the background, as fast as it goes, from hash code `from` on.
+    pub async fn run_projection_reconciler(&mut self, from: i64) {
+        let sql = format!(
+            "INSERT INTO reconciler_state (name, position) VALUES ('projection', {from}) \
+             ON CONFLICT (name) DO UPDATE SET position = {from}"
+        );
+        assert_eq!(self.exec(DomainId::Authz, &sql).await, 1);
+        let writer = self.writer.expect("a split control side");
+        let reconciler = ProjectionReconciler::new(
+            writer,
+            self.pools.authz.clone(),
+            self.pools.source(DomainId::Identity, self.cluster),
+            self.pools.source(DomainId::Resources, self.cluster),
+            Sequencer::new(writer, self.kms.clone()).await.unwrap(),
+            self.gate.clone(),
+        );
+        let ended = self.ended.clone();
+        self.tasks.push(tokio::spawn(async move {
+            let error = reconciler.run(Duration::ZERO).await;
+            lock(&ended).push(format!("projection reconciler: {error}"));
+        }));
+    }
+
+    /// One pass of the provisioning reconciler. Returns how much it had to request.
+    pub async fn reconcile_provisioning(&self) -> u64 {
+        let reconciler = reconcile::ProvisioningReconciler {
+            executor: self.executor.clone(),
+            identity: self.pools.identity.clone(),
+            resources: self.pools.resources.clone(),
+        };
+        reconciler.pass(0, 65_535).await.unwrap()
+    }
+
+    /// An invited member with the setup link of `cs admin setup-link`: (user, login, token).
+    pub async fn invite(&self, tenant: TenantId) -> (UserId, String, String) {
+        let login = uniq("invited");
+        let new = NewUser {
+            login: login.clone(),
+            kind: MEMBER,
+            display_name: None,
+        };
+        let user = self.admin.create_user(tenant, new).await.unwrap().user_id;
+        let link = self.admin.issue_setup_link(tenant, user).await.unwrap();
+        let token = link.token.expose_secret().clone();
+        m1fx::secret("setup link", &token);
+        (user, login, token)
+    }
+
+    /// Set up an account with a setup link. Returns the status of the last answer; 204 is success.
+    pub async fn set_up(&self, tenant: TenantId, login: &str, link: &str) -> u16 {
+        let (node, password) = (&self.nodes[0], "correct horse battery");
+        let body = json!({ "grant": link, "login": login });
+        let (start, state) = m1fx::Env::reg_start(node, body, password).await;
+        if start.status != 200 {
+            return start.status;
+        }
+        let tenant = tenant.to_string();
+        let login = login.to_lowercase();
+        let done =
+            m1fx::Env::reg_finish(node, &start, state, &tenant, &login, password, None).await;
+        done.status
+    }
+
+    /// The event of a used setup link as M1 wrote it, before it had `grants_admin`.
+    pub async fn announce_old_setup(&self, user: &U) {
+        #[derive(Clone, Copy, serde::Serialize)]
+        struct Old {
+            tenant_id: TenantId,
+            user_id: UserId,
+            purpose: &'static str,
+        }
+        let old = Old {
+            tenant_id: user.tenant,
+            user_id: user.id,
+            purpose: "first_admin",
+        };
+        let written = self.pools.identity.transaction(move |tx| {
+            Box::pin(async move {
+                let event = NewEvent {
+                    tenant_id: Some(old.tenant_id),
+                    event_type: "identity.setup_link.completed",
+                    event_version: 1,
+                    partition_key: old.user_id.into_uuid(),
+                    payload: &old,
+                };
+                Outbox::append(tx, event).await
+            })
+        });
+        written.await.unwrap();
     }
 
     /// How long the updater's poll of a source domain takes (§2.1).

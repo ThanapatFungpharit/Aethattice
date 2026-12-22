@@ -38,6 +38,7 @@ mod load;
 mod logscan;
 mod reconcile;
 mod revocation;
+mod rules;
 mod scn;
 mod sharing;
 mod stale;

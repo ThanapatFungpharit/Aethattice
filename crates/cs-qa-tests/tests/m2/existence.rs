@@ -170,10 +170,10 @@ async fn who_sees_a_resource_learns_what_is_wrong() {
     bad.not_found();
     let bad = w.create(&o.alice, &o.folder, "no.such", "n").await;
     bad.refused(400, "invalid_request", "type_not_accepted");
-    // Alice owns the file, and owners have `create_child` on `drive.file` too (§8.7).
+    // Nobody has `create_child` on a file, not even its owner (§8.7, rev 24).
     let into_file = w.move_to(&o.alice, &o.sub, current, &o.file).await;
     let in_file = w.create(&o.alice, &o.file, "drive.file", "n").await;
-    into_file.refused(400, "invalid_request", "type_not_accepted");
-    in_file.refused(400, "invalid_request", "type_not_accepted");
+    into_file.refused(403, "permission_denied", "");
+    in_file.refused(403, "permission_denied", "");
     w.finish().await;
 }

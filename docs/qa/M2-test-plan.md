@@ -1,7 +1,7 @@
 # M2 gate: test plan
 
 Maps every point of the M2 contract §13 and every number of §13.1 to the tests that cover it.
-Contract: `docs/contracts/M2-resources-authz.md` rev 23.
+Contract: `docs/contracts/M2-resources-authz.md` rev 24.
 
 **Status, 2026-12-23:** the suite compiles, clippy is clean, and every test that is not ignored has run at least once on the dev host in a debug build (§6). The timing and load runs (§5, 2 to 4) have not been made. Nothing here is evidence for the gate until the runs of §5 are recorded in `docs/qa/M2-gate.md`.
 
@@ -114,12 +114,32 @@ Numbers go to `target/qa-m2-logs/measurements.txt`.
 
 Dev host, debug build, 1 or 2 test threads, load average 5 to 12 (other programs were running). Command: §5, 1, with module filters. After the merge of rev 23 (`m2/slice-8`): crash, stale, sharing, cross_tenant, existence, reconcile, `revocation::revocations_of_identities_…`, `revocation::what_expires_…` and `logscan::secrets_…`. Before it, on rev 22: listing, hierarchy, the rest of revocation and logscan.
 
-Passed: all but these three, which wait for a decision of the TL.
+Passed: all but these three. The TL ruled on each in rev 24, and the tests follow the ruling; they have **not been run since**.
 
-| Test | Finding |
-|---|---|
-| `stale::a_node_that_cannot_prove_it_is_current_refuses` | `POST /spaces` and `POST /resources` are answered and committed on a stale node (§2.5) |
-| `stale::a_takeover_works_at_the_shortest_staleness` | rule (e) makes nodes stale during a takeover, as L_p = S/2 is shorter than a takeover (§2.3, §2.5, §13.1 number 7) |
-| `existence::who_sees_a_resource_learns_what_is_wrong` | an owner has no `create_child` on `drive.file`, so a move into a file is `permission_denied`, not `type_not_accepted` (§8.7) |
+| Test | Finding | Ruling (rev 24) |
+|---|---|---|
+| `stale::a_node_that_cannot_prove_it_is_current_refuses` | `POST /spaces` and `POST /resources` were answered and committed on a stale node | GATE-F1: every request with an access token is refused. The test has no exemptions any more, and repeats an earlier creation too |
+| `stale::a_takeover_works_at_the_shortest_staleness` | rule (e) made nodes stale during a takeover | GATE-F2: the age of the tick counts between heartbeats |
+| `existence::who_sees_a_resource_learns_what_is_wrong` | a move into a file is `permission_denied` | GATE-F3: as intended |
 
 `stale::a_takeover_makes_no_node_stale_and_loses_nothing` (S = 2 s) passed three times and failed once, next to another test.
+
+## 7. Rules of rev 23, and the challenge to GATE-F2
+
+Written on 2026-12-23, compiled, **not run yet**.
+
+| Rule (§15.11) | QA test |
+|---|---|
+| S68-F1 who becomes the first administrator | `rules::only_a_link_that_says_so_makes_the_first_administrator` (links of M1, events without `grants_admin`, the reconciler, two requests at once) |
+| S68-F2 guests in groups with a tenant role | `rules::a_guest_gets_nothing_from_a_group_that_administers` (`admin` and `auditor`, direct and nested; every admin endpoint) |
+| S68-F3 giving a guest more | `rules::giving_a_guest_more_needs_policy_and_step_up` (guest, group, nested group; members need neither) |
+| S68-F4 endings below the trash | `rules::what_was_shared_ends_below_a_trashed_folder`, `::stuck_shares_do_not_keep_others_from_ending` (450 stuck rows in each table) |
+| S68-F5 a policy change is answered after its commit | `rules::a_policy_change_that_happened_is_never_refused` |
+| S68-F6 setup links and disabling | `rules::a_setup_link_does_not_outlive_the_disabling_of_its_user` |
+| S68-F7 repeated requests for a token | `rules::a_repeated_request_shows_a_token_only_to_an_administrator` |
+| the last administrator | `rules::the_last_administrator_is_a_user` |
+| S68-F9 a slice that keeps failing | `rules::a_slice_that_keeps_failing_is_left_out` (takes more than a minute) |
+| S68-F10 keys of members on one link | `rules::members_on_one_link_have_their_own_keys`. Their rate limits are not tested |
+| GATE-F2, revocations of an idle tenant | `stale::an_idle_tenant_is_not_served_from_before_a_stuck_revocation` |
+
+S68-F8 and the referrer part of S68-F11 are rules of the shell and not covered here.
