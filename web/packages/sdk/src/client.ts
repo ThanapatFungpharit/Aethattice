@@ -3,6 +3,7 @@ import { idempotencyKey as defaultIdempotencyKey, isValidIdempotencyKey } from "
 import {
   ApiError,
   codeForNonProblemStatus,
+  isLinkPasswordRequired,
   isProblemContentType,
   isStepUpProblem,
   parseProblem,
@@ -72,6 +73,8 @@ export interface RequestOptions<T> {
   readonly decode?: (body: unknown) => T;
   /** Send a DPoP proof even without an access token (`login/finish`, `token/refresh`; M1 rev 8). */
   readonly dpop?: boolean;
+  /** A POST without side effects (`/authz/check`): needs no Idempotency-Key to be retried or refreshed for. */
+  readonly readOnly?: boolean;
 }
 
 export interface ApiResponse<T> {
@@ -149,7 +152,7 @@ export class ApiClient {
    */
   async request<T = unknown>(method: HttpMethod, path: string, opts: RequestOptions<T> = {}): Promise<ApiResponse<T>> {
     const url = this.buildUrl(path, opts.query);
-    const write = isWriteMethod(method);
+    const write = isWriteMethod(method) && opts.readOnly !== true;
     let key: string | undefined;
     if (write && opts.idempotencyKey !== null) {
       key = opts.idempotencyKey ?? this.newKey();
@@ -180,6 +183,10 @@ export class ApiClient {
 
       // Step-up (M1 §2.3 [R2]): a refresh cannot satisfy it, so it is surfaced at once as StepUpRequired.
       if (result.error instanceof StepUpRequired) throw result.error;
+
+      // A link's password is missing or wrong (M2 §8.4): a new access token changes nothing, and asking twice would
+      // count as two attempts.
+      if (isLinkPasswordRequired(problem)) throw result.error;
 
       // D.2 `unauthenticated`: refresh once, retry once (outside the retry budget).
       if (problem.code === "unauthenticated" && this.auth && !refreshed && (!write || key !== undefined)) {
