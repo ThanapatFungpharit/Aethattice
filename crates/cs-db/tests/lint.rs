@@ -162,3 +162,39 @@ fn no_network_in_transactions_and_no_runtime_ddl() {
         problems.join("\n")
     );
 }
+
+/// A migration that is not in the list of its crate is never applied.
+#[test]
+fn every_migration_file_is_registered() {
+    let crates = workspace_root().join("crates");
+    let mut files = 0;
+    let mut missing = Vec::new();
+    for krate in std::fs::read_dir(&crates).unwrap().flatten() {
+        let Ok(domains) = std::fs::read_dir(krate.path().join("migrations")) else {
+            continue;
+        };
+        let mut sources = Vec::new();
+        rust_files(&krate.path().join("src"), &mut sources);
+        let source: String = sources
+            .iter()
+            .map(|file| std::fs::read_to_string(file).unwrap())
+            .collect();
+        for domain in domains.flatten() {
+            for file in std::fs::read_dir(domain.path()).unwrap().flatten() {
+                files += 1;
+                let (domain, file) = (domain.file_name(), file.file_name());
+                let path = format!(
+                    "migrations/{}/{}",
+                    domain.to_string_lossy(),
+                    file.to_string_lossy()
+                );
+                let included = format!("include_str!(\"../{path}\")");
+                if !source.contains(&included) {
+                    missing.push(format!("{}/{path}", krate.file_name().to_string_lossy()));
+                }
+            }
+        }
+    }
+    assert!(files > 10, "found only {files} migrations");
+    assert!(missing.is_empty(), "not registered: {missing:?}");
+}
