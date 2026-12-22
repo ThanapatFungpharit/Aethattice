@@ -83,7 +83,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 
 **State (2026-12-20).** The slices and what each takes from the older local code are in `docs/design/M2-local-code-gap.md`.
 
-- Left: 4 the shared Valkey cache of chains, ACLs and closures (6.3-3), lookup and epochs; 5 listings and bulk move; 6 HTTP, sharing, links and admin; 7 reconcilers with their own read-only user (D3); 8 frontend; then QA and the gate.
+- Left: 4 full CI and review; 5 listings, bulk move and the shared Valkey cache of chains, ACLs and closures (6.3-3, needs the HMAC keys of the cursors); 6 HTTP, sharing, links and admin; 7 reconcilers with their own read-only user (D3); 8 frontend; then QA and the gate.
 - **Open, easy to forget:** the projection updater treats `identity.setup_link.completed` as having no effect. Writing the first `admin` tuple on `core.tenant` (M2 contract §7.6.2) is still to be built, in slice 6 at the latest.
 - API routes call the resources code only through `Writes::run` or a saga with an `Authorizer` (§4.5); `Authority::System` is for the system's own work.
 - Running the `control` role outside `--dev` needs the updater's restricted database user: `crates/cs-authz/sql/updater_source_grants.sql`.

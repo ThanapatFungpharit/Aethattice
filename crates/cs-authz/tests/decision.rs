@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use cs_authz::decision::{CHAIN, Currency, Decision, Decisions, Principal};
+use cs_authz::decision::{CHAIN, Currency, Decision, Decisions, ENTRIES, Principal};
 use cs_common::error::{Code, Error, ErrorCode};
 use cs_common::id::{ResourceId, TenantId};
 use cs_common::vector::{ConsistencyVector, DomainId, VectorComponent};
@@ -409,23 +409,99 @@ async fn the_longest_chain_is_walked_by_point_reads() {
     assert!(decision.allowed);
     assert_eq!(decision.dependencies.len(), 256);
 
-    let statement = format!("EXPLAIN {CHAIN}")
-        .replace("$1", &format!("'{}'", env.tenant))
-        .replace("$2", &format!("'{}'", ids[255]));
-    let plan: Vec<String> = env
-        .domains
-        .pool(&DomainId::Authz)
-        .transaction(move |tx| {
-            let statement = statement.clone();
-            Box::pin(async move {
-                Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(statement))
-                    .fetch_all(tx.conn())
-                    .await?)
+    for statement in [CHAIN, ENTRIES] {
+        let statement = format!("EXPLAIN {statement}")
+            .replace("$1", &format!("'{}'", env.tenant))
+            .replace("ANY($2)", &format!("ANY('{{{},{}}}')", ids[255], ids[254]))
+            .replace("$2", &format!("'{}'", ids[255]))
+            .replace("$3", &format!("'{}'", ids[254]));
+        let plan: Vec<String> = env
+            .domains
+            .pool(&DomainId::Authz)
+            .transaction(move |tx| {
+                let statement = statement.clone();
+                Box::pin(async move {
+                    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(statement))
+                        .fetch_all(tx.conn())
+                        .await?)
+                })
             })
-        })
+            .await
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(!plan.contains("Seq Scan"), "{plan}");
+    }
+    env.domains.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_folder_page_gives_the_same_answers_as_single_checks() {
+    let Some(env) = Env::new().await else { return };
+    let space = env.resource("core.space", None).await;
+    let folder = env.resource("drive.folder", Some(space)).await;
+    let (a, b) = (env.principal("member").await, env.principal("member").await);
+    env.share(space, "viewer", "user", a, "NULL").await;
+    let mut entries = Vec::new();
+    for _ in 0..6 {
+        entries.push(env.resource("drive.file", Some(folder)).await);
+    }
+    let [plain, own, shared, trashed, soon, link_only] = entries[..] else {
+        panic!("six entries")
+    };
+    // Its own access only, for one of them with an entry shared again.
+    env.set(own, "inherit = false").await;
+    env.set(shared, "inherit = false").await;
+    env.share(shared, "editor", "user", a, "NULL").await;
+    env.set(trashed, "state = 'trashed'").await;
+    env.share(soon, "viewer", "user", b, "now() + interval '1 hour'")
+        .await;
+    let link = id();
+    env.share(link_only, "viewer", "link", link, "NULL").await;
+    // In another folder, and nowhere.
+    let elsewhere = env.resource("drive.file", Some(space)).await;
+    entries.extend([elsewhere, id()]);
+
+    let page: Vec<ResourceId> = entries
+        .iter()
+        .map(|entry| ResourceId::from_uuid(*entry).unwrap())
+        .collect();
+    let within = ResourceId::from_uuid(folder).unwrap();
+    let none = ConsistencyVector::new();
+    for (principal, permission, expected) in [
+        (user(a), "view", vec![plain, shared, soon, link_only]),
+        (user(a), "edit", vec![shared]),
+        (user(b), "view", vec![soon]),
+        (user(id()), "view", vec![]),
+        (Principal::Link(link), "view", vec![link_only]),
+    ] {
+        let found = env
+            .decisions
+            .lookup(env.tenant, principal, permission, within, &page, &none)
+            .await
+            .unwrap();
+        for entry in &entries {
+            let allowed = found.allowed.get(entry);
+            assert_eq!(allowed.is_some(), expected.contains(entry), "{permission}");
+            if *entry == elsewhere {
+                continue;
+            }
+            let single = env.check(principal, *entry, permission).await;
+            assert_eq!(allowed.is_some(), single.require().is_ok());
+            if let Some(expires) = allowed {
+                assert_eq!(*expires, single.expires_at_us);
+            }
+        }
+        let single = env.check(principal, folder, permission).await;
+        assert_eq!(found.folder.allowed, single.allowed);
+        assert_eq!(found.folder.dependencies, single.dependencies);
+    }
+    // The whole page is in the trash with the space.
+    env.set(space, "state = 'trashed'").await;
+    let found = env
+        .decisions
+        .lookup(env.tenant, user(a), "view", within, &page, &none)
         .await
         .unwrap();
-    let plan = plan.join("\n");
-    assert!(!plan.contains("Seq Scan"), "{plan}");
+    assert!(found.folder.trashed && found.allowed.is_empty());
     env.domains.cleanup().await;
 }

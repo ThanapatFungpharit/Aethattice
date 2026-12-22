@@ -36,6 +36,12 @@ pub const CHAIN: &str = "/*+ Leading((c r)) NestLoop(c r) IndexScan(r proj_resou
     SELECT resource_id, parent_id, type_name, schema_version, state, inherit, acl_version, \
       generation FROM chain ORDER BY depth";
 
+/// Entries of a folder that the projection has in that folder.
+pub const ENTRIES: &str = "/*+ IndexScan(proj_resources proj_resources_pkey) */ \
+    SELECT resource_id, parent_id, type_name, schema_version, state, inherit, acl_version, \
+      generation \
+    FROM proj_resources WHERE tenant_id = $1 AND resource_id = ANY($2) AND parent_id = $3";
+
 /// Unexpired tuples on the chain that name the user, directly or through a group.
 const USER_TUPLES: &str = "\
     SELECT t.resource_id, t.relation, t.subject_kind, t.subject_id, \
@@ -159,15 +165,95 @@ struct Node {
     held: Vec<(String, Grant)>,
 }
 
+/// A loaded resource.
+struct Loaded {
+    node: Node,
+    dependency: Dependency,
+    schema: (String, i32),
+}
+
+/// What every decision of one snapshot shares.
+struct Base {
+    vector: ConsistencyVector,
+    epochs: Epochs,
+    active: bool,
+    member: bool,
+    link: bool,
+    principal_generation: Option<i64>,
+}
+
+/// What is known about the resources of one chain, by level and name.
+type Known<'a> = HashMap<(usize, &'a str), Option<Grant>>;
+
+impl Base {
+    /// Decide on `chain`: the target, then its ancestors. Empty when there is no such resource.
+    fn decide<'a>(
+        &self,
+        chain: &[&'a Loaded],
+        groups: Vec<GroupVersion>,
+        permission: &'a str,
+        known: &mut Known<'a>,
+    ) -> Decision {
+        let mut decision = Decision {
+            snapshot_id: Uuid::nil(),
+            allowed: false,
+            expires_at_us: None,
+            visible: false,
+            trashed: false,
+            vector: self.vector.clone(),
+            epochs: self.epochs,
+            schemas: Vec::new(),
+            dependencies: chain.iter().map(|one| one.dependency.clone()).collect(),
+            groups,
+            principal_generation: self.principal_generation,
+        };
+        let mut gone = false;
+        for one in chain {
+            match one.dependency.state.as_str() {
+                "active" => {}
+                "trashed" => decision.trashed = true,
+                _ => gone = true,
+            }
+            if !decision.schemas.contains(&one.schema) {
+                decision.schemas.push(one.schema.clone());
+            }
+        }
+        let nodes: Vec<&Node> = chain.iter().map(|one| &one.node).collect();
+        let Some(target) = nodes.first().filter(|_| self.active && !gone) else {
+            return decision;
+        };
+        if let Some(Grant(expires)) = grant(&nodes, 0, permission, self.member, known) {
+            decision.allowed = true;
+            decision.expires_at_us = expires;
+        }
+        // `core.tenant` has no `view`: every user of the tenant knows that it exists.
+        decision.visible = if target.schema.permissions.contains_key("view") {
+            grant(&nodes, 0, "view", self.member, known).is_some()
+        } else {
+            !self.link
+        };
+        decision
+    }
+}
+
+/// Which entries of a folder the principal has a permission on, all from one snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lookup {
+    /// The same permission on the folder itself.
+    pub folder: Decision,
+    /// The entries allowed, with the time the grant expires (microseconds since 1970).
+    pub allowed: HashMap<Uuid, Option<i64>>,
+}
+
 /// Evaluate `name` on `chain[level]`. `member` is the computed relation of `core.tenant`.
 fn grant<'a>(
-    chain: &'a [Node],
+    chain: &[&'a Node],
     level: usize,
     name: &'a str,
     member: bool,
-    known: &mut HashMap<(usize, &'a str), Option<Grant>>,
+    known: &mut Known<'a>,
 ) -> Option<Grant> {
-    let node = chain.get(level)?;
+    let node = *chain.get(level)?;
     if let Some(found) = known.get(&(level, name)) {
         return *found;
     }
@@ -275,13 +361,14 @@ impl Decisions {
         context: &ConsistencyVector,
         may_reuse: bool,
     ) -> Result<Decision, Box<Error>> {
-        let end = Instant::now() + self.wait_budget;
         let mut reuse = None;
-        if let Currency::Consumer(consumer) = &self.currency {
+        if let Currency::Consumer(consumer) = &self.currency
+            && may_reuse
+        {
             consumer.admit(tenant).await?;
             // Read before the evaluation: a revocation applied during it changes the revision, and
             // the decision is not used again.
-            if let Some(revision) = consumer.revision(tenant).filter(|_| may_reuse) {
+            if let Some(revision) = consumer.revision(tenant) {
                 let key = Key::new(tenant, principal, resource, permission);
                 if let Some(decision) = self.cache.get(&key, revision, context) {
                     return Ok(decision);
@@ -289,19 +376,58 @@ impl Decisions {
                 reuse = Some((key, revision));
             }
         }
+        let none: Arc<[Uuid]> = Arc::new([]);
+        let found = self
+            .current(tenant, principal, resource, permission, &none, context)
+            .await?;
+        if let Some((key, revision)) = reuse {
+            self.cache.put(key, revision, &found.folder);
+        }
+        Ok(found.folder)
+    }
+
+    /// `lookup` of one page (§4.3): which of `entries`, read from `folder` in the resources domain,
+    /// the principal has `permission` on. An entry that the projection does not have in this folder
+    /// is left out; a reader who must see it sends the context of the write.
+    pub async fn lookup(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        permission: &str,
+        folder: ResourceId,
+        entries: &[ResourceId],
+        context: &ConsistencyVector,
+    ) -> Result<Lookup, Box<Error>> {
+        let entries: Arc<[Uuid]> = entries.iter().map(|entry| entry.into_uuid()).collect();
+        self.current(tenant, principal, folder, permission, &entries, context)
+            .await
+    }
+
+    /// Evaluate until the projection has what it needs, with a proof before and after
+    /// that it is recent.
+    async fn current(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        target: ResourceId,
+        permission: &str,
+        entries: &Arc<[Uuid]>,
+        context: &ConsistencyVector,
+    ) -> Result<Lookup, Box<Error>> {
+        let end = Instant::now() + self.wait_budget;
+        if let Currency::Consumer(consumer) = &self.currency {
+            consumer.admit(tenant).await?;
+        }
         loop {
-            if let Some(decision) = self
-                .check_now(tenant, principal, resource, permission, context)
-                .await?
-            {
+            let found = self
+                .evaluate(tenant, principal, target, permission, entries, context)
+                .await?;
+            if let Some(found) = found {
                 // It may have become stale during the wait.
                 if let Currency::Consumer(consumer) = &self.currency {
                     consumer.check(tenant)?;
                 }
-                if let Some((key, revision)) = reuse {
-                    self.cache.put(key, revision, &decision);
-                }
-                return Ok(decision);
+                return Ok(found);
             }
             if Instant::now() >= end {
                 return Err(projection_behind().into());
@@ -311,28 +437,37 @@ impl Decisions {
     }
 
     /// `None` when the projection is behind.
-    async fn check_now(
+    async fn evaluate(
         &self,
         tenant: TenantId,
         principal: Principal,
-        resource: ResourceId,
+        target: ResourceId,
         permission: &str,
+        entries: &Arc<[Uuid]>,
         context: &ConsistencyVector,
-    ) -> Result<Option<Decision>, Box<Error>> {
-        let request = Arc::new((self.clone(), permission.to_owned(), context.clone()));
+    ) -> Result<Option<Lookup>, Box<Error>> {
+        let request = Arc::new((
+            self.clone(),
+            permission.to_owned(),
+            entries.clone(),
+            context.clone(),
+        ));
         let snapshot_id = new_v7().map_err(Error::internal).map_err(Box::new)?;
-        let (tenant, resource) = (tenant.into_uuid(), resource.into_uuid());
+        let (tenant, target) = (tenant.into_uuid(), target.into_uuid());
         self.authz
             .read_snapshot(move |tx| {
                 let request = request.clone();
                 Box::pin(async move {
-                    let (decisions, permission, context) = request.as_ref();
-                    let decision = decisions
-                        .evaluate(tx, tenant, principal, resource, permission, context)
+                    let (decisions, permission, entries, context) = request.as_ref();
+                    let Some(base) = base(tx, tenant, principal, context).await? else {
+                        return Ok(None);
+                    };
+                    let found = decisions
+                        .page(tx, tenant, principal, &base, target, permission, entries)
                         .await?;
-                    Ok(decision.map(|decision| Decision {
-                        snapshot_id,
-                        ..decision
+                    Ok(found.map(|mut found| {
+                        found.folder.snapshot_id = snapshot_id;
+                        found
                     }))
                 })
             })
@@ -340,66 +475,20 @@ impl Decisions {
             .map_err(|error| Box::new(error.into()))
     }
 
-    async fn evaluate(
+    #[allow(clippy::too_many_arguments)]
+    async fn page(
         &self,
         tx: &mut DomainTx,
         tenant: Uuid,
         principal: Principal,
-        resource: Uuid,
+        base: &Base,
+        target: Uuid,
         permission: &str,
-        context: &ConsistencyVector,
-    ) -> Result<Option<Decision>, DbError> {
-        let mut vectors = applied_vectors(tx, &[tenant]).await?;
-        let vector = vectors.remove(&tenant).unwrap_or_default();
-        if !vector.dominates(context) {
-            return Ok(None);
-        }
-        let epochs = epochs(tx, &[Uuid::nil(), tenant]).await?;
-        let epoch = |scope| epochs.get(&scope).copied().unwrap_or(1);
-        let epochs = Epochs {
-            global: epoch(Uuid::nil()),
-            tenant: epoch(tenant),
-        };
-        let mut decision = Decision {
-            snapshot_id: Uuid::nil(),
-            allowed: false,
-            expires_at_us: None,
-            visible: false,
-            trashed: false,
-            vector,
-            epochs,
-            schemas: Vec::new(),
-            dependencies: Vec::new(),
-            groups: Vec::new(),
-            principal_generation: None,
-        };
-        // Everything is read also for a principal without any access: a hidden resource must not
-        // answer faster than a missing one is searched (§9.1).
-        let (active, member) = match principal {
-            Principal::Link(_) => (true, false),
-            Principal::User { id, session } => {
-                let row: Option<(String, String, i64, bool)> = sqlx::query_as(
-                    "SELECT status, kind, generation, EXISTS (SELECT 1 FROM proj_revoked_sessions s \
-                     WHERE s.tenant_id = $1 AND s.session_id = $3) \
-                     FROM proj_principals WHERE tenant_id = $1 AND principal_id = $2",
-                )
-                .bind(tenant)
-                .bind(id)
-                .bind(session)
-                .fetch_optional(tx.conn())
-                .await?;
-                match row {
-                    Some((status, kind, generation, revoked)) => {
-                        decision.principal_generation = Some(generation);
-                        (status == "active" && !revoked, kind == "member")
-                    }
-                    None => (false, false),
-                }
-            }
-        };
-        let rows: Vec<ChainRow> = sqlx::query_as(CHAIN)
+        entries: &[Uuid],
+    ) -> Result<Option<Lookup>, DbError> {
+        let mut rows: Vec<ChainRow> = sqlx::query_as(CHAIN)
             .bind(tenant)
-            .bind(resource)
+            .bind(target)
             .fetch_all(tx.conn())
             .await?;
         // Resources arrive on different source partitions: an ancestor may be missing for a moment,
@@ -408,6 +497,47 @@ impl Decisions {
         if broken || rows.len() > MAX_CHAIN {
             return Ok(None);
         }
+        let depth = rows.len();
+        if !entries.is_empty() {
+            let entries: Vec<ChainRow> = sqlx::query_as(ENTRIES)
+                .bind(tenant)
+                .bind(entries)
+                .bind(target)
+                .fetch_all(tx.conn())
+                .await?;
+            rows.extend(entries);
+        }
+        // Read also for a principal without any access: a hidden resource must not answer faster
+        // than a missing one is searched (§9.1).
+        let (loaded, groups) = self.load(tx, tenant, principal, rows).await?;
+        let (chain, entries) = loaded.split_at(depth);
+        let mut chain: Vec<&Loaded> = chain.iter().collect();
+        let folder = base.decide(&chain, groups, permission, &mut HashMap::new());
+        let mut allowed = HashMap::new();
+        if let Some(first) = entries.first() {
+            chain.insert(0, first);
+        }
+        // The ancestors are the same for every entry, so what is known about them stays.
+        let mut known = Known::new();
+        for entry in entries {
+            known.retain(|(level, _), _| *level > 0);
+            chain[0] = entry;
+            let decision = base.decide(&chain, Vec::new(), permission, &mut known);
+            if decision.require().is_ok() {
+                allowed.insert(entry.dependency.resource_id, decision.expires_at_us);
+            }
+        }
+        Ok(Some(Lookup { folder, allowed }))
+    }
+
+    /// The resources of `rows` in their order, with what the principal holds on them.
+    async fn load(
+        &self,
+        tx: &mut DomainTx,
+        tenant: Uuid,
+        principal: Principal,
+        rows: Vec<ChainRow>,
+    ) -> Result<(Vec<Loaded>, Vec<GroupVersion>), DbError> {
         let ids: Vec<Uuid> = rows.iter().map(|row| row.0).collect();
         let (statement, subject) = match principal {
             Principal::User { id, .. } => (USER_TUPLES, id),
@@ -424,56 +554,34 @@ impl Decisions {
             .filter(|tuple| tuple.2 == "group")
             .map(|tuple| tuple.3)
             .collect();
-        decision.groups = group_versions(tx, tenant, groups.into_iter().collect()).await?;
+        let groups = group_versions(tx, tenant, groups.into_iter().collect()).await?;
         let mut held: BTreeMap<Uuid, Vec<(String, Grant)>> = BTreeMap::new();
         for (resource_id, relation, _, _, expires) in tuples {
             let grant = (relation, Grant(expires));
             held.entry(resource_id).or_default().push(grant);
         }
-        let mut chain = Vec::with_capacity(rows.len());
-        let mut gone = rows.is_empty();
+        let mut loaded = Vec::with_capacity(rows.len());
         for (resource_id, parent_id, type_name, schema_version, state, inherit, acl, generation) in
             rows
         {
-            chain.push(Node {
-                schema: self.schema(tx, &type_name, schema_version).await?,
-                inherit,
-                held: held.remove(&resource_id).unwrap_or_default(),
-            });
-            match state.as_str() {
-                "active" => {}
-                "trashed" => decision.trashed = true,
-                _ => gone = true,
-            }
-            let schema = (type_name, schema_version);
-            if !decision.schemas.contains(&schema) {
-                decision.schemas.push(schema);
-            }
-            decision.dependencies.push(Dependency {
-                resource_id,
-                parent_id,
-                acl_version: acl,
-                generation,
-                inherit,
-                state,
+            loaded.push(Loaded {
+                node: Node {
+                    schema: self.schema(tx, &type_name, schema_version).await?,
+                    inherit,
+                    held: held.remove(&resource_id).unwrap_or_default(),
+                },
+                dependency: Dependency {
+                    resource_id,
+                    parent_id,
+                    acl_version: acl,
+                    generation,
+                    inherit,
+                    state,
+                },
+                schema: (type_name, schema_version),
             });
         }
-        if !active || gone {
-            return Ok(Some(decision));
-        }
-        let known = &mut HashMap::new();
-        if let Some(Grant(expires)) = grant(&chain, 0, permission, member, known) {
-            decision.allowed = true;
-            decision.expires_at_us = expires;
-        }
-        // `core.tenant` has no `view`: every user of the tenant knows that it exists.
-        let has_view = chain[0].schema.permissions.contains_key("view");
-        decision.visible = if has_view {
-            grant(&chain, 0, "view", member, known).is_some()
-        } else {
-            matches!(principal, Principal::User { .. })
-        };
-        Ok(Some(decision))
+        Ok((loaded, groups))
     }
 
     async fn schema(
@@ -505,6 +613,54 @@ impl Decisions {
         }
         Ok(schema)
     }
+}
+
+/// `None` when the snapshot has not reached `context`.
+async fn base(
+    tx: &mut DomainTx,
+    tenant: Uuid,
+    principal: Principal,
+    context: &ConsistencyVector,
+) -> Result<Option<Base>, DbError> {
+    let mut vectors = applied_vectors(tx, &[tenant]).await?;
+    let vector = vectors.remove(&tenant).unwrap_or_default();
+    if !vector.dominates(context) {
+        return Ok(None);
+    }
+    let epochs = epochs(tx, &[Uuid::nil(), tenant]).await?;
+    let epoch = |scope| epochs.get(&scope).copied().unwrap_or(1);
+    let mut base = Base {
+        vector,
+        epochs: Epochs {
+            global: epoch(Uuid::nil()),
+            tenant: epoch(tenant),
+        },
+        active: false,
+        member: false,
+        link: false,
+        principal_generation: None,
+    };
+    match principal {
+        Principal::Link(_) => (base.active, base.link) = (true, true),
+        Principal::User { id, session } => {
+            let row: Option<(String, String, i64, bool)> = sqlx::query_as(
+                "SELECT status, kind, generation, EXISTS (SELECT 1 FROM proj_revoked_sessions s \
+                 WHERE s.tenant_id = $1 AND s.session_id = $3) \
+                 FROM proj_principals WHERE tenant_id = $1 AND principal_id = $2",
+            )
+            .bind(tenant)
+            .bind(id)
+            .bind(session)
+            .fetch_optional(tx.conn())
+            .await?;
+            if let Some((status, kind, generation, revoked)) = row {
+                base.principal_generation = Some(generation);
+                base.active = status == "active" && !revoked;
+                base.member = kind == "member";
+            }
+        }
+    }
+    Ok(Some(base))
 }
 
 /// The positions this snapshot has applied for each tenant.

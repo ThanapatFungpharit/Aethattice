@@ -38,3 +38,17 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
         ),
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_new_schema_version_comes_with_a_new_global_epoch() {
+        let set = super::migrations().unwrap();
+        // The first versions are 0101: before them there was nothing to decide with.
+        for migration in set.iter().filter(|migration| migration.version > 101) {
+            let changes = migration.sql.contains("INTO schemas");
+            let bumps = migration.sql.contains("authz_epochs");
+            assert!(!changes || bumps, "{}", migration.name);
+        }
+    }
+}

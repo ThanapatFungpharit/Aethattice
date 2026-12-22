@@ -205,7 +205,7 @@ Spec §18.3 and §19.3 key folder entries as `(parent HASH, bucket ASC, sort key
 
 - The spec names both a global authorization epoch (§6.6 "monotonically increasing global authorization epoch") and a tenant authorization epoch (carried in revocation records). M2 keeps both in `authz_epochs`.
 - Cache keys, decisions, contexts and tokens carry the pair `(global epoch, tenant epoch)`. A cache entry is usable only when both match the current values.
-- Epoch bumps (`OQ-M2-9`, `N5`, decided 2026-12-16): a permission-schema version change bumps the global epoch; a restore of one tenant bumps that tenant's epoch and rebuilds only that tenant's projection; a full restore bumps the global epoch (App. C rule C13). Writer takeover bumps neither.
+- Epoch bumps (`OQ-M2-9`, `N5`, decided 2026-12-16): a permission-schema version change bumps the global epoch; a restore of one tenant bumps that tenant's epoch and rebuilds only that tenant's projection; a full restore bumps the global epoch (App. C rule C13). Writer takeover bumps neither. In M2 schema versions arrive only through migrations: one that adds a version bumps the global epoch in the same file, and a test refuses one that does not (rev 18). The tenant bump comes with the first restore of a tenant (M8); until then the tenant epoch stays 1.
 
 ### 2.7 Reconcilers (App. C rule C9, C.3-5, C.3-7)
 
@@ -292,12 +292,14 @@ The ADS is a library in `cs-authz` used in-process by every `api` process. It is
 ### 4.3 lookup
 
 - `lookup(principal, permission, within)` in M2 is limited to one container: it reads that container's `folder_entries` page by page and checks each entry, with a per-page scan budget (§6). Broad lookup across a tenant arrives with search and sync (M7). This is the bounded algorithm QA asked for in M2-R19; the scan budget value is with the other policy ranges (`OQ-M2-16`).
+- The caller reads the page from the resources domain and hands the entries to the ADS, which decides on the folder and on all entries in one snapshot with the code of `check` (rev 18). An entry that the projection does not have in that folder is left out: it has just been created or moved, and a reader who must see it sends the context of that write.
 
 ### 4.4 Caches
 
 - Check results are keyed by tenant, resource, principal, permission, `acl_version`, membership version, schema version and epochs. An entry is used only when every component is at least as fresh as the request context and the consumer is not stale for that tenant.
 - In-process and Valkey caches are accelerators only. Losing Valkey slows checks; it never allows.
 - Rules from building the in-process cache of check results (rev 18). Only allowed decisions are kept: everything that takes access away gives a revocation record (§2.2), while a new grant may give none, so a refusal is evaluated each time. The key also holds the session, which can be revoked alone. An entry is used only while the tenant's last applied record, both epochs and the freshness of the feed and of the tenant's projection are unchanged since before it was evaluated, its vector covers the request context, no grant in it has expired, and it is at most 60 s old. Write decisions never use it (§4.5).
+- Shared cache of ancestor chains, ACLs and group closures (6.3-3), order of work (rev 18): it is built in slice 5. A forged entry in Valkey could grant access, so every entry carries a MAC, and the wrapped HMAC keys it needs (§6) come with the cursors. Entries are keyed by tenant, both epochs and `(resource, acl_version)` or `(group, closure_generation)`, are read before the database snapshot opens, and are used only where that snapshot has the same versions.
 
 ### 4.5 Write path: zero unauthorized writes after commit `[R1]`
 
