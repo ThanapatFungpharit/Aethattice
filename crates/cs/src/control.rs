@@ -44,6 +44,9 @@ impl Provisioner for Sagas {
                 Provision::TenantResource(tenant) => {
                     provisioning::request_tenant_resource(&self.executor, tenant).await
                 }
+                Provision::FirstAdmin(tenant, user) => {
+                    provisioning::request_first_admin(&self.executor, tenant, user).await
+                }
                 Provision::PersonalSpace(tenant, user) => {
                     provisioning::request_personal_space(&self.executor, tenant, user).await
                 }
@@ -57,7 +60,8 @@ impl Provisioner for Sagas {
     }
 }
 
-fn executor(
+/// Runs the resources sagas. An api process starts them and drives those it waits for.
+pub fn executor(
     cfg: &Config,
     cluster_id: uuid::Uuid,
     pools: &BTreeMap<DomainId, DomainPool>,
@@ -83,7 +87,7 @@ fn executor(
         own(DomainId::Resources)?,
         budget(PolicyKey::WriteDeadlineMs),
     ));
-    let definitions: [Arc<dyn SagaDefinition>; 5] = [
+    let definitions: [Arc<dyn SagaDefinition>; 6] = [
         Arc::new(CreationSaga {
             bucketing,
             authorizer: authorizer.clone(),
@@ -93,6 +97,7 @@ fn executor(
             authorizer,
         }),
         Arc::new(ProvisioningSaga::tenant_bootstrap(bucketing)),
+        Arc::new(ProvisioningSaga::first_admin(bucketing)),
         Arc::new(ProvisioningSaga::personal_space(bucketing)),
         Arc::new(RebucketSaga),
     ];

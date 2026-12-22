@@ -195,8 +195,8 @@ describe("M2 clients against m2.yaml", () => {
       const body = resolve(map(map(map(o.op.requestBody).content)["application/json"]).schema);
       const required = arr(body.required) as string[];
       const fields = Object.keys(map(body.properties))
-        // Rev 20 (D17): the version of the policy travels in If-Match, "not part of a change".
-        .filter((f) => !(id === "adminUpdatePolicy" && f === "version"))
+        // Rev 20: the version of the policy travels in If-Match, and its capabilities are only read: "not part of a change".
+        .filter((f) => !(id === "adminUpdatePolicy" && ["version", "capabilities"].includes(f)))
         .map((f) => (required.includes(f) ? f : `${f}?`));
       expect([...(route.body ?? [])].sort()).toEqual(fields.sort());
     });
@@ -205,7 +205,7 @@ describe("M2 clients against m2.yaml", () => {
   const T = "2026-12-22T10:00:00Z";
   const resource = { id: "r", urn: "u", type: "drive.folder", name: "n", parent_id: null, space_id: "s", state: "active", owner_id: "o", created_at: T, modified_at: T, version: 1, inherit: true, trashed_at: null, capabilities: ["view"], consistency_token: "c" };
   const user = { id: "u", login: "ann", display_name: null, kind: "member" };
-  const cases: [string, Record<string, unknown>, (v: unknown) => object, string[]?][] = [
+  const cases: [string, Record<string, unknown>, (v: unknown) => object][] = [
     ["ResourceWithContext", resource, decodeResource],
     ["Space", { ...resource, kind: "shared" }, decodeSpace],
     ["SpacePolicy", { space_id: "s", moves_in: "allow", moves_out: "deny", version: 2 }, decodeSpacePolicy],
@@ -214,14 +214,13 @@ describe("M2 clients against m2.yaml", () => {
     ["Operation", { id: "o", type: "resources.bulk_move", state: "committed", result: {}, progress: { done: 1, total: 2 } }, decodeOperation],
     ["DirectoryUser", user, decodeDirectoryUser],
     ["DirectoryGroup", { id: "g", name: "Staff" }, decodeDirectoryGroup],
-    // `version` arrives in m2.yaml with contract rev 20 (D17); until that file is merged here it is extra.
-    ["AdminUser", { ...user, state: "active", email: null, email_verified: false, version: 3 }, decodeAdminUser, ["version"]],
-    ["TenantPolicy", { external_sharing: "deny", link_sharing: "allow", version: 4 }, decodeTenantPolicy, ["version"]],
+    ["AdminUser", { ...user, state: "active", email: null, email_verified: false, version: 3 }, decodeAdminUser],
+    ["TenantPolicy", { external_sharing: "deny", link_sharing: "allow", version: 4, capabilities: ["admin_read"] }, decodeTenantPolicy],
   ];
-  for (const [name, full, decode, ahead = []] of cases) {
+  for (const [name, full, decode] of cases) {
     it(`the ${name} decoder knows every property and needs every required one`, () => {
       const s = schema(name);
-      expect(Object.keys(full).sort()).toEqual([...new Set([...s.properties, ...ahead])].sort());
+      expect(Object.keys(full).sort()).toEqual([...s.properties].sort());
       expect(decode(full)).toEqual(full);
       for (const k of s.required) {
         // A nullable property reads as null when it is absent.

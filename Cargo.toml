@@ -16,6 +16,7 @@ cs-kms = { path = "crates/cs-kms" }
 cs-db = { path = "crates/cs-db" }
 cs-ops = { path = "crates/cs-ops" }
 cs-resources = { path = "crates/cs-resources" }
+cs-resources-http = { path = "crates/cs-resources-http" }
 cs-authz = { path = "crates/cs-authz" }
 cs-api = { path = "crates/cs-api" }
 cs-identity = { path = "crates/cs-identity" }
@@ -44,6 +45,7 @@ serde_json = "1.0.150"
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "uuid", "macros"] }
 tempfile = "3.27.0"
 thiserror = "2.0.18"
+time = { version = "0.3.55", default-features = false, features = ["formatting", "parsing", "std"] }
 tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "net", "time", "signal", "sync", "fs"] }
 toml = { version = "1.2.1", default-features = false, features = ["parse", "serde", "std"] }
 tower = { version = "0.5.3", features = ["util"] }

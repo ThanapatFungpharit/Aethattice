@@ -100,6 +100,18 @@ pub async fn start(
         .map_err(from_ops)
 }
 
+/// The operation of an earlier request with the same key.
+pub async fn find(
+    executor: &SagaExecutor,
+    request: &MoveRequest,
+) -> Result<Option<OperationId>, ResourceError> {
+    let key = principal_key(request.principal, &request.key)?;
+    executor
+        .find(request.tenant, SAGA_TYPE, &key, &request.digest)
+        .await
+        .map_err(from_ops)
+}
+
 /// `None` before the pivot.
 pub async fn progress(
     resources: &DomainPool,
@@ -301,6 +313,7 @@ impl BulkMoveSaga {
                 let write = WriteContext {
                     tenant,
                     actor: Some(actor),
+                    member: None,
                     bucketing,
                     authority: Authority::Decided(&fence),
                 };

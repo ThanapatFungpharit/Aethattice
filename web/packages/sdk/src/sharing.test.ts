@@ -138,7 +138,7 @@ describe("AdminClient (§8.6)", () => {
   });
 
   it("sends only the changed policy fields, by version", async () => {
-    const { opts, calls } = setup(() => json({ external_sharing: "deny", link_sharing: "allow", version: 8 }));
+    const { opts, calls } = setup(() => json({ external_sharing: "deny", link_sharing: "allow", version: 8, capabilities: [] }));
     await new AdminClient(opts).updatePolicy({ external_sharing: "deny" }, 7);
     expect(calls[0]?.body).toEqual({ external_sharing: "deny" });
     expect(calls[0]?.headers.get("If-Match")).toBe('"7"');
@@ -157,25 +157,18 @@ describe("AdminClient (§8.6)", () => {
   });
 
   describe("access", () => {
-    const role = (r: string, kind: string, id: string): object => ({ role: r, subject: { kind, id } });
-    const access = (roles: object[], members: Record<string, object[]> = {}) => {
-      const { opts } = setup((c) => (c.path === "/api/v2/admin/roles" ? json({ items: roles }) : json({ items: members[c.path.split("/")[5] ?? ""] ?? [], next_cursor: null })));
-      return new AdminClient(opts).access("me");
-    };
-
     it("is none for members and guests", async () => {
       for (const [code, status] of [["permission_denied", 403], ["not_found", 404]] as const) {
         const { opts } = setup(() => problem(code, status));
-        expect(await new AdminClient(opts).access("me")).toEqual({ read: false, write: false });
+        expect(await new AdminClient(opts).access()).toEqual({ read: false, write: false });
       }
     });
 
-    it("is read-only for an auditor, and writing for an administrator, also through nested groups", async () => {
-      expect(await access([role("auditor", "user", "me"), role("admin", "user", "other")])).toEqual({ read: true, write: false });
-      expect(await access([role("admin", "user", "me")])).toEqual({ read: true, write: true });
-      const nested = { g1: [{ kind: "group", id: "g2" }, { kind: "group", id: "g1" }], g2: [{ kind: "user", id: "me" }] };
-      expect(await access([role("admin", "group", "g1")], nested)).toEqual({ read: true, write: true });
-      expect(await access([role("admin", "group", "g1")], { g1: [{ kind: "group", id: "g1" }] })).toEqual({ read: true, write: false });
+    it("follows the permissions the server names", async () => {
+      for (const capabilities of [["admin_read"], ["admin_read", "admin_write", "create_space"]]) {
+        const { opts } = setup(() => json({ external_sharing: "deny", link_sharing: "allow", version: 1, capabilities }));
+        expect(await new AdminClient(opts).access()).toEqual({ read: true, write: capabilities.length > 1 });
+      }
     });
   });
 });

@@ -95,6 +95,22 @@ impl JsonSchema for Base64Url {
     }
 }
 
+/// `T` or `null`, in a field that is always there. (`required` on an `Option` takes the `null` away.)
+#[derive(Debug)]
+pub struct Nullable<T>(std::marker::PhantomData<T>);
+
+impl<T: JsonSchema> JsonSchema for Nullable<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> Cow<'static, str> {
+        format!("Nullable_{}", T::schema_name()).into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        <Option<T>>::json_schema(generator)
+    }
+}
+
 /// Any JSON object (`{type: object}`), e.g. a WebAuthn credential or options object.
 #[derive(Debug)]
 pub struct JsonObject;
@@ -210,6 +226,12 @@ pub enum Parameter {
     PageSize,
     /// Optional `q` query parameter.
     Query,
+    /// An optional query parameter with a fixed set of values.
+    OptionalQuery {
+        name: &'static str,
+        values: &'static [&'static str],
+        default: Option<&'static str>,
+    },
     /// A required path parameter.
     Path {
         name: &'static str,
@@ -233,6 +255,17 @@ impl Parameter {
                 json!({ "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 }),
             ),
             Parameter::Query => ("q", "query", false, string),
+            Parameter::OptionalQuery {
+                name,
+                values,
+                default,
+            } => {
+                let mut schema = json!({ "enum": values });
+                if let Some(default) = default {
+                    schema["default"] = json!(default);
+                }
+                (name, "query", false, schema)
+            }
             Parameter::Path { name, schema } => {
                 (name, "path", true, schema_value(schema, generator))
             }
@@ -374,7 +407,8 @@ pub struct Operation {
     operation_id: &'static str,
     security: Security,
     parameters: Vec<Parameter>,
-    request_body: Option<SchemaFn>,
+    /// Its schema, and whether a request must have one.
+    request_body: Option<(SchemaFn, bool)>,
     responses: Vec<Response>,
     extensions: Vec<(&'static str, Value)>,
 }
@@ -439,7 +473,13 @@ impl Operation {
 
     /// A required JSON request body of type `T` (deserialize contract).
     pub fn json_body<T: JsonSchema>(mut self) -> Self {
-        self.request_body = Some(schema_of::<T>);
+        self.request_body = Some((schema_of::<T>, true));
+        self
+    }
+
+    /// A JSON request body that may be left out.
+    pub fn optional_json_body<T: JsonSchema>(mut self) -> Self {
+        self.request_body = Some((schema_of::<T>, false));
         self
     }
 
@@ -532,11 +572,11 @@ impl Operation {
                 .collect();
             operation.insert("parameters".into(), Value::Array(parameters));
         }
-        if let Some(body) = self.request_body {
+        if let Some((body, required)) = self.request_body {
             operation.insert(
                 "requestBody".into(),
                 json!({
-                    "required": true,
+                    "required": required,
                     "content": { "application/json": {
                         "schema": schema_value(body, &mut generator.request)
                     } }

@@ -410,6 +410,7 @@ async fn resources_are_projected_and_a_subtree_is_revoked_by_one_record() {
     let ctx = WriteContext {
         tenant: TenantId::generate().unwrap(),
         actor: Some(owner),
+        member: None,
         bucketing: BucketingPolicy::from_policy(&Policy::default()),
         authority: Authority::System,
     };
@@ -653,7 +654,7 @@ async fn a_short_budget_gives_every_partition_its_turn() {
         .into_iter()
         .filter_map(|work| match work {
             Provision::TenantResource(tenant) => Some(tenant),
-            Provision::PersonalSpace(..) | Provision::MoreBuckets(..) => None,
+            _ => None,
         })
         .collect();
     assert_eq!(provisioned, tenants);
@@ -736,6 +737,7 @@ async fn a_folder_that_grew_asks_for_more_buckets() {
         tenant: TenantId::generate().unwrap(),
         actor: Some(id()),
         // Reported when a folder has two entries.
+        member: None,
         bucketing: BucketingPolicy::for_tests(1, 2, 1_000, 10),
         authority: Authority::System,
     };

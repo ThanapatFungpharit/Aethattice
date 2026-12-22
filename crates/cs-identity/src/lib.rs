@@ -31,8 +31,10 @@
 //! Not yet: native (device-bound) refresh.
 
 pub mod admin;
+pub mod administration;
 pub mod auth;
 pub mod ceremony;
+pub mod directory;
 pub mod dpop;
 pub mod http;
 pub mod idem;
@@ -74,6 +76,10 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
         (
             "0104_idempotency_secret_expiry.expand.sql",
             include_str!("../migrations/identity/0104_idempotency_secret_expiry.expand.sql"),
+        ),
+        (
+            "0105_directory.expand.sql",
+            include_str!("../migrations/identity/0105_directory.expand.sql"),
         ),
     ])
 }

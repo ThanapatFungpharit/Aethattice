@@ -281,9 +281,28 @@ async fn links_hold_only_their_role_and_only_members_create_spaces() {
     let file = env.resource("drive.file", Some(folder)).await;
     let link = id();
     env.share(folder, "editor", "link", link, "NULL").await;
-    assert_eq!(env.refusal(Principal::Link(link), file, "edit").await, None);
     assert_eq!(
-        env.refusal(Principal::Link(link), file, "share").await,
+        env.refusal(
+            Principal::Link {
+                share: link,
+                member: None
+            },
+            file,
+            "edit"
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        env.refusal(
+            Principal::Link {
+                share: link,
+                member: None
+            },
+            file,
+            "share"
+        )
+        .await,
         Some(ErrorCode::PermissionDenied)
     );
     // The same ID as a user is somebody else.
@@ -292,8 +311,15 @@ async fn links_hold_only_their_role_and_only_members_create_spaces() {
         Some(ErrorCode::NotFound)
     );
     assert_eq!(
-        env.refusal(Principal::Link(link), tenant, "create_space")
-            .await,
+        env.refusal(
+            Principal::Link {
+                share: link,
+                member: None
+            },
+            tenant,
+            "create_space"
+        )
+        .await,
         Some(ErrorCode::NotFound)
     );
     let member = env.principal("member").await;
@@ -472,7 +498,14 @@ async fn a_folder_page_gives_the_same_answers_as_single_checks() {
         (user(a), "edit", vec![shared]),
         (user(b), "view", vec![soon]),
         (user(id()), "view", vec![]),
-        (Principal::Link(link), "view", vec![link_only]),
+        (
+            Principal::Link {
+                share: link,
+                member: None,
+            },
+            "view",
+            vec![link_only],
+        ),
     ] {
         let found = env
             .decisions

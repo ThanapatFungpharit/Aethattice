@@ -187,14 +187,14 @@ pub async fn step(
     })
 }
 
-/// The resources that `user` put in the trash, the last one first.
+/// The resources that `user` put in the trash and when, the last one first.
 pub async fn trashed(
     tx: &mut DomainTx,
     tenant: TenantId,
     user: Uuid,
     after: Option<&Position>,
     limit: i64,
-) -> Result<Vec<ResourceId>, DbError> {
+) -> Result<Vec<(ResourceId, i64)>, DbError> {
     let invalid = |what: &str| DbError::Invalid(format!("trash listing: {what}"));
     let (time, entry) = match after {
         None => (None, Uuid::nil()),
@@ -204,7 +204,7 @@ pub async fn trashed(
         }) => (Some(*time), *entry),
         Some(_) => return Err(invalid("position of another order")),
     };
-    let ids: Vec<Uuid> = sqlx::query_scalar(TRASHED)
+    let rows: Vec<(Uuid, i64)> = sqlx::query_as(TRASHED)
         .bind(tenant.as_uuid())
         .bind(user)
         .bind(time)
@@ -212,15 +212,16 @@ pub async fn trashed(
         .bind(limit)
         .fetch_all(tx.conn())
         .await?;
-    let ids = ids.into_iter().map(ResourceId::from_uuid);
-    ids.collect::<Result<_, _>>().map_err(|_| invalid("id"))
+    let row = |(id, time)| ResourceId::from_uuid(id).map(|id| (id, time));
+    let rows = rows.into_iter().map(row);
+    rows.collect::<Result<_, _>>().map_err(|_| invalid("id"))
 }
 
 /// In the order of `resources_trash_idx`: the time falls, the ID rises.
 #[doc(hidden)]
 pub const TRASHED: &str = "\
     /*+ IndexScan(resources resources_trash_idx) */ \
-    SELECT resource_id FROM resources \
+    SELECT resource_id, (extract(epoch FROM trashed_at) * 1000000)::bigint FROM resources \
     WHERE tenant_id = $1 AND trashed_by = $2 AND state = 'trashed' \
     AND trashed_at <= coalesce(timestamptz 'epoch' + $3 * interval '1 microsecond', 'infinity') \
     AND ($3 IS NULL OR trashed_at < timestamptz 'epoch' + $3 * interval '1 microsecond' \

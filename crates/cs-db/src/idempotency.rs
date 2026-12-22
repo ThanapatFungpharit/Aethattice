@@ -148,15 +148,29 @@ impl IdempotencyRecords {
         if claimed.is_some() {
             return Ok(Begin::Started);
         }
-        let row: Row = sqlx::query_as(
+        let stored = Self::find(tx, scope, digest).await?;
+        stored
+            .map(Begin::Replay)
+            .ok_or_else(|| DbError::Invalid("the idempotency record disappeared".into()))
+    }
+
+    /// The response of an earlier request with this key, if there was one. For a look before the
+    /// work that a new request needs; only [`Self::begin`] claims the key.
+    pub async fn find(
+        tx: &mut DomainTx,
+        scope: &IdempotencyScope,
+        digest: &RequestDigest,
+    ) -> Result<Option<StoredResponse>, DbError> {
+        let row: Option<Row> = sqlx::query_as(
             "SELECT request_digest, state, response FROM idempotency_records \
-             WHERE tenant_id = $1 AND principal_id = $2 AND key = $3",
+             WHERE tenant_id = $1 AND principal_id = $2 AND key = $3 AND expires_at > now()",
         )
         .bind(scope.tenant_id.as_uuid())
         .bind(scope.principal_id.as_uuid())
         .bind(scope.key.as_str())
-        .fetch_one(tx.conn())
+        .fetch_optional(tx.conn())
         .await?;
+        let Some(row) = row else { return Ok(None) };
         if row.request_digest.as_slice() != digest.as_slice() {
             return Err(DbError::app(
                 CsError::new(ErrorCode::IdempotencyMismatch)
@@ -167,7 +181,7 @@ impl IdempotencyRecords {
             ("completed", Some(resp)) => {
                 let r: StoredResponse = cs_crypto::cbor::from_canonical(&resp, MAX_RESPONSE_BYTES)
                     .map_err(|e| DbError::Invalid(format!("stored response: {e}")))?;
-                Ok(Begin::Replay(r))
+                Ok(Some(r))
             }
             ("in_progress", _) => Err(DbError::app(
                 CsError::new(ErrorCode::OutcomeUnknown).with_detail(

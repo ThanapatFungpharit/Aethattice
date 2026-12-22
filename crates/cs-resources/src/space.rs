@@ -15,6 +15,8 @@ use cs_common::id::{ResourceId, TenantId};
 use cs_db::outbox::OutboxPosition;
 use cs_db::{DbError, DomainTx};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,7 +50,7 @@ impl MoveRule {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpacePolicy {
     pub space_id: ResourceId,
     pub moves_in: MoveRule,
@@ -141,6 +143,34 @@ pub(crate) async fn check_move(
         return Err(ResourceError::CrossSpaceMoveDenied.into());
     }
     Ok(())
+}
+
+/// The kinds of `spaces`, which never change.
+pub async fn kinds(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    spaces: &[Uuid],
+) -> Result<HashMap<Uuid, SpaceKind>, DbError> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT space_id, kind FROM spaces WHERE tenant_id = $1 AND space_id = ANY($2)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(spaces)
+    .fetch_all(tx.conn())
+    .await?;
+    let kinds = rows.into_iter().map(|(id, kind)| {
+        let known = [
+            SpaceKind::Personal,
+            SpaceKind::Shared,
+            SpaceKind::AppPrivate,
+        ];
+        let kind = known.into_iter().find(|one| one.as_str() == kind);
+        Ok((
+            id,
+            kind.ok_or_else(|| DbError::Invalid("corrupt space: kind".into()))?,
+        ))
+    });
+    kinds.collect()
 }
 
 /// Whether a space of this kind can be trashed (§7.3). The kind never changes, so no lock.

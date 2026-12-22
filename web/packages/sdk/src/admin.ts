@@ -26,7 +26,7 @@ import {
   type UserKind,
 } from "./directory";
 import { isApiError } from "./problem";
-import { ALLOW_DENY, type AllowDeny } from "./resources";
+import { ALLOW_DENY, can, type AllowDeny } from "./resources";
 import { bool, int, list, oneOf, optToken, record, str, strOrNull, timestamp } from "./wire";
 
 export const ADMIN_ROUTES = Object.freeze({
@@ -95,6 +95,8 @@ export interface TenantPolicy {
   readonly external_sharing: AllowDeny;
   readonly link_sharing: AllowDeny;
   readonly version: number;
+  /** What the caller may do in the administration; not part of a change. */
+  readonly capabilities: readonly string[];
 }
 
 export function decodeAdminUser(v: unknown): AdminUser {
@@ -110,7 +112,15 @@ export function decodeAdminUser(v: unknown): AdminUser {
 
 export function decodeTenantPolicy(v: unknown): TenantPolicy {
   const r = record(v, "policy");
-  return { external_sharing: oneOf(r, "external_sharing", ALLOW_DENY), link_sharing: oneOf(r, "link_sharing", ALLOW_DENY), version: int(r, "version") };
+  return {
+    external_sharing: oneOf(r, "external_sharing", ALLOW_DENY),
+    link_sharing: oneOf(r, "link_sharing", ALLOW_DENY),
+    version: int(r, "version"),
+    capabilities: list(r, "capabilities", (c) => {
+      if (typeof c !== "string") throw new TypeError("capabilities");
+      return c;
+    }),
+  };
 }
 
 function decodeSetupLink(v: unknown): SetupLink {
@@ -139,9 +149,6 @@ function decodeContextOnly(v: unknown): { consistency_token?: string } {
 const GROUP_PAGES = 5;
 /** Users read at the same time. */
 const USER_READS = 4;
-
-/** Requests spent on finding out through which groups the caller is an administrator. */
-const ACCESS_REQUESTS = 50;
 
 /** What the admin pages may offer the caller. */
 export interface AdminAccess {
@@ -227,7 +234,7 @@ export class AdminClient {
     return this.caller.call(ADMIN_ROUTES.adminGetPolicy, { decode: decodeTenantPolicy, ...callOpts(opts) });
   }
 
-  updatePolicy(change: Partial<Omit<TenantPolicy, "version">>, version: number, opts: WriteOptions = {}): Promise<TenantPolicy> {
+  updatePolicy(change: Partial<Omit<TenantPolicy, "version" | "capabilities">>, version: number, opts: WriteOptions = {}): Promise<TenantPolicy> {
     return this.caller.call(ADMIN_ROUTES.adminUpdatePolicy, { body: change, version, decode: decodeTenantPolicy, ...callOpts(opts) });
   }
 
@@ -266,41 +273,14 @@ export class AdminClient {
 
   // -- access --
 
-  /**
-   * What the caller may do here, for showing or hiding the admin pages; the server decides again on every request.
-   * The API does not tell a caller their own tenant permissions, so this is derived: whoever may read the roles holds
-   * `admin_read`, and `admin_write` belongs to the users and groups with the `admin` role, whose members are readable
-   * as well. When the groups are too many to look through, writing is offered and the server's refusal decides.
-   */
-  async access(userId: string, opts: CallOptions = {}): Promise<AdminAccess> {
-    let roles: RoleGrant[];
+  /** What the caller may do here, for showing or hiding the admin pages; the server decides again on every request. */
+  async access(opts: CallOptions = {}): Promise<AdminAccess> {
     try {
-      roles = await this.listRoles(opts);
+      const policy = await this.getPolicy(opts);
+      return { read: can(policy, "admin_read"), write: can(policy, "admin_write") };
     } catch (e) {
       if (isApiError(e) && (e.problem.code === "permission_denied" || e.problem.code === "not_found")) return { read: false, write: false };
       throw e;
     }
-    const admins = roles.filter((r) => r.role === "admin").map((r) => r.subject);
-    const isMe = (s: Subject): boolean => s.kind === "user" && s.id === userId;
-    if (admins.some(isMe)) return { read: true, write: true };
-    const queue = admins.filter((s) => s.kind === "group").map((s) => s.id);
-    const seen = new Set(queue);
-    let requests = 0;
-    for (let group = queue.shift(); group !== undefined; group = queue.shift()) {
-      let cursor: string | undefined;
-      do {
-        if (++requests > ACCESS_REQUESTS) return { read: true, write: true };
-        const page: Page<Subject> = await this.listGroupMembers(group, { pageSize: MAX_PAGE_SIZE, ...(cursor !== undefined && { cursor }), ...opts });
-        if (page.items.some(isMe)) return { read: true, write: true };
-        for (const s of page.items) {
-          if (s.kind === "group" && !seen.has(s.id)) {
-            seen.add(s.id);
-            queue.push(s.id);
-          }
-        }
-        cursor = page.next_cursor ?? undefined;
-      } while (cursor !== undefined);
-    }
-    return { read: true, write: false };
   }
 }

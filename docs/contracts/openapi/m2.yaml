@@ -407,7 +407,7 @@ components:
         id: { $ref: '#/components/schemas/Uuid' }
         type: { type: string }
         state: { enum: [accepted, committed, completed, failed] }
-        result: { description: the endpoint's success body, or a Problem }
+        result: { description: "the endpoint's success body, or a Problem" }
         progress:
           type: object
           properties:
@@ -443,11 +443,12 @@ components:
       allOf:
         - $ref: '#/components/schemas/DirectoryUser'
         - type: object
-          required: [state, email, email_verified]
+          required: [state, email, email_verified, version]
           properties:
             state: { enum: [invited, active, disabled] }
             email: { type: [string, 'null'] }
             email_verified: { type: boolean }
+            version: { type: integer, description: for If-Match }
     PageOfAdminUser:
       type: object
       required: [items, next_cursor]
@@ -467,6 +468,8 @@ components:
       properties:
         external_sharing: { enum: [allow, deny] }
         link_sharing: { enum: [allow, deny] }
+        version: { type: integer, description: for If-Match; not part of a change }
+        capabilities: { type: array, items: { $ref: '#/components/schemas/Permission' }, description: the caller's permissions on core.tenant; not part of a change }
       additionalProperties: true
 security:
   - accessToken: []
@@ -1254,7 +1257,7 @@ paths:
       x-cs-permission: share (the Owner role also needs own)
       x-cs-step-up: when the subject is a guest
       x-cs-ctx-out: true
-      x-cs-errors: [not_found, permission_denied, resource_trashed, permission_denied/external_sharing_disabled]
+      x-cs-errors: [not_found, permission_denied, resource_trashed, permission_denied/external_sharing_disabled, quota_exceeded]
   /resources/{id}/shares/{share_id}:
     parameters:
       - $ref: '#/components/parameters/ResourceId'
@@ -1351,7 +1354,7 @@ paths:
       x-cs-permission: share
       x-cs-step-up: when audience = anyone
       x-cs-ctx-out: true
-      x-cs-errors: [not_found, permission_denied, permission_denied/link_sharing_disabled]
+      x-cs-errors: [not_found, permission_denied, resource_trashed, permission_denied/link_sharing_disabled, quota_exceeded]
   /resources/{id}/link-shares/{link_share_id}:
     parameters:
       - $ref: '#/components/parameters/ResourceId'
@@ -1369,7 +1372,7 @@ paths:
     post:
       operationId: openLinkShare
       summary: Open a link share. Public for `anyone` links; a member's access token for `tenant` links (M2 §5.2). Rate-limited per source. Returns a short-lived access token and no refresh token.
-      security: [ {}, { accessToken: [], dpopProof: [] }, { accessToken: [] } ]
+      security: [ {}, { dpopProof: [] }, { accessToken: [], dpopProof: [] }, { accessToken: [] } ]
       parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
       requestBody:
         required: true

@@ -880,6 +880,7 @@ async fn access_token_verification_rejects_tampering() {
         jti: "j".into(),
         cnf: None,
         scp: None,
+        av: None,
     };
     let tok = tokens.sign(claims.clone()).await.unwrap();
     assert!(tokens.verify(&tok, now).await.is_ok());
@@ -2470,4 +2471,55 @@ async fn refresh_is_refused_when_the_tenant_is_not_active() {
     let (status, _, _) = e.refresh(&refresh_token, Some("refresh-suspended")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     e.cleanup().await;
+}
+
+/// Epochs that a test sets: `(at issuance, current)`.
+struct Epochs(std::sync::Mutex<((i64, i64), Option<(i64, i64)>)>);
+
+#[async_trait::async_trait]
+impl cs_identity::auth::AuthzEpochs for Epochs {
+    async fn at_issuance(&self, _: TenantId) -> (i64, i64) {
+        self.0.lock().unwrap().0
+    }
+
+    fn current(&self, _: TenantId) -> Option<(i64, i64)> {
+        self.0.lock().unwrap().1
+    }
+}
+
+#[tokio::test]
+async fn an_access_token_from_before_the_current_epochs_is_refused_until_it_is_refreshed() {
+    let Some(e) = env().await else { return };
+    let epochs = Arc::new(Epochs(std::sync::Mutex::new(((1, 2), None))));
+    let policy = SessionPolicy::default();
+    let auth = AuthService::new(e.pool().clone(), e.kms.clone(), DOMAIN, policy);
+    let auth = auth
+        .with_rate_limiter(generous_limits())
+        .with_epochs(epochs.clone());
+    let e = env_with(e, Arc::new(auth));
+    let tenant = alice(&e, "pw").await;
+    let (answer, refresh, _) = login(&e, tenant, "alice@acme.test", "pw").await.unwrap();
+    let token = answer["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(claims_of(&token)["av"], json!([1, 2]));
+    let me = async |token: &str| {
+        let answer = with_at(&e, "GET", "/api/v2/me", "Bearer", token, None, None).await;
+        answer.0
+    };
+    // Unknown, equal and older epochs refuse nothing.
+    for current in [None, Some((1, 2)), Some((1, 1))] {
+        epochs.0.lock().unwrap().1 = current;
+        assert_eq!(me(&token).await, StatusCode::OK, "{current:?}");
+    }
+    for current in [(1, 3), (2, 2)] {
+        epochs.0.lock().unwrap().1 = Some(current);
+        assert_eq!(me(&token).await, StatusCode::UNAUTHORIZED, "{current:?}");
+    }
+    *epochs.0.lock().unwrap() = ((2, 3), Some((2, 3)));
+    let (status, _, answer) = refresh_dpop(&e, &refresh, None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        me(answer["access_token"].as_str().unwrap()).await,
+        StatusCode::OK
+    );
+    e.t.cleanup().await;
 }

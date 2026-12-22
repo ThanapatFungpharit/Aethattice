@@ -1,4 +1,4 @@
-# Team Leader handoff (state during M2 slice 5, 2026-12-22)
+# Team Leader handoff (state during M2 slice 6, 2026-12-22)
 
 Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md` §5 and `docs/SPEC_ERRATA.md`.
 
@@ -8,15 +8,15 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 |---|---|
 | M0 Foundations | Gate passed. Merged to `main`. `docs/qa/M0-gate.md` |
 | M1 Identity | Gate passed 2026-11-26. Merged to `main` (5c34fea). `docs/qa/M1-gate.md` §7.5 |
-| M2 Resources and authorization | Contract frozen 2026-12-17, now rev 19 (`docs/contracts/M2-resources-authz.md`). **In progress**: slices 1 to 3 are merged into `milestone/m2-resources-authz`; slice 4 (decisions, sampling, write fence, contexts, epochs) is on `m2/authz-decisions`; slice 5 (cursors, listings, bulk moves, rebuckets, shared permission cache) is on `m2/listings`, stacked on it. Both are local, not pushed, and wait for the QA review of revs 18 and 19. See "Next step" |
+| M2 Resources and authorization | Contract frozen 2026-12-17, now rev 20 (`docs/contracts/M2-resources-authz.md`). **In progress**: slices 1 to 3 are merged into `milestone/m2-resources-authz`; slice 4 (decisions, sampling, write fence, contexts, epochs) is on `m2/authz-decisions`; slice 5 (cursors, listings, bulk moves, rebuckets, shared permission cache) is on `m2/listings`, stacked on it; slice 6 (the HTTP API with sharing, links, directory and administration) is on `m2/http-api`, stacked on that; the frontend is on `m2/frontend-4`. All are local and not pushed. QA reviewed slices 4 and 5 on 2026-12-22 (M2 §15.10); slice 6 is not reviewed. See "Next step" |
 | M3 Object storage (single node) | Approved, not started |
 | M4–M9 | Planned, **not approved**. The owner must approve the scope first |
 
 - **Spec:** v2.4.4 (errata C1–C18; C14–C17 and the provisional C13 rows came with the M2 freeze, C18 with the hierarchy writes). C13 is the table of policy safe ranges. Add to it whenever a new policy without a spec range appears, and get owner approval for each addition.
 - **Contracts:**
-  - `docs/contracts/M0-foundations.md` is at rev 14 (M2 amendments: saga steps `prepare` and `advance`, partial `control` role, authz and listing-cursor keys, `outbox_activity`, saga rules, `[cluster].id`, `[control.sources]`).
-  - `docs/contracts/M1-identity.md` is at rev 17 (`av` is the epoch pair, `disable_user`, `identity.setup_link.completed`).
-  - `docs/contracts/M2-resources-authz.md` is at rev 19, frozen; QA reviewed up to rev 16, rev 17 resolves its findings, and revs 18 and 19 are not reviewed yet. Its HTTP surface, with M1's, is `docs/contracts/openapi/m2.yaml`.
+  - `docs/contracts/M0-foundations.md` is at rev 15 (M2 amendments: saga steps `prepare` and `advance`, partial `control` role, authz and listing-cursor keys, `outbox_activity`, saga rules, `[cluster].id`, `[control.sources]`).
+  - `docs/contracts/M1-identity.md` is at rev 19 (`av` is the epoch pair, `disable_user`, `identity.setup_link.completed`, links for accounts without a role).
+  - `docs/contracts/M2-resources-authz.md` is at rev 20, frozen; QA reviewed up to rev 19 and the resolutions are in rev 20, which is not reviewed yet. Its HTTP surface, with M1's, is `docs/contracts/openapi/m2.yaml`.
   - Every ruling made during the milestone is in the contract's changelog and inline as "(rev N)".
 - **Traceability:** `docs/traceability.md`. No M1 row is open. Rows outside the M1 scope were moved to the milestone that delivers them (commit 326e08b). The M2 freeze added 26-6 … 26-8 and split the rows that have an M2 portion and a later one (M2 contract §12, §15.4).
 
@@ -83,9 +83,9 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 
 **State (2026-12-20).** The slices and what each takes from the older local code are in `docs/design/M2-local-code-gap.md`.
 
-- Left: 4 full CI and review; 5 listings, bulk move and the shared Valkey cache of chains, ACLs and closures (6.3-3, needs the HMAC keys of the cursors); 6 HTTP, sharing, links and admin; 7 reconcilers with their own read-only user (D3); 8 frontend; then QA and the gate.
-- **For slice 6, from slice 5:** nothing serves the listings, the bulk move or the shared cache yet; the routes connect them (`Listings`, `bulk_move::start` and `progress`, `Decisions::with_shared`). `GET /spaces` needs a way to find the spaces a caller can see: `proj_tuples` has no index by subject. Whatever removes a tuple must raise the resource's `acl_version`, or the shared cache keeps it.
-- **Open, easy to forget:** the projection updater treats `identity.setup_link.completed` as having no effect. Writing the first `admin` tuple on `core.tenant` (M2 contract §7.6.2) is still to be built, in slice 6 at the latest.
+- Left: 7 reconcilers with their own read-only user (D3); 8 joining the frontend with the API; then QA and the gate.
+- **Open owner questions:** `N10` (who owns what is created through an editor link; refused until decided) and `N11` (an erratum to spec §18.4 for the batches of a saga), both in M2 §15.
+- A migration of the class `expand` cannot loosen a constraint: the migrator refuses it. Links for accounts have their own table for that reason.
 - API routes call the resources code only through `Writes::run` or a saga with an `Authorizer` (§4.5); `Authority::System` is for the system's own work.
 - Running the `control` role outside `--dev` needs the updater's restricted database user: `crates/cs-authz/sql/updater_source_grants.sql`.
 

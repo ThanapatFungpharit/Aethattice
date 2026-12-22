@@ -281,7 +281,9 @@ export function backend(): Backend {
       if (ifMatch !== `"${s.tenantPolicy.version}"`) return problem("precondition_failed", 412);
       Object.assign(s.tenantPolicy, body, { version: s.tenantPolicy.version + 1 });
     }
-    return json(s.tenantPolicy);
+    const mine = s.roles.filter((r) => r.subject.id === ME).map((r) => r.role);
+    const capabilities = mine.includes("admin") ? ["admin_read", "admin_write"] : mine.length > 0 ? ["admin_read"] : [];
+    return json({ ...s.tenantPolicy, capabilities });
   }
 
   function answer(req: Req): Response {

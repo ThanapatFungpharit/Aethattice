@@ -24,7 +24,7 @@
 
 use crate::auth::{AuthService, LoginResult, RequestCtx, source_of};
 use crate::idem::{IdemRequest, Out, Reply};
-use crate::jws::AccessClaims;
+use crate::jws::{AccessClaims, AccessTokens, LinkClaims};
 use crate::me::Revoked;
 use crate::me::SessionItem;
 use crate::recovery::RecoveryRequestItem;
@@ -46,6 +46,7 @@ use cs_api::openapi::schemars::{JsonSchema, Schema, json_schema};
 use cs_api::openapi::{self, Operation, Response as RouteResponse, Route, Security, endpoint};
 use cs_api::{ApiError, ApiState, IdempotencyKeyHeader, body_bytes};
 use cs_common::error::{Code, Error, ErrorCode};
+use cs_common::id::TenantId;
 use cs_db::DbError;
 use cs_db::idempotency::{RequestBody, request_digest};
 use serde::de::DeserializeOwned;
@@ -455,7 +456,17 @@ impl<S: Send + Sync> FromRequestParts<S> for IdemParts {
 }
 
 impl IdemParts {
-    fn absent_body(self) -> Result<Option<IdemRequest>, ApiError> {
+    pub fn key(&self) -> Option<&cs_common::idempotency::IdempotencyKey> {
+        self.0.as_ref().map(|pending| &pending.key)
+    }
+
+    /// The digest with a JSON body that the caller has read itself.
+    pub fn json_body(self, body: &[u8]) -> Result<Option<IdemRequest>, ApiError> {
+        let digest = |pending: Pending| pending.digest(RequestBody::Json(body));
+        self.0.map(digest).transpose()
+    }
+
+    pub fn absent_body(self) -> Result<Option<IdemRequest>, ApiError> {
         self.0.map(|p| p.digest(RequestBody::Absent)).transpose()
     }
 }
@@ -801,7 +812,7 @@ async fn jwks(Extension(auth): Extension<Arc<AuthService>>) -> Result<Response, 
 }
 
 /// Claims of the request's access token (`DPoP` or `Bearer`, rev 8).
-async fn claims_of(
+pub async fn claims_of(
     auth: &AuthService,
     method: &Method,
     uri: &axum::http::Uri,
@@ -816,6 +827,46 @@ async fn claims_of(
     };
     let c = ctx(method, uri, headers)?;
     Ok(auth.authorize(authorization, &c).await?)
+}
+
+/// Who a request comes from.
+#[derive(Debug, Clone)]
+pub enum Bearer {
+    User(AccessClaims),
+    /// Whoever opened a link share.
+    Link(LinkClaims),
+}
+
+/// Like [`claims_of`], for routes that a link-share access token may also call.
+pub async fn bearer_of(
+    auth: &AuthService,
+    method: &Method,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+) -> Result<Bearer, ApiError> {
+    let value = headers.get(header::AUTHORIZATION);
+    let value = value.and_then(|value| value.to_str().ok());
+    let token = value.and_then(|value| value.split_once(' '));
+    match (value, token) {
+        (Some(value), Some((_, token))) if AccessTokens::is_link(token.trim()) => {
+            let ctx = ctx(method, uri, headers)?;
+            Ok(Bearer::Link(auth.authorize_link(value, &ctx).await?))
+        }
+        _ => Ok(Bearer::User(claims_of(auth, method, uri, headers).await?)),
+    }
+}
+
+/// The key a request without an access token proves to hold, as its thumbprint.
+pub async fn key_of(
+    auth: &AuthService,
+    tenant: TenantId,
+    method: &Method,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+) -> Result<Option<String>, ApiError> {
+    let ctx = ctx(method, uri, headers)?;
+    let proof = auth.proof_without_token(tenant, &ctx).await?;
+    Ok(proof.map(|proof| proof.jkt_b64()))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

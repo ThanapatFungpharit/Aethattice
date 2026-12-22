@@ -40,6 +40,10 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
             "0101_core_schemas.migrate.sql",
             include_str!("../migrations/authz/0101_core_schemas.migrate.sql"),
         ),
+        (
+            "0102_subject_indexes.expand.sql",
+            include_str!("../migrations/authz/0102_subject_indexes.expand.sql"),
+        ),
     ])
 }
 

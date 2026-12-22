@@ -409,7 +409,7 @@ export class CsShellApp extends LitElement {
     const sid = this.accessOf;
     let access = NO_ACCESS;
     try {
-      access = (await this.admin?.access(this.identity?.session.userId ?? "")) ?? NO_ACCESS;
+      access = (await this.admin?.access()) ?? NO_ACCESS;
     } catch {
       // Not known (offline, `unavailable`): the pages stay hidden; opening one of them asks again.
     }

@@ -1,7 +1,7 @@
 //! Folder and trash listings that show only what the caller may see (spec §19.3; M2 contract §6).
 
 use crate::cursor::{self, Listing, Scope};
-use crate::decision::{Decisions, Principal};
+use crate::decision::{Capabilities, Decision, Decisions, Principal};
 use crate::keys::Keyring;
 use cs_common::error::Error;
 use cs_common::id::{ResourceId, TenantId};
@@ -15,16 +15,29 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Trash entries checked at the same time: each is in a folder of its own.
+/// Checks at the same time for entries that have no folder in common.
 const PARALLEL_CHECKS: usize = 4;
 /// Fewest entries read at a time, so that a page the caller can see little of needs few rounds.
 const SMALLEST_STEP: usize = 100;
 
+/// The sort of a listing whose entries have no other key than their ID.
+const BY_ID: Sort = Sort {
+    order: Order::Name,
+    descending: false,
+};
+
 /// One page. Without a cursor the listing is complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
-    pub items: Vec<Resource>,
+    pub items: Vec<Item>,
     pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub resource: Resource,
+    pub space_id: Uuid,
+    pub capabilities: Capabilities,
 }
 
 /// Who asks for which page.
@@ -109,6 +122,7 @@ impl Listings {
                 .lookup(tenant, principal, "view", folder, &ids, &context)
                 .await?;
             seen.folder.require()?;
+            let space_id = space_of(&seen.folder);
             let ids: Vec<ResourceId> = ids
                 .into_iter()
                 .filter(|id| seen.allowed.contains_key(id.as_uuid()))
@@ -123,7 +137,18 @@ impl Listings {
                 scanned += 1;
                 // An entry that changed since it was read is where its new sort key puts it.
                 let row = rows.remove(entry.resource_id.as_uuid());
-                items.extend(row.filter(|row| is_entry(row, folder, &entry)));
+                let row = row.filter(|row| is_entry(row, folder, &entry));
+                items.extend(row.map(|resource| {
+                    Item {
+                        capabilities: seen
+                            .capabilities
+                            .get(resource.resource_id.as_uuid())
+                            .copied()
+                            .unwrap_or_default(),
+                        space_id,
+                        resource,
+                    }
+                }));
                 after = Some(entry.position);
             }
             if end {
@@ -159,7 +184,7 @@ impl Listings {
         loop {
             let step = self.step(&request, scanned, items.len());
             let from = after.clone();
-            let ids = self
+            let trashed = self
                 .resources
                 .transaction(move |tx| {
                     let from = from.clone();
@@ -169,39 +194,29 @@ impl Listings {
                 })
                 .await
                 .map_err(boxed)?;
-            let mut end = ids.len() < usize::try_from(step).unwrap_or(usize::MAX);
+            let mut end = trashed.len() < usize::try_from(step).unwrap_or(usize::MAX);
+            let ids: Vec<ResourceId> = trashed.iter().map(|one| one.0).collect();
             let context = &context;
-            let allowed: Vec<bool> = futures::stream::iter(&ids)
-                .map(|id| async move {
-                    let decision = self
-                        .decisions
-                        .check(tenant, principal, *id, "trash", context)
-                        .await?;
-                    Ok::<_, Box<Error>>(decision.require_ignoring_trash().is_ok())
-                })
-                .buffered(PARALLEL_CHECKS)
-                .try_collect()
-                .await?;
+            let found = self.each(&request, &ids, "trash", context).await?;
             let mut rows = self.load(tenant, &ids).await?;
-            for (id, allowed) in ids.into_iter().zip(allowed) {
+            for ((id, time), decision) in trashed.into_iter().zip(found) {
                 if items.len() == request.page_size || scanned == self.scan_budget {
                     end = false;
                     break;
                 }
                 scanned += 1;
-                let Some(row) = rows.remove(id.as_uuid()) else {
-                    continue;
-                };
-                // Taken out again since it was read.
-                let Some(time) = row.trashed_at_us else {
-                    continue;
-                };
                 after = Some(Position {
                     key: Key::Time(time),
                     entry: id.into_uuid(),
                 });
-                if allowed && row.state == ResourceState::Trashed {
-                    items.push(row);
+                let Some(row) = rows.remove(id.as_uuid()) else {
+                    continue;
+                };
+                // Otherwise it was taken out since, and may have come back to another place.
+                let unchanged =
+                    row.state == ResourceState::Trashed && row.trashed_at_us == Some(time);
+                if unchanged && decision.require_ignoring_trash().is_ok() {
+                    items.push(item(row, &decision));
                 }
             }
             if end {
@@ -214,6 +229,114 @@ impl Listings {
                 return self.page(&listing, items, after, context).await;
             }
         }
+    }
+
+    /// The spaces that the caller can view, in the order of their IDs.
+    pub async fn spaces(&self, request: PageRequest<'_>) -> Result<Page, Box<Error>> {
+        let (listing, mut after, context) = self.start(&request, Scope::Spaces, BY_ID).await?;
+        let PageRequest {
+            tenant, principal, ..
+        } = request;
+        // The candidates come from the projection too, so it has to be at the context first.
+        self.decisions.reach(tenant, principal, &context).await?;
+        let mut items = Vec::new();
+        let mut scanned = 0;
+        loop {
+            let step = self.step(&request, scanned, items.len());
+            let from = after
+                .as_ref()
+                .map_or(Uuid::nil(), |position| position.entry);
+            let found = self
+                .decisions
+                .space_candidates(tenant, principal, from, step)
+                .await?;
+            let mut end = found.len() < usize::try_from(step).unwrap_or(usize::MAX);
+            let ids: Vec<ResourceId> = found
+                .into_iter()
+                .map(ResourceId::from_uuid)
+                .collect::<Result<_, _>>()
+                .map_err(Error::internal)?;
+            let decisions = self.each(&request, &ids, "view", &context).await?;
+            let mut rows = self.load(tenant, &ids).await?;
+            for (id, decision) in ids.into_iter().zip(decisions) {
+                if items.len() == request.page_size || scanned == self.scan_budget {
+                    end = false;
+                    break;
+                }
+                scanned += 1;
+                after = Some(Position {
+                    key: Key::Name(Vec::new()),
+                    entry: id.into_uuid(),
+                });
+                let row = rows.remove(id.as_uuid());
+                let visible = decision.require().is_ok();
+                let row = row.filter(|row| visible && row.state == ResourceState::Active);
+                items.extend(row.map(|row| item(row, &decision)));
+            }
+            if end {
+                return Ok(Page {
+                    items,
+                    next_cursor: None,
+                });
+            }
+            if items.len() == request.page_size || scanned == self.scan_budget {
+                return self.page(&listing, items, after, &context).await;
+            }
+        }
+    }
+
+    /// Decide on resources that have no folder in common.
+    async fn each(
+        &self,
+        request: &PageRequest<'_>,
+        ids: &[ResourceId],
+        permission: &str,
+        context: &ConsistencyVector,
+    ) -> Result<Vec<Decision>, Box<Error>> {
+        let check = |id: ResourceId| {
+            self.decisions
+                .check(request.tenant, request.principal, id, permission, context)
+        };
+        futures::stream::iter(ids.iter().copied())
+            .map(check)
+            .buffered(PARALLEL_CHECKS)
+            .try_collect()
+            .await
+    }
+
+    /// Where a listing that is read elsewhere goes on: after this key and ID.
+    pub async fn resume(
+        &self,
+        request: &PageRequest<'_>,
+        scope: Scope,
+    ) -> Result<(Option<(Vec<u8>, Uuid)>, ConsistencyVector), Box<Error>> {
+        let (_, after, context) = self.start(request, scope, BY_ID).await?;
+        let after = after.map(|after| match after.key {
+            Key::Name(name) => (name, after.entry),
+            Key::Time(_) => (Vec::new(), after.entry),
+        });
+        Ok((after, context))
+    }
+
+    /// The cursor of such a listing after a page that ended at `last`.
+    pub async fn pause(
+        &self,
+        request: &PageRequest<'_>,
+        scope: Scope,
+        (key, entry): (Vec<u8>, Uuid),
+        context: &ConsistencyVector,
+    ) -> Result<String, Box<Error>> {
+        let listing = Listing {
+            tenant: request.tenant.into_uuid(),
+            principal: request.principal,
+            scope,
+            sort: BY_ID,
+        };
+        let after = Position {
+            key: Key::Name(key),
+            entry,
+        };
+        cursor::issue(&self.keys, &listing, after, context, self.cursor_lifetime).await
     }
 
     async fn start(
@@ -246,7 +369,7 @@ impl Listings {
     async fn page(
         &self,
         listing: &Listing,
-        items: Vec<Resource>,
+        items: Vec<Item>,
         after: Option<Position>,
         context: &ConsistencyVector,
     ) -> Result<Page, Box<Error>> {
@@ -282,6 +405,20 @@ impl Listings {
             .map(|row| (row.resource_id.into_uuid(), row));
         Ok(by_id.collect())
     }
+}
+
+fn item(resource: Resource, decision: &Decision) -> Item {
+    Item {
+        resource,
+        space_id: space_of(decision),
+        capabilities: decision.capabilities,
+    }
+}
+
+/// The root of the chain that a decision was made on. Only for a resource that exists.
+pub fn space_of(decision: &Decision) -> Uuid {
+    let root = decision.dependencies.last();
+    root.map_or(Uuid::nil(), |root| root.resource_id)
 }
 
 fn boxed(error: cs_db::DbError) -> Box<Error> {

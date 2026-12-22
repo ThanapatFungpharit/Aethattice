@@ -35,6 +35,8 @@ pub enum Event {
     },
     Membership(MembershipChange),
     TenantCreated,
+    /// Changes nothing the projection holds.
+    SetupCompleted(SetupCompleted),
     /// The folder may need more buckets. Changes nothing the projection holds.
     BucketingCandidate {
         folder: Uuid,
@@ -58,8 +60,11 @@ pub struct ResourceChange {
     pub generation: i64,
     pub version: i64,
     pub tuples_added: Vec<Tuple>,
+    pub tuples_removed: Vec<Tuple>,
     #[serde(rename = "actor")]
     _actor: IgnoredAny,
+    #[serde(rename = "member", default)]
+    _member: IgnoredAny,
     #[serde(rename = "journal")]
     _journal: IgnoredAny,
 }
@@ -79,6 +84,13 @@ pub struct UserCreated {
     pub user_id: UserId,
     pub kind: String,
     pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SetupCompleted {
+    tenant_id: Uuid,
+    pub user_id: UserId,
+    pub purpose: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -107,6 +119,12 @@ pub enum EdgeChange {
 
 #[derive(Deserialize)]
 struct SpaceCreated {
+    resource: ResourceChange,
+}
+
+/// A share or link that was created or ended. What counts for the projection is the resource.
+#[derive(Deserialize)]
+struct ShareChanged {
     resource: ResourceChange,
 }
 
@@ -184,11 +202,20 @@ pub fn decode(domain: &DomainId, record: &OutboxRecord) -> Result<Event, AuthzEr
                 Event::Resource(created.resource),
             )
         }
+        (
+            DomainId::Resources,
+            "resources.share.created"
+            | "resources.share.revoked"
+            | "resources.link_share.created"
+            | "resources.link_share.revoked",
+        ) => {
+            let share: ShareChanged = payload(record)?;
+            (share.resource.tenant_id, Event::Resource(share.resource))
+        }
         (DomainId::Resources, "resources.space.policy_changed" | "resources.saga.step")
         | (
             DomainId::Identity,
             "identity.setup_link.issued"
-            | "identity.setup_link.completed"
             | "identity.recovery.requested"
             | "identity.recovery.approved"
             | "identity.recovery.granted"
@@ -205,6 +232,10 @@ pub fn decode(domain: &DomainId, record: &OutboxRecord) -> Result<Event, AuthzEr
         (DomainId::Identity, "identity.tenant.created") => {
             let created: TenantOnly = payload(record)?;
             (created.tenant_id, Event::TenantCreated)
+        }
+        (DomainId::Identity, "identity.setup_link.completed") => {
+            let completed: SetupCompleted = payload(record)?;
+            (completed.tenant_id, Event::SetupCompleted(completed))
         }
         (DomainId::Identity, "identity.user.created") => {
             let created: UserCreated = payload(record)?;
@@ -284,14 +315,15 @@ mod tests {
         version: i64,
         journal: (i32, i64),
         tuples_added: [(); 0],
+        tuples_removed: [(); 0],
         #[serde(skip_serializing_if = "Option::is_none")]
-        tuples_removed: Option<[(); 0]>,
+        denies: Option<[(); 0]>,
     }
 
     #[test]
     fn a_resource_event_with_an_unknown_field_is_refused() {
         let tenant = Uuid::from_bytes([1; 16]);
-        let decoded = |tuples_removed| {
+        let decoded = |denies| {
             let resource = Resource {
                 tenant_id: tenant,
                 resource_id: tenant,
@@ -305,7 +337,8 @@ mod tests {
                 version: 1,
                 journal: (0, 1),
                 tuples_added: [],
-                tuples_removed,
+                tuples_removed: [],
+                denies,
             };
             let record = OutboxRecord {
                 tenant_id: tenant,
