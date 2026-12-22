@@ -63,14 +63,18 @@ impl<H: PartialEq> Trail<H> {
             return;
         }
         if self.0.len() == MAX_TRAIL {
-            // Of two neighbours, the later heads get the earlier time: they may count as late too
-            // early, never too late.
-            let mut kept = VecDeque::with_capacity(MAX_TRAIL);
-            while let Some((earlier, heads)) = self.0.pop_front() {
-                let later = self.0.pop_front().map(|(_, heads)| heads);
-                kept.push_back((earlier, later.unwrap_or(heads)));
+            // Two neighbours become one: the later heads get the earlier time, so they may count as
+            // late too early, never too late. Taking those that lie closest together keeps the
+            // error small, also for the oldest ones.
+            let end = |index: usize| self.0.get(index).map_or(at, |(at, _)| *at);
+            let closest = (0..MAX_TRAIL - 1)
+                .min_by_key(|&index| end(index + 2).saturating_duration_since(end(index)));
+            if let Some(index) = closest
+                && let Some((_, later)) = self.0.remove(index + 1)
+                && let Some((_, heads)) = self.0.get_mut(index)
+            {
+                *heads = later;
             }
-            self.0 = kept;
         }
         self.0.push_back((at, heads));
     }

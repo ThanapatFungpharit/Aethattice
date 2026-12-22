@@ -2183,7 +2183,10 @@ projection_lag_bound_ms = 1500",
         let plain = Config::from_toml_str(&good()).unwrap();
         plain.check_profile(false).unwrap();
         let url = "url = \"postgres://u@localhost:5433/x\"";
-        let authz = format!("{}\n[domains.authz]\n{url}\n", good());
+        let operations =
+            "[domains.operations]\nurl = \"postgres://yugabyte@localhost:5433/cs_operations\"\n";
+        let without = good().replace(operations, "");
+        let authz = format!("{without}\n[domains.authz]\n{url}\n");
         let config = Config::from_toml_str(&authz).unwrap();
         let message = config.check_profile(false).unwrap_err().to_string();
         for missing in ["domains.resources", "domains.operations", "cluster.id"] {
