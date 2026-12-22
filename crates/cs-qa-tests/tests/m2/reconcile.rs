@@ -2,7 +2,7 @@
 //! access until the reconciler has compared it, and then no longer, on every node.
 
 use crate::fx::{Opts, World, get, if_match, put};
-use crate::scn::{self, own};
+use crate::scn;
 use cs_common::vector::DomainId;
 use serde_json::json;
 

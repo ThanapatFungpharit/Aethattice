@@ -1,12 +1,9 @@
 //! Contract §13, saga fault injection (L.6-3) for every saga of §7.6, with §13.1 numbers 28 to 31.
 //!
 //! A saga is run once to learn at which points its process can die: after every transaction of a
-//! step, before the operation record knows it (a lost acknowledgement), and after every change of
-//! the record. Then it is run once for each point and dies there. The saga driver of the control
+//! step and of a batch, before the operation record knows it (a lost acknowledgement), and after
+//! every change of the record. Then it is run once for each point and dies there. The saga driver of the control
 //! role, which is held back until then, has to finish it with effects that happened exactly once.
-//!
-//! The batches of a bulk move and of a rebucket have no point of their own inside; the process dies
-//! after the record update that follows each.
 
 use crate::fx::{self, MEMBER, Opts, R, U, World, delete, get, id, new_id, post, record};
 use crate::scn::{self, Org, own};
@@ -226,8 +223,9 @@ async fn a_repeated_creation_gets_the_first_answer() {
     let key = new_id();
     let ask = |name: &str| w.by(&o.alice, creation(&o.folder, name, &key));
     let first = ask("first").await.expect(201);
-    let renamed = w.rename(&o.alice, &first.id(), first.version(), "second");
-    let renamed = renamed.await.expect(200);
+    let made = first.id();
+    let renamed = w.rename(&o.alice, &made, first.version(), "second").await;
+    let renamed = renamed.expect(200);
     assert_eq!(lasting(&ask("first").await.expect(201)), lasting(&first));
     let trash = w.trash(&o.alice, &first.id(), renamed.version()).await;
     trash.expect(200);

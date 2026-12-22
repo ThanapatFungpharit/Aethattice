@@ -234,6 +234,54 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
     w.finish().await;
 }
 
+/// Rev 22: disabling a user returns a consistency token, and a read that carries it never answers
+/// from before; what it waits for is named in the refusal.
+#[tokio::test]
+async fn a_read_waits_for_the_disabling_it_names() {
+    let opts = Opts::nodes(2).with(PolicyKey::ProjectionWaitBudgetMs, 1_000);
+    let Some(w) = World::new(opts).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    w.share(&o.alice, &o.file, &o.bob, "viewer").await;
+    w.settle(o.tenant).await;
+    let read = || get(&format!("/resources/{}", o.file));
+    w.with_token(1, &o.bob.token, read()).await.expect(200);
+
+    let account = format!("/admin/users/{}", o.bob.id);
+    let version = w.by(&o.admin, get(&account)).await.expect(200).version();
+    w.updater.stop().await;
+    let disable = fx::patch(&account, json!({ "state": "disabled" }));
+    let done = w.by(&o.admin, fx::if_match(disable, version)).await;
+    let done = done.expect(200);
+    let token = done.context().expect("a token in the header");
+    assert_eq!(done.s("consistency_token"), token);
+
+    // Without it, the projection as it is; that shows that the token makes the difference.
+    let before = w.with_token(1, &o.bob.token, read()).await;
+    assert_eq!(before.status, 200, "{}", before.text());
+    let waiting = w.with_token(1, &o.bob.token, fx::after(read(), &token));
+    let waiting = waiting.await;
+    waiting.refused(503, "unavailable", "projection_behind");
+    assert_eq!(waiting.s("consistency_token"), token);
+    // Someone else's read that depends on it waits too, and names it too.
+    let other = w
+        .with_token(1, &o.alice.token, fx::after(read(), &token))
+        .await;
+    other.refused(503, "unavailable", "projection_behind");
+    assert_eq!(other.s("consistency_token"), token);
+
+    w.updater.start();
+    let after = w
+        .with_token(1, &o.bob.token, fx::after(read(), &token))
+        .await;
+    assert!([401, 404].contains(&after.status), "{}", after.text());
+    w.settle(o.tenant).await;
+    let other = w.with_token(1, &o.alice.token, fx::after(read(), &token));
+    other.await.expect(200);
+    w.finish().await;
+}
+
 /// Kill the writer again and again while shares are revoked and both nodes serve requests.
 async fn take_over(what: &str, opts: Opts) {
     let opts = Opts {

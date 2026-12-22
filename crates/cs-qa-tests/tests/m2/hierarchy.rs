@@ -141,8 +141,7 @@ async fn no_move_commits_after_the_policy_forbids_it() {
         w.settle(o.tenant).await;
         let forbidden = AtomicBool::new(false);
         let moving_on = async {
-            let mut out = 0;
-            for _ in 0..400 {
+            for out in 0..400 {
                 let before = !forbidden.load(Ordering::SeqCst);
                 let request = moving(&file, version, &other).idem(&new_id());
                 let done = w.with_token(1, &alice.token, request).await;
@@ -152,7 +151,6 @@ async fn no_move_commits_after_the_policy_forbids_it() {
                 }
                 let done = done.expect(200);
                 assert!(before, "{denied}: a move began after the change");
-                out += 1;
                 let request = moving(&file, done.version(), &mine).idem(&new_id());
                 version = w
                     .with_token(1, &alice.token, request)
