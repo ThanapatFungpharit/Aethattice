@@ -221,6 +221,22 @@ async fn a_wrong_projection_is_found_repaired_and_announced() {
         assert!(!env.may_edit(bob, folder).await, "{what}");
     }
 
+    // The same as the control role runs it, with its position in the database.
+    let lost = format!("DELETE FROM proj_tuples WHERE {row}");
+    assert!(execute(env.authz(), lost).await > 0);
+    let passes = "SELECT count(*) FROM reconciler_state WHERE completed_at IS NOT NULL";
+    let done = async {
+        while count(env.authz(), passes).await == 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::select! {
+        error = reconciler.run(Duration::from_secs(5)) => panic!("{error}"),
+        done = tokio::time::timeout(Duration::from_secs(180), done) => done.unwrap(),
+    }
+    assert_eq!(compare().await.divergent, 0);
+    assert!(env.may_edit(ann, folder).await);
+
     // The projection goes on from a repaired row.
     let removed = env.admin.remove_member(
         env.tenant,
@@ -286,6 +302,9 @@ async fn shares_and_links_end_when_their_time_is_over() {
     drain(&mut env.updater).await;
     let after = count(env.authz(), "SELECT count(*) FROM revocation_records").await;
     assert!(after >= before + 2, "{before} {after}");
+    let indexes = "SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() \
+                   AND indexname IN ('shares_expiry_idx', 'link_shares_expiry_idx')";
+    assert_eq!(count(env.resources(), indexes).await, 2);
     let again = expiry::end_due(env.resources(), bucketing).await.unwrap();
     assert_eq!((again.ended, again.failed), (0, 0));
     env.domains.cleanup().await;

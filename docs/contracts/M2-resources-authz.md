@@ -1098,6 +1098,7 @@ The run of the QA suite on rev 23 found more:
 | GATE-F3 moving something into a file is `permission_denied`, not `type_not_accepted` | As intended; the contract now says that a file has no `create_child` (§8.7) |
 | GATE-N1 an idle tenant was served for another L_p although a revocation had been stuck for longer | Stale until the heads of its first sample are applied (§2.5) |
 | GATE-N3 requests that wait for a stuck tenant could take all database connections | One sample at a time and one deadline per tenant (§2.5) |
+| GATE-N4 (blocker) both `0103` migrations were never applied, so the projection reconciler could not run | Registered; a lint finds a migration file that no list names (`cs-db/tests/lint.rs`) |
 | GATE-N2 the expiry pass skipped rows it had not read | The position is kept per bucket (§2.7) |
 | Q2 a guest who makes a link on a hidden resource gets `permission_denied`, not `not_found` | Confirmed: the answer is the same for a missing resource (§5.3) |
 

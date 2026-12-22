@@ -46,6 +46,10 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
             "0102_subject_indexes.expand.sql",
             include_str!("../migrations/authz/0102_subject_indexes.expand.sql"),
         ),
+        (
+            "0103_reconcilers.expand.sql",
+            include_str!("../migrations/authz/0103_reconcilers.expand.sql"),
+        ),
     ])
 }
 

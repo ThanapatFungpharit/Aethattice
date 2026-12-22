@@ -43,5 +43,9 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
             "0102_tenant_policies.expand.sql",
             include_str!("../migrations/resources/0102_tenant_policies.expand.sql"),
         ),
+        (
+            "0103_expiry_indexes.expand.sql",
+            include_str!("../migrations/resources/0103_expiry_indexes.expand.sql"),
+        ),
     ])
 }
