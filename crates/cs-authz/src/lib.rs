@@ -1,11 +1,13 @@
 //! Authz domain: permission schemas, projection, Authorization Decision Service, revocation feed.
 //!
 //! Spec: §6. Contract: `docs/contracts/M2-resources-authz.md` §1.2, §2, §8.7. Status: M2 in progress
-//! (domain schema, permission schemas, projection updater, revocation feed and heartbeat).
+//! (domain schema, permission schemas, projection updater, revocation feed and heartbeat, permission
+//! check).
 
 pub mod artifact;
 pub mod control;
 pub mod core_schemas;
+pub mod decision;
 pub mod error;
 pub mod event;
 pub mod feed;
