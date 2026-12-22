@@ -6,13 +6,17 @@
 mod support;
 
 use cs_authz::consumer::{Consumer, Freshness, RECORDS};
-use cs_authz::decision::{Currency, Decisions};
+use cs_authz::decision::{Currency, Decisions, Principal};
 use cs_authz::freshness::StaleReason;
 use cs_authz::heartbeat::Publisher;
+use cs_authz::keys::{self, AUTHZ_CACHE, Keyring};
+use cs_authz::shared::Shared;
 use cs_common::error::Error;
+use cs_common::id::ResourceId;
 use cs_common::vector::{ConsistencyVector, DomainId};
 use cs_db::DomainPool;
 use cs_db::outbox::Outbox;
+use cs_identity::admin::{NewUser, UserKind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use support::{Env, drain, source};
@@ -345,5 +349,169 @@ async fn a_decision_is_reused_until_a_revocation_arrives() {
     .await;
     consumer.sample(&[tenant.into_uuid()]).await.unwrap();
     assert_ne!(view().await, kept);
+    env.domains.cleanup().await;
+}
+
+/// Entries under `prefix` in the test Valkey.
+async fn stored(connection: &mut redis::aio::MultiplexedConnection, prefix: &str) -> Vec<String> {
+    let mut keys = redis::cmd("KEYS");
+    keys.arg(format!("{prefix}*"));
+    keys.query_async(connection).await.unwrap()
+}
+
+#[tokio::test]
+async fn cached_permission_data_counts_only_at_its_version_and_only_when_genuine() {
+    let Some(mut env) = Env::new().await else {
+        return;
+    };
+    let Ok(url) = std::env::var("CS_TEST_VALKEY_URL") else {
+        assert!(std::env::var("CS_REQUIRE_DB").is_err(), "no test Valkey");
+        return;
+    };
+    let member = NewUser {
+        login: "member@example.com".into(),
+        kind: UserKind::Member,
+        display_name: None,
+    };
+    let member = env.admin.create_user(env.tenant, member).await.unwrap();
+    let member = member.user_id.into_uuid();
+    let space = env.create("core.space", None).await;
+    let folder = env.create("drive.folder", Some(space)).await;
+    drain(&mut env.updater).await;
+    let tenant = env.tenant;
+    let group = ResourceId::generate().unwrap();
+    let run = async |sql: String| {
+        let run = authz(&env).transaction(move |tx| {
+            let sql = sql.clone();
+            Box::pin(async move {
+                let sql = sqlx::AssertSqlSafe(sql);
+                sqlx::raw_sql(sql).execute(tx.conn()).await?;
+                Ok(())
+            })
+        });
+        run.await.unwrap();
+    };
+    run(format!(
+        "UPDATE proj_principals SET status = 'active'; \
+         INSERT INTO proj_groups (tenant_id, group_id, membership_version, closure_generation) \
+         VALUES ('{tenant}', '{group}', 1, 1); \
+         INSERT INTO proj_group_closure (tenant_id, group_id, member_id) \
+         VALUES ('{tenant}', '{group}', '{member}'); \
+         INSERT INTO proj_tuples VALUES ('{tenant}', '{space}', 'viewer', 'group', '{group}', 'member')"
+    ))
+    .await;
+    let mut publisher = Publisher::new(env.writer, env.kms.clone()).await.unwrap();
+    let pool = authz(&env).clone();
+    let consumer = consumer(&env, RELAXED);
+    for tick in [1, 2] {
+        publisher.publish(&pool, tick).await.unwrap();
+        consumer.poll().await.unwrap();
+    }
+    let day = Duration::from_secs(86_400);
+    let made = keys::maintain(env.writer, &pool, env.kms.as_ref(), AUTHZ_CACHE, day).await;
+    assert!(made.unwrap());
+    // Another process: nothing in memory, the same Valkey.
+    let process = || {
+        let keyring = Keyring::new(pool.clone(), env.kms.clone(), AUTHZ_CACHE);
+        Arc::new(Shared::new(Some(&url), keyring).unwrap())
+    };
+    let principal = Principal::User {
+        id: member,
+        session: None,
+    };
+    // Without a decision cache that could answer.
+    let check = async |shared: &Arc<Shared>, resource| {
+        let currency = Currency::Consumer(consumer.clone());
+        let decisions = Decisions::new(pool.clone(), currency, Duration::from_millis(100));
+        let decisions = decisions.with_shared(shared.clone());
+        let none = ConsistencyVector::new();
+        let decision = decisions.check(tenant, principal, resource, "view", &none);
+        decision.await.unwrap()
+    };
+
+    let first = check(&process(), folder).await;
+    assert!(first.allowed);
+    assert_eq!(first.groups.len(), 1);
+    // Two resources, one group, one chain.
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let mut valkey = client.get_multiplexed_async_connection().await.unwrap();
+    let mut keys = Vec::new();
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for kind in ["chain", "acl", "closure"] {
+            keys.extend(stored(&mut valkey, &format!("cs:authz:{kind}:{tenant}")).await);
+        }
+        if keys.len() == 4 {
+            break;
+        }
+        keys.clear();
+    }
+    assert_eq!(keys.len(), 4);
+    // Entries of a version hold what the version was, so this shows that they are used.
+    run(
+        "CREATE TABLE kept AS SELECT * FROM proj_tuples; DELETE FROM proj_tuples; \
+         CREATE TABLE members AS SELECT * FROM proj_group_closure; \
+         DELETE FROM proj_group_closure"
+            .into(),
+    )
+    .await;
+    let again = check(&process(), folder).await;
+    assert!(again.allowed);
+    assert_eq!(
+        (again.groups, again.dependencies),
+        (first.groups, first.dependencies)
+    );
+    // An entry of one resource in the place of another, and one with other content.
+    let mut acls = keys.iter().filter(|key| key.contains(":acl:"));
+    let (one, two) = (acls.next().unwrap(), acls.next().unwrap());
+    let read = async |valkey: &mut redis::aio::MultiplexedConnection, key: &str| -> Vec<u8> {
+        redis::cmd("GET")
+            .arg(key)
+            .query_async(valkey)
+            .await
+            .unwrap()
+    };
+    let (first_entry, second) = (read(&mut valkey, one).await, read(&mut valkey, two).await);
+    let mut changed = first_entry.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    for (one_entry, two_entry) in [(&second, &first_entry), (&changed, &second)] {
+        for (key, entry) in [(one, one_entry), (two, two_entry)] {
+            let mut set = redis::cmd("SET");
+            set.arg(key).arg(entry);
+            set.query_async::<()>(&mut valkey).await.unwrap();
+        }
+        assert!(!check(&process(), folder).await.allowed);
+        // That made the entries again, from the tables as they are.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    run("INSERT INTO proj_tuples SELECT * FROM kept; \
+         INSERT INTO proj_group_closure SELECT * FROM members; \
+         UPDATE proj_resources SET acl_version = acl_version + 1"
+        .into())
+    .await;
+    let shared = process();
+    assert!(check(&shared, folder).await.allowed);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A new closure generation and an unknown resource.
+    run("DELETE FROM proj_group_closure; \
+         UPDATE proj_groups SET closure_generation = closure_generation + 1"
+        .into())
+    .await;
+    assert!(!check(&shared, folder).await.allowed);
+    let missing = ResourceId::generate().unwrap();
+    assert!(!check(&shared, missing).await.visible);
+    // No Valkey: slower, and right.
+    let keyring = Keyring::new(pool.clone(), env.kms.clone(), AUTHZ_CACHE);
+    let alone = Arc::new(Shared::new(Some("redis://127.0.0.1:1"), keyring).unwrap());
+    let started = Instant::now();
+    assert!(!check(&alone, folder).await.allowed);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let keys = stored(&mut valkey, "cs:authz:").await;
+    let own = keys.iter().filter(|key| key.contains(&tenant.to_string()));
+    for key in own {
+        let mut del = redis::cmd("DEL");
+        del.arg(key);
+        del.query_async::<()>(&mut valkey).await.unwrap();
+    }
     env.domains.cleanup().await;
 }

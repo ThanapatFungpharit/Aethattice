@@ -912,6 +912,7 @@ dependencies = [
 name = "cs-authz"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "cs-common",
  "cs-crypto",
@@ -922,6 +923,7 @@ dependencies = [
  "cs-resources",
  "futures",
  "metrics",
+ "redis",
  "serde",
  "serde_json",
  "sqlx",
@@ -931,6 +933,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -961,8 +964,10 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.3",
  "hex",
+ "hmac 0.13.0",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "zeroize",
 ]
@@ -1141,6 +1146,7 @@ dependencies = [
  "cs-db",
  "cs-ops",
  "futures",
+ "metrics",
  "serde",
  "sqlx",
  "thiserror 2.0.21",

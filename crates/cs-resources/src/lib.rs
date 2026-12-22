@@ -5,6 +5,7 @@
 //! provisioning sagas); versions and upload sessions are M3.
 
 pub mod ancestors;
+pub mod bulk_move;
 pub mod creation;
 pub mod error;
 pub mod events;
@@ -12,9 +13,11 @@ pub mod fence;
 pub mod folder;
 pub mod hierarchy;
 pub mod journal;
+pub mod listing;
 pub mod model;
 pub mod name;
 pub mod provisioning;
+pub mod rebucket;
 pub mod space;
 pub mod types;
 

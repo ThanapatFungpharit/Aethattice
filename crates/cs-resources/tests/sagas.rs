@@ -59,7 +59,7 @@ impl Authorizer for Allow {
                 outdated
             };
             let mut rows = Vec::new();
-            let mut next = request.resource;
+            let mut next = request.needs[0].0;
             while let Some(resource) = next {
                 let tenant = request.tenant;
                 let found = self

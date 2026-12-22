@@ -194,7 +194,7 @@ pub async fn create(
 
 /// The stored key: operations are unique per tenant, type and key, but a client's key only counts
 /// for its principal (§7.6).
-fn principal_key(
+pub(crate) fn principal_key(
     principal: PrincipalId,
     key: &IdempotencyKey,
 ) -> Result<IdempotencyKey, ResourceError> {
@@ -277,11 +277,10 @@ impl SagaDefinition for CreationSaga {
                 tenant: ctx.tenant_id,
                 user: ctx.actor.into_uuid(),
                 session: input.session,
-                resource: input.parent_id,
-                permission: match input.parent_id {
-                    Some(_) => "create_child",
-                    None => "create_space",
-                },
+                needs: vec![match input.parent_id {
+                    Some(_) => (input.parent_id, "create_child"),
+                    None => (None, "create_space"),
+                }],
                 context: input.context,
                 again,
             };
@@ -344,11 +343,11 @@ impl SagaDefinition for CreationSaga {
 }
 
 /// The decision that `prepare` took for this run.
-fn fence_of(ctx: &StepContext) -> Result<&Fence, DbError> {
+pub(crate) fn fence_of(ctx: &StepContext) -> Result<&Fence, DbError> {
     ctx.prepared
         .as_deref()
         .and_then(|prepared| prepared.downcast_ref())
-        .ok_or_else(|| DbError::Invalid("a creation step has no permission decision".into()))
+        .ok_or_else(|| DbError::Invalid("a saga step has no permission decision".into()))
 }
 
 // Shared with the provisioning sagas.

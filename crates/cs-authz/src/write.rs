@@ -147,14 +147,18 @@ impl Authorizer for Writes {
     fn authorize(&self, request: StepRequest) -> BoxFuture<'_, Result<Fence, Box<Error>>> {
         Box::pin(async move {
             let tenant = request.tenant;
-            let resource = match request.resource {
-                Some(resource) => resource,
-                // Not there yet right after the tenant was created.
-                None => provisioning::tenant_resource(&self.resources.pool, tenant)
-                    .await
-                    .map_err(|error| Box::new(error.into()))?
-                    .ok_or_else(projection_behind)?,
-            };
+            let mut needs = Vec::with_capacity(request.needs.len());
+            for (resource, permission) in request.needs {
+                let resource = match resource {
+                    Some(resource) => resource,
+                    // Not there yet right after the tenant was created.
+                    None => provisioning::tenant_resource(&self.resources.pool, tenant)
+                        .await
+                        .map_err(|error| Box::new(error.into()))?
+                        .ok_or_else(projection_behind)?,
+                };
+                needs.push(Need::new(resource, permission));
+            }
             let mut context = request.context;
             if request.again {
                 context = merge(&context, &heads(&self.resources, tenant).await?)?;
@@ -163,7 +167,6 @@ impl Authorizer for Writes {
                 id: request.user,
                 session: request.session,
             };
-            let needs = [Need::new(resource, request.permission)];
             Writes::authorize(self, tenant, user, &needs, &context).await
         })
     }

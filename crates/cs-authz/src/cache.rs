@@ -8,6 +8,7 @@ use crate::decision::{Decision, Principal};
 use cs_common::id::{ResourceId, TenantId};
 use cs_common::vector::ConsistencyVector;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -65,26 +66,54 @@ struct Entry {
 
 /// New and reused entries go to `recent`. When it is full it becomes `older`, and the entries nobody
 /// used since the last time are gone.
-#[derive(Debug, Default)]
-struct Halves {
-    recent: HashMap<Key, Entry>,
-    older: HashMap<Key, Entry>,
+#[derive(Debug)]
+pub(crate) struct Halves<K, V> {
+    recent: HashMap<K, V>,
+    older: HashMap<K, V>,
+    capacity: usize,
 }
 
-impl Halves {
-    fn insert(&mut self, key: Key, entry: Entry) {
-        if self.recent.len() >= CAPACITY / 2 {
+impl<K: Clone + Eq + Hash, V> Halves<K, V> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            recent: HashMap::new(),
+            older: HashMap::new(),
+            capacity,
+        }
+    }
+
+    pub fn insert(&mut self, key: K, value: V) {
+        if self.recent.len() >= self.capacity / 2 {
             self.older = std::mem::take(&mut self.recent);
         }
-        self.recent.insert(key, entry);
+        self.recent.insert(key, value);
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        if let Some(value) = self.older.remove(key)
+            && !self.recent.contains_key(key)
+        {
+            self.insert(key.clone(), value);
+        }
+        self.recent.get(key)
+    }
+
+    fn remove(&mut self, key: &K) {
+        self.recent.remove(key);
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Cache(Mutex<Halves>);
+#[derive(Debug)]
+pub struct Cache(Mutex<Halves<Key, Entry>>);
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self(Mutex::new(Halves::new(CAPACITY)))
+    }
+}
 
 impl Cache {
-    fn lock(&self) -> MutexGuard<'_, Halves> {
+    fn lock(&self) -> MutexGuard<'_, Halves<Key, Entry>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -96,20 +125,14 @@ impl Cache {
         context: &ConsistencyVector,
     ) -> Option<Decision> {
         let mut halves = self.lock();
-        let older = halves.older.remove(key);
-        if let Some(entry) = older
-            && !halves.recent.contains_key(key)
-        {
-            halves.insert(key.clone(), entry);
-        }
-        let entry = halves.recent.get(key)?;
+        let entry = halves.get(key)?;
         let expired = entry
             .decision
             .expires_at_us
             .is_some_and(|at| at <= unix_micros());
         let usable = entry.revision == revision && entry.kept_at.elapsed() < MAX_AGE && !expired;
         if !usable {
-            halves.recent.remove(key);
+            halves.remove(key);
             return None;
         }
         let found = entry.decision.vector.dominates(context);
@@ -138,7 +161,7 @@ impl Cache {
     }
 }
 
-fn unix_micros() -> i64 {
+pub(crate) fn unix_micros() -> i64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     i64::try_from(now.unwrap_or_default().as_micros()).unwrap_or(i64::MAX)
 }

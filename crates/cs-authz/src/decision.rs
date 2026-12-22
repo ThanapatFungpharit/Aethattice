@@ -4,10 +4,11 @@
 //! the applied positions; [`grant`] then decides without touching the database. Anything the
 //! projection cannot answer yet is [`projection_behind`], never a guess.
 
-use crate::cache::{Cache, Key};
+use crate::cache::{Cache, Key, unix_micros};
 use crate::consumer::Consumer;
 use crate::error::AuthzError;
 use crate::schema::{COMPUTED_MEMBER, Schema, Term};
+use crate::shared::{Found, Scope, Shared};
 use cs_common::error::{Error, ErrorCode, FieldError};
 use cs_common::id::{ResourceId, TenantId, new_v7};
 use cs_common::vector::{ConsistencyVector, DomainId, VectorComponent};
@@ -289,7 +290,7 @@ fn grant<'a>(
 /// Schemas by type and version.
 type Schemas = HashMap<(String, i32), Arc<Schema>>;
 
-type ChainRow = (Uuid, Option<Uuid>, String, i32, String, bool, i64, i64);
+pub(crate) type ChainRow = (Uuid, Option<Uuid>, String, i32, String, bool, i64, i64);
 
 /// What proves that the projection is recent enough (§2.5).
 #[derive(Debug, Clone)]
@@ -311,7 +312,19 @@ pub struct Decisions {
     /// A stored schema version never changes.
     schemas: Arc<RwLock<Schemas>>,
     cache: Arc<Cache>,
+    shared: Option<Arc<Shared>>,
 }
+
+/// What a decision takes along besides its target.
+#[derive(Debug, Default)]
+struct Request {
+    entries: Vec<Uuid>,
+    /// Never together with `entries`, which need the database anyway.
+    found: Option<Found>,
+}
+
+/// What a chain's resources hold for the principal.
+type Held = BTreeMap<Uuid, Vec<(String, Grant)>>;
 
 impl Decisions {
     /// `wait_budget`: how long a check waits for the projection.
@@ -322,7 +335,14 @@ impl Decisions {
             wait_budget,
             schemas: Arc::default(),
             cache: Arc::default(),
+            shared: None,
         }
+    }
+
+    /// Read access lists and closures from `shared` where they are current.
+    pub fn with_shared(mut self, shared: Arc<Shared>) -> Self {
+        self.shared = Some(shared);
+        self
     }
 
     /// Decide at or after `context`, the positions the request depends on. Fails with
@@ -376,10 +396,26 @@ impl Decisions {
                 reuse = Some((key, revision));
             }
         }
-        let none: Arc<[Uuid]> = Arc::new([]);
+        let mut request = Request::default();
+        let shared = self.shared.as_ref().zip(reuse.as_ref());
+        if let Some((shared, (_, revision))) = shared {
+            let epochs = Epochs {
+                global: revision.global_epoch,
+                tenant: revision.tenant_epoch,
+            };
+            let tenant = tenant.into_uuid();
+            let scope = Scope { tenant, epochs };
+            request.found = Some(shared.read(scope, resource.into_uuid()).await);
+        }
+        let request = Arc::new(request);
         let found = self
-            .current(tenant, principal, resource, permission, &none, context)
+            .current(tenant, principal, resource, permission, &request, context)
             .await?;
+        if let Some((shared, _)) = shared
+            && request.found.as_ref().is_some_and(Found::is_absent)
+        {
+            shared.fill(&self.authz, tenant, resource.into_uuid());
+        }
         if let Some((key, revision)) = reuse {
             self.cache.put(key, revision, &found.folder);
         }
@@ -398,8 +434,11 @@ impl Decisions {
         entries: &[ResourceId],
         context: &ConsistencyVector,
     ) -> Result<Lookup, Box<Error>> {
-        let entries: Arc<[Uuid]> = entries.iter().map(|entry| entry.into_uuid()).collect();
-        self.current(tenant, principal, folder, permission, &entries, context)
+        let request = Arc::new(Request {
+            entries: entries.iter().map(|entry| entry.into_uuid()).collect(),
+            found: None,
+        });
+        self.current(tenant, principal, folder, permission, &request, context)
             .await
     }
 
@@ -411,7 +450,7 @@ impl Decisions {
         principal: Principal,
         target: ResourceId,
         permission: &str,
-        entries: &Arc<[Uuid]>,
+        request: &Arc<Request>,
         context: &ConsistencyVector,
     ) -> Result<Lookup, Box<Error>> {
         let end = Instant::now() + self.wait_budget;
@@ -420,7 +459,7 @@ impl Decisions {
         }
         loop {
             let found = self
-                .evaluate(tenant, principal, target, permission, entries, context)
+                .evaluate(tenant, principal, target, permission, request, context)
                 .await?;
             if let Some(found) = found {
                 // It may have become stale during the wait.
@@ -443,27 +482,27 @@ impl Decisions {
         principal: Principal,
         target: ResourceId,
         permission: &str,
-        entries: &Arc<[Uuid]>,
+        request: &Arc<Request>,
         context: &ConsistencyVector,
     ) -> Result<Option<Lookup>, Box<Error>> {
-        let request = Arc::new((
+        let shared = Arc::new((
             self.clone(),
             permission.to_owned(),
-            entries.clone(),
+            request.clone(),
             context.clone(),
         ));
         let snapshot_id = new_v7().map_err(Error::internal).map_err(Box::new)?;
         let (tenant, target) = (tenant.into_uuid(), target.into_uuid());
         self.authz
             .read_snapshot(move |tx| {
-                let request = request.clone();
+                let shared = shared.clone();
                 Box::pin(async move {
-                    let (decisions, permission, entries, context) = request.as_ref();
+                    let (decisions, permission, request, context) = shared.as_ref();
                     let Some(base) = base(tx, tenant, principal, context).await? else {
                         return Ok(None);
                     };
                     let found = decisions
-                        .page(tx, tenant, principal, &base, target, permission, entries)
+                        .page(tx, tenant, principal, &base, target, permission, request)
                         .await?;
                     Ok(found.map(|mut found| {
                         found.folder.snapshot_id = snapshot_id;
@@ -484,7 +523,7 @@ impl Decisions {
         base: &Base,
         target: Uuid,
         permission: &str,
-        entries: &[Uuid],
+        request: &Request,
     ) -> Result<Option<Lookup>, DbError> {
         let mut rows: Vec<ChainRow> = sqlx::query_as(CHAIN)
             .bind(tenant)
@@ -498,10 +537,23 @@ impl Decisions {
             return Ok(None);
         }
         let depth = rows.len();
-        if !entries.is_empty() {
+        if let Some(found) = &request.found
+            && found.scope.epochs == base.epochs
+            && let Some((held, groups)) = held(tx, tenant, principal, &rows, found).await?
+        {
+            let loaded = self.nodes(tx, rows.clone(), held).await?;
+            let chain: Vec<&Loaded> = loaded.iter().collect();
+            let folder = base.decide(&chain, groups, permission, &mut HashMap::new());
+            // Nothing hidden is answered from here: it must take as long as a missing resource.
+            if folder.visible {
+                let allowed = HashMap::new();
+                return Ok(Some(Lookup { folder, allowed }));
+            }
+        }
+        if !request.entries.is_empty() {
             let entries: Vec<ChainRow> = sqlx::query_as(ENTRIES)
                 .bind(tenant)
-                .bind(entries)
+                .bind(&request.entries)
                 .bind(target)
                 .fetch_all(tx.conn())
                 .await?;
@@ -555,11 +607,20 @@ impl Decisions {
             .map(|tuple| tuple.3)
             .collect();
         let groups = group_versions(tx, tenant, groups.into_iter().collect()).await?;
-        let mut held: BTreeMap<Uuid, Vec<(String, Grant)>> = BTreeMap::new();
+        let mut held = Held::new();
         for (resource_id, relation, _, _, expires) in tuples {
             let grant = (relation, Grant(expires));
             held.entry(resource_id).or_default().push(grant);
         }
+        Ok((self.nodes(tx, rows, held).await?, groups))
+    }
+
+    async fn nodes(
+        &self,
+        tx: &mut DomainTx,
+        rows: Vec<ChainRow>,
+        mut held: Held,
+    ) -> Result<Vec<Loaded>, DbError> {
         let mut loaded = Vec::with_capacity(rows.len());
         for (resource_id, parent_id, type_name, schema_version, state, inherit, acl, generation) in
             rows
@@ -581,7 +642,7 @@ impl Decisions {
                 schema: (type_name, schema_version),
             });
         }
-        Ok((loaded, groups))
+        Ok(loaded)
     }
 
     async fn schema(
@@ -613,6 +674,63 @@ impl Decisions {
         }
         Ok(schema)
     }
+}
+
+/// What the principal holds on the chain `rows`, from cached entries of the versions this snapshot
+/// has. `None` when one is missing. Always one statement, whatever is cached (§9.1).
+async fn held(
+    tx: &mut DomainTx,
+    tenant: Uuid,
+    principal: Principal,
+    rows: &[ChainRow],
+    found: &Found,
+) -> Result<Option<(Held, Vec<GroupVersion>)>, DbError> {
+    let lists: Option<Vec<_>> = rows
+        .iter()
+        .map(|row| Some((row.0, found.acl(row.0, row.6)?)))
+        .collect();
+    let tuples = lists.iter().flatten().flat_map(|(resource, list)| {
+        let unexpired = |at: Option<i64>| at.is_none_or(|at| at > unix_micros());
+        let list = list.iter().filter(move |one| unexpired(one.expires_at_us));
+        list.map(|tuple| (*resource, tuple))
+    });
+    let tuples: Vec<_> = tuples.collect();
+    let groups: BTreeSet<Uuid> = tuples
+        .iter()
+        .filter(|(_, tuple)| tuple.kind == "group")
+        .map(|(_, tuple)| tuple.subject)
+        .collect();
+    let versions = read_group_versions(tx, tenant, groups.into_iter().collect()).await?;
+    if lists.is_none() {
+        return Ok(None);
+    }
+    let mut own = Vec::new();
+    if let Principal::User { id, .. } = principal {
+        for version in versions {
+            match found.is_member(version.group_id, version.closure_generation, id) {
+                None => return Ok(None),
+                Some(true) => own.push(version),
+                Some(false) => {}
+            }
+        }
+    }
+    let mut held = Held::new();
+    for (resource, tuple) in tuples {
+        let holds = match (principal, tuple.kind.as_str()) {
+            (Principal::User { id, .. }, "user") | (Principal::Link(id), "link") => {
+                tuple.subject == id
+            }
+            (Principal::User { .. }, "group") => {
+                own.iter().any(|group| group.group_id == tuple.subject)
+            }
+            _ => false,
+        };
+        if holds {
+            let grant = (tuple.relation.clone(), Grant(tuple.expires_at_us));
+            held.entry(resource).or_default().push(grant);
+        }
+    }
+    Ok(Some((held, own)))
 }
 
 /// `None` when the snapshot has not reached `context`.
@@ -710,7 +828,7 @@ pub(crate) async fn epochs(
     Ok(rows.into_iter().collect())
 }
 
-async fn group_versions(
+pub(crate) async fn group_versions(
     tx: &mut DomainTx,
     tenant: Uuid,
     groups: Vec<Uuid>,
@@ -718,6 +836,14 @@ async fn group_versions(
     if groups.is_empty() {
         return Ok(Vec::new());
     }
+    read_group_versions(tx, tenant, groups).await
+}
+
+async fn read_group_versions(
+    tx: &mut DomainTx,
+    tenant: Uuid,
+    groups: Vec<Uuid>,
+) -> Result<Vec<GroupVersion>, DbError> {
     let rows: Vec<(Uuid, i64, i64)> = sqlx::query_as(
         "SELECT group_id, membership_version, closure_generation FROM proj_groups \
          WHERE tenant_id = $1 AND group_id = ANY($2) ORDER BY group_id",

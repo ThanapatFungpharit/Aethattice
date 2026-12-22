@@ -4,6 +4,7 @@
 use crate::error::AuthzError;
 use crate::feed::Sequencer;
 use crate::heartbeat::Publisher;
+use crate::keys;
 use crate::updater::{Provisioner, SourceDomain, Updater};
 use crate::writer::{TakeoverClock, Writer, WriterProgress};
 use cs_common::config::{Policy, PolicyKey};
@@ -22,6 +23,10 @@ use uuid::Uuid;
 const SOURCE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// The same after a check that did not pass.
 const SOURCE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Time between two looks at the age of the HMAC keys, and after one that failed.
+const KEY_CHECK_INTERVAL: Duration = Duration::from_secs(600);
+const KEY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const DAY: Duration = Duration::from_secs(86_400);
 
 /// The times of §2.3; `check-config` has checked their inequalities.
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +42,8 @@ pub struct Timing {
     pub takeover_delay: Duration,
     /// c: longest time a new writer may take up to its first heartbeat.
     pub start_budget: Duration,
+    /// How long an HMAC key signs before the next version (§6).
+    pub key_rotation: Duration,
 }
 
 impl Timing {
@@ -48,6 +55,8 @@ impl Timing {
             poll_interval: ms(PolicyKey::ConsumerPollIntervalMs),
             takeover_delay: ms(PolicyKey::TakeoverDelayMs),
             start_budget: ms(PolicyKey::TakeoverStartBudgetMs),
+            key_rotation: DAY
+                * u32::try_from(policy.get(PolicyKey::ListingCursorKeyRotationDays)).unwrap_or(1),
         }
     }
 }
@@ -97,7 +106,7 @@ impl Control {
             let (updater, publisher, writer) = self.stand_by().await;
             metrics::gauge!("cs_authz_writer_active").set(1.0);
             tracing::info!(generation = writer.generation, "active revocation writer");
-            let reason = self.lead(updater, publisher).await;
+            let reason = self.lead(writer, updater, publisher).await;
             tracing::warn!(generation = writer.generation, %reason, "no longer the revocation writer");
         }
     }
@@ -213,7 +222,12 @@ impl Control {
     }
 
     /// Publish and update until one of them fails. Returns why.
-    async fn lead(&self, mut updater: Updater, mut publisher: Publisher) -> AuthzError {
+    async fn lead(
+        &self,
+        writer: Writer,
+        mut updater: Updater,
+        mut publisher: Publisher,
+    ) -> AuthzError {
         let ticks = AtomicU64::new(0);
         let heartbeats = async {
             let mut next = tokio::time::Instant::now();
@@ -251,6 +265,29 @@ impl Control {
             error = heartbeats => error,
             error = updates => error,
             never = others => match never {},
+            error = self.maintain_keys(writer) => error,
+        }
+    }
+
+    /// Returns only when the generation is lost. Any other failure is tried again: it must not cost
+    /// the cluster its writer.
+    async fn maintain_keys(&self, writer: Writer) -> AuthzError {
+        loop {
+            let mut pause = KEY_CHECK_INTERVAL;
+            for name in keys::ALL {
+                let kms = self.kms.as_ref();
+                let done =
+                    keys::maintain(writer, &self.authz, kms, name, self.timing.key_rotation).await;
+                match done {
+                    Ok(_) => {}
+                    Err(error @ AuthzError::Writer(_)) => return error,
+                    Err(error) => {
+                        tracing::error!(%error, key = name, "cannot maintain an HMAC key");
+                        pause = KEY_RETRY_INTERVAL;
+                    }
+                }
+            }
+            sleep(pause).await;
         }
     }
 

@@ -27,6 +27,7 @@ use cs_common::vector::DomainId;
 use cs_db::idempotency::RequestDigest;
 use cs_db::outbox::OutboxPosition;
 use cs_db::{DbError, DomainPool, DomainTx};
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -40,6 +41,8 @@ use uuid::Uuid;
 pub const MAX_DOC_BYTES: usize = 64 * 1024;
 /// Forward retries of a post-pivot step before the saga is blocked for an operator.
 pub const DEFAULT_MAX_FORWARD_ATTEMPTS: u32 = 10;
+/// Sagas one reconciler pass drives at the same time.
+const PARALLEL_SAGAS: usize = 4;
 
 // ---------------------------------------------------------------------------------------------
 // States
@@ -203,6 +206,15 @@ pub struct ReconcileContext<'a> {
     pub pools: &'a BTreeMap<DomainId, DomainPool>,
 }
 
+/// How far a batch of [`SagaDefinition::advance`] came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Advance {
+    /// Something was done and more is left.
+    More,
+    /// The step itself may run now.
+    Ready,
+}
+
 /// A saga type. Steps run in order; the step named by [`SagaDefinition::pivot`] is the pivot;
 /// steps before it are pre-pivot (compensable), steps after it are post-pivot (forward-only).
 pub trait SagaDefinition: Send + Sync + 'static {
@@ -210,6 +222,19 @@ pub trait SagaDefinition: Send + Sync + 'static {
     fn protocol_version(&self) -> i32;
     fn steps(&self) -> Vec<StepDef>;
     fn pivot(&self) -> &'static str;
+
+    /// Before a step after the pivot: one bounded batch of work that does not fit into a single
+    /// transaction, with its own durable progress in the step's domain. Called again until it is
+    /// [`Advance::Ready`], perhaps by two processes at once and again after a crash, so each batch
+    /// has to continue from the stored progress. Like the step itself it only goes forward: what
+    /// fails for a single item is part of the result, not an error.
+    fn advance<'c>(
+        &'c self,
+        _ctx: &'c StepContext,
+        _pool: &'c DomainPool,
+    ) -> BoxFuture<'c, Result<Advance, DbError>> {
+        Box::pin(async { Ok(Advance::Ready) })
+    }
 
     /// Before each run of a step's transaction, with no transaction open: work that must not happen
     /// inside one, such as a permission decision in another domain. An error counts as the step's.
@@ -1057,8 +1082,9 @@ impl SagaExecutor {
         }
     }
 
-    /// Advance the saga as far as possible. Returns the state reached (terminal unless a
-    /// transient error stopped progress, which is returned as an error and retried later).
+    /// Advance the saga as far as possible. Returns the state reached: terminal, or `completing` when
+    /// a batch was done and more is left, so that one long saga does not hold up the others. A
+    /// transient error that stopped progress is returned as an error and retried later.
     pub async fn drive(&self, tenant: TenantId, op: OperationId) -> Result<SagaState, OpsError> {
         loop {
             let rec = self.load(tenant, op).await?;
@@ -1156,7 +1182,20 @@ impl SagaExecutor {
                         self.cas(&rec, SagaState::Completed, &doc, result).await?;
                         continue;
                     };
-                    match self.run_apply(&def, &rec, &steps[i]).await {
+                    let ctx = Self::ctx(&rec, steps[i].name);
+                    let batch = def.advance(&ctx, self.pool(&steps[i].domain)?).await;
+                    let applied = match batch {
+                        Ok(Advance::More) => {
+                            // Progress: earlier failed attempts no longer count, and the other
+                            // sagas come first in the next pass.
+                            doc.steps[i].attempts = 0;
+                            self.cas(&rec, SagaState::Completing, &doc, None).await?;
+                            return Ok(SagaState::Completing);
+                        }
+                        Ok(Advance::Ready) => self.run_apply(&def, &rec, &steps[i]).await,
+                        Err(error) => Err(error.into()),
+                    };
+                    match applied {
                         Ok(Some(done)) => {
                             doc.steps[i].status = StepStatus::Done;
                             doc.steps[i].done = Some(done);
@@ -1275,6 +1314,8 @@ pub struct ReconcileReport {
     pub terminal: usize,
     pub errors: usize,
     pub divergent: Vec<(OperationId, String)>,
+    /// Sagas that did a batch and have more to do.
+    pub unfinished: usize,
 }
 
 /// Level-triggered reconciler: repeatedly drives every non-terminal saga from authoritative
@@ -1309,13 +1350,20 @@ impl Reconciler {
             .await?;
         let mut report = ReconcileReport::default();
         let mut oldest = 0f64;
+        let mut sagas = Vec::with_capacity(ids.len());
         for (tenant, id, age) in ids {
             oldest = oldest.max(age);
-            report.examined += 1;
             let op = OperationId::from_uuid(id).map_err(|e| OpsError::Encoding(e.to_string()))?;
             let tenant =
                 TenantId::from_uuid(tenant).map_err(|e| OpsError::Encoding(e.to_string()))?;
-            match self.exec.drive(tenant, op).await {
+            sagas.push((tenant, op));
+        }
+        let mut driven = futures::stream::iter(sagas)
+            .map(|(tenant, op)| async move { (tenant, op, self.exec.drive(tenant, op).await) })
+            .buffer_unordered(PARALLEL_SAGAS);
+        while let Some((tenant, op, state)) = driven.next().await {
+            report.examined += 1;
+            match state {
                 Ok(state) if state.is_terminal() => {
                     report.terminal += 1;
                     if let ReconcileVerdict::Divergent(why) = self.exec.verify(tenant, op).await? {
@@ -1323,7 +1371,7 @@ impl Reconciler {
                         report.divergent.push((op, why));
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => report.unfinished += 1,
                 Err(e) => {
                     report.errors += 1;
                     tracing::warn!(operation_id = %op, error = %e, "saga step failed; will retry");
@@ -1339,12 +1387,19 @@ impl Reconciler {
     pub async fn run(self, interval: Duration, shutdown: impl std::future::Future<Output = ()>) {
         tokio::pin!(shutdown);
         loop {
-            if let Err(e) = self.run_once().await {
-                tracing::warn!(error = %e, "reconciler pass failed");
-            }
+            let pass = async {
+                match self.run_once().await {
+                    // There is more to do right now. After an error the pause stays, so that a
+                    // failing saga does not use up its attempts at once.
+                    Ok(report) if report.unfinished > 0 && report.errors == 0 => return,
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "reconciler pass failed"),
+                }
+                tokio::time::sleep(interval).await;
+            };
             tokio::select! {
                 _ = &mut shutdown => return,
-                _ = tokio::time::sleep(interval) => {}
+                () = pass => {}
             }
         }
     }

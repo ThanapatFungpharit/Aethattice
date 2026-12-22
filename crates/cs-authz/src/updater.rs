@@ -6,7 +6,7 @@ use crate::event::{self, Event};
 use crate::feed::{self, Sequencer, Source as RecordSource};
 use crate::projection::{self, Plan, Position};
 use crate::writer::Writer;
-use cs_common::id::{TenantId, UserId};
+use cs_common::id::{ResourceId, TenantId, UserId};
 use cs_common::vector::DomainId;
 use cs_db::outbox::{Outbox, OutboxActivity, OutboxRecord};
 use cs_db::{DbError, DomainPool};
@@ -30,11 +30,13 @@ pub struct SourceDomain {
     pub pool: DomainPool,
 }
 
-/// What the control role creates when the identity domain announces a tenant or a user (§7.6).
+/// Work of the control role that an event asks for (§7.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provision {
     TenantResource(TenantId),
     PersonalSpace(TenantId, UserId),
+    /// The folder may need more buckets (§6).
+    MoreBuckets(TenantId, ResourceId),
 }
 
 /// Records the work durably and returns; doing it is the saga driver's part. Called at least once per
@@ -331,6 +333,11 @@ impl Updater {
             Event::TenantCreated => Provision::TenantResource(event::tenant_of(record)?),
             Event::UserCreated(user) if user.kind == "member" => {
                 Provision::PersonalSpace(event::tenant_of(record)?, user.user_id)
+            }
+            Event::BucketingCandidate { folder } => {
+                let folder = ResourceId::from_uuid(*folder)
+                    .map_err(|error| AuthzError::Event(error.to_string()))?;
+                Provision::MoreBuckets(event::tenant_of(record)?, folder)
             }
             _ => return Ok(()),
         };

@@ -79,7 +79,9 @@ pub async fn plan(
     event: &Event,
 ) -> Result<Plan, AuthzError> {
     match event {
-        Event::NoEffect | Event::TenantCreated => Ok(Plan::default()),
+        Event::NoEffect | Event::TenantCreated | Event::BucketingCandidate { .. } => {
+            Ok(Plan::default())
+        }
         Event::Resource(after) => plan_resource(tx, position, after).await,
         Event::UserCreated(created) => {
             let id = created.user_id.into_uuid();

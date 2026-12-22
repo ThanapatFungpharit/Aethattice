@@ -40,6 +40,7 @@ const TIMING: Timing = Timing {
     poll_interval: Duration::from_millis(100),
     takeover_delay: Duration::from_secs(6),
     start_budget: Duration::from_secs(5),
+    key_rotation: Duration::from_secs(86_400),
 };
 
 fn id() -> Uuid {

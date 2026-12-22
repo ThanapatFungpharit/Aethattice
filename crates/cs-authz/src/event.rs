@@ -35,6 +35,10 @@ pub enum Event {
     },
     Membership(MembershipChange),
     TenantCreated,
+    /// The folder may need more buckets. Changes nothing the projection holds.
+    BucketingCandidate {
+        folder: Uuid,
+    },
     /// Changes nothing the projection holds.
     NoEffect,
 }
@@ -135,6 +139,12 @@ struct GroupCreated {
 }
 
 #[derive(Deserialize)]
+struct BucketingCandidate {
+    tenant_id: Uuid,
+    folder_id: Uuid,
+}
+
+#[derive(Deserialize)]
 struct TenantOnly {
     tenant_id: Uuid,
 }
@@ -174,12 +184,7 @@ pub fn decode(domain: &DomainId, record: &OutboxRecord) -> Result<Event, AuthzEr
                 Event::Resource(created.resource),
             )
         }
-        (
-            DomainId::Resources,
-            "resources.space.policy_changed"
-            | "resources.saga.step"
-            | "resources.folder.bucketing_candidate",
-        )
+        (DomainId::Resources, "resources.space.policy_changed" | "resources.saga.step")
         | (
             DomainId::Identity,
             "identity.setup_link.issued"
@@ -190,6 +195,13 @@ pub fn decode(domain: &DomainId, record: &OutboxRecord) -> Result<Event, AuthzEr
             | "identity.recovery.cancelled"
             | "identity.recovery.completed",
         ) => (record.tenant_id, Event::NoEffect),
+        (DomainId::Resources, "resources.folder.bucketing_candidate") => {
+            let candidate: BucketingCandidate = payload(record)?;
+            let event = Event::BucketingCandidate {
+                folder: candidate.folder_id,
+            };
+            (candidate.tenant_id, event)
+        }
         (DomainId::Identity, "identity.tenant.created") => {
             let created: TenantOnly = payload(record)?;
             (created.tenant_id, Event::TenantCreated)

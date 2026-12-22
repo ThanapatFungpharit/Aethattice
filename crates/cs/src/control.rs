@@ -11,9 +11,11 @@ use cs_common::vector::DomainId;
 use cs_db::{DomainPool, RetryPolicy};
 use cs_kms::Kms;
 use cs_ops::saga::{Reconciler, SagaDefinition, SagaExecutor};
+use cs_resources::bulk_move::BulkMoveSaga;
 use cs_resources::creation::CreationSaga;
 use cs_resources::folder::BucketingPolicy;
 use cs_resources::provisioning::{self, ProvisioningSaga};
+use cs_resources::rebucket::{self, RebucketSaga};
 use futures::future::BoxFuture;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,18 +26,30 @@ const FUNCTIONS: &str =
     "projection updater, revocation sequencer, heartbeat publisher, saga driver";
 /// Time between two passes over unfinished sagas.
 const SAGA_PASS_INTERVAL: Duration = Duration::from_secs(1);
+/// Failed passes in a row before a saga past its pivot waits for an operator: at least ten minutes,
+/// longer than a database fails over.
+const MAX_FORWARD_ATTEMPTS: u32 = 600;
 
-struct Sagas(Arc<SagaExecutor>);
+struct Sagas {
+    executor: Arc<SagaExecutor>,
+    bucketing: BucketingPolicy,
+    /// Most buckets of a folder.
+    cap: i64,
+}
 
 impl Provisioner for Sagas {
     fn request(&self, work: Provision) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
             match work {
                 Provision::TenantResource(tenant) => {
-                    provisioning::request_tenant_resource(&self.0, tenant).await
+                    provisioning::request_tenant_resource(&self.executor, tenant).await
                 }
                 Provision::PersonalSpace(tenant, user) => {
-                    provisioning::request_personal_space(&self.0, tenant, user).await
+                    provisioning::request_personal_space(&self.executor, tenant, user).await
+                }
+                Provision::MoreBuckets(tenant, folder) => {
+                    rebucket::request(&self.executor, tenant, folder, &self.bucketing, self.cap)
+                        .await
                 }
             }
             .map_err(Error::from)
@@ -69,15 +83,21 @@ fn executor(
         own(DomainId::Resources)?,
         budget(PolicyKey::WriteDeadlineMs),
     ));
-    let definitions: [Arc<dyn SagaDefinition>; 3] = [
+    let definitions: [Arc<dyn SagaDefinition>; 5] = [
         Arc::new(CreationSaga {
+            bucketing,
+            authorizer: authorizer.clone(),
+        }),
+        Arc::new(BulkMoveSaga {
             bucketing,
             authorizer,
         }),
         Arc::new(ProvisioningSaga::tenant_bootstrap(bucketing)),
         Arc::new(ProvisioningSaga::personal_space(bucketing)),
+        Arc::new(RebucketSaga),
     ];
-    let mut executor = SagaExecutor::new(operations, pools.clone());
+    let mut executor = SagaExecutor::new(operations, pools.clone())
+        .with_max_forward_attempts(MAX_FORWARD_ATTEMPTS);
     for definition in definitions {
         executor
             .register(definition)
@@ -148,7 +168,11 @@ pub fn build(
         authz: pool(&pools, &DomainId::Authz)?,
         sources,
         kms,
-        provisioner: Arc::new(Sagas(executor)),
+        provisioner: Arc::new(Sagas {
+            executor,
+            bucketing: BucketingPolicy::from_policy(&cfg.policy),
+            cap: cfg.policy.get(PolicyKey::BucketCountCap),
+        }),
         while_active,
         // Only `--dev` comes here without [control.sources].
         allow_broad_source_user: cfg.control.is_none(),

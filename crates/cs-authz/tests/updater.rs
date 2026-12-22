@@ -653,7 +653,7 @@ async fn a_short_budget_gives_every_partition_its_turn() {
         .into_iter()
         .filter_map(|work| match work {
             Provision::TenantResource(tenant) => Some(tenant),
-            Provision::PersonalSpace(..) => None,
+            Provision::PersonalSpace(..) | Provision::MoreBuckets(..) => None,
         })
         .collect();
     assert_eq!(provisioned, tenants);
@@ -726,5 +726,29 @@ async fn an_applied_event_that_is_found_again_changes_nothing() {
     assert_eq!(drain(&mut env.updater(Some(1)).await).await, 0);
     assert_eq!(env.records(tenant).await, records);
     assert_eq!(activity_rows(env.identity()).await, 0);
+    env.domains.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_folder_that_grew_asks_for_more_buckets() {
+    let Some(env) = Env::new().await else { return };
+    let ctx = WriteContext {
+        tenant: TenantId::generate().unwrap(),
+        actor: Some(id()),
+        // Reported when a folder has two entries.
+        bucketing: BucketingPolicy::for_tests(1, 2, 1_000, 10),
+        authority: Authority::System,
+    };
+    let space = env.create(ctx, "core.space", None).await;
+    let folder = env.create(ctx, "drive.folder", Some(space)).await;
+    let mut updater = env.updater(None).await;
+    drain(&mut updater).await;
+    assert!(env.requests.seen.lock().unwrap().is_empty());
+    for _ in 0..2 {
+        env.create(ctx, "drive.file", Some(folder)).await;
+    }
+    drain(&mut updater).await;
+    let seen = env.requests.seen.lock().unwrap().clone();
+    assert_eq!(seen, [Provision::MoreBuckets(ctx.tenant, folder)]);
     env.domains.cleanup().await;
 }

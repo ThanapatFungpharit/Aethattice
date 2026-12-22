@@ -70,16 +70,16 @@ impl Fence {
     }
 }
 
-/// A permission that a saga step needs. The step may run long after the request and in another
+/// The permissions that a saga step needs. The step may run long after the request and in another
 /// process, so it decides again each time.
 #[derive(Debug, Clone)]
 pub struct StepRequest {
     pub tenant: TenantId,
     pub user: Uuid,
     pub session: Option<Uuid>,
-    /// `None`: the tenant resource, which holds the permission to create spaces.
-    pub resource: Option<ResourceId>,
-    pub permission: &'static str,
+    /// Resource and permission. `None` is the tenant resource, which holds the permission to create
+    /// spaces.
+    pub needs: Vec<(Option<ResourceId>, &'static str)>,
     /// The positions the request depends on.
     pub context: ConsistencyVector,
     /// The last decision was outdated: decide at the current state of the resources domain.
