@@ -243,6 +243,7 @@ pub struct UserDisabled {
     pub version: i64,
     /// False when the user was already disabled (no write, no event).
     pub changed: bool,
+    pub event: Option<OutboxPosition>,
     /// Active sessions the disable revoked (one `identity.session.revoked` each).
     pub revoked_sessions: usize,
 }
@@ -1139,7 +1140,7 @@ pub(crate) async fn user_updated(
     user: UserId,
     status: UserStatus,
     email_verified: bool,
-) -> Result<(), DbError> {
+) -> Result<OutboxPosition, DbError> {
     Outbox::append(
         tx,
         NewEvent {
@@ -1155,8 +1156,7 @@ pub(crate) async fn user_updated(
             },
         },
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 /// A change of a group's direct members.
@@ -1517,6 +1517,7 @@ pub(crate) async fn disable_user_in(
             previous_status,
             version: current_version,
             changed: false,
+            event: None,
             revoked_sessions: 0,
         });
     }
@@ -1532,7 +1533,7 @@ pub(crate) async fn disable_user_in(
     // The row lock is held, so the version cannot move under us.
     let new_version = new_version
         .ok_or_else(|| DbError::Invalid("user version changed under the row lock".into()))?;
-    Outbox::append(
+    let event = Outbox::append(
         tx,
         NewEvent {
             tenant_id: Some(tenant),
@@ -1574,6 +1575,7 @@ pub(crate) async fn disable_user_in(
         previous_status,
         version: new_version,
         changed: true,
+        event: Some(event),
         revoked_sessions,
     })
 }

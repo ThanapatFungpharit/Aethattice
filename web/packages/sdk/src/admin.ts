@@ -33,7 +33,7 @@ export const ADMIN_ROUTES = Object.freeze({
   adminListUsers: { method: "GET", path: "/admin/users", query: ["q", "kind", "cursor", "page_size"] },
   adminCreateUser: { method: "POST", path: "/admin/users", body: ["login", "display_name?", "kind"], idempotent: true },
   adminGetUser: { method: "GET", path: "/admin/users/{id}" },
-  adminUpdateUser: { method: "PATCH", path: "/admin/users/{id}", body: ["display_name?", "state?", "email?", "email_verified?"], ifMatch: true, idempotent: true },
+  adminUpdateUser: { method: "PATCH", path: "/admin/users/{id}", body: ["display_name?", "state?", "email?", "email_verified?"], ifMatch: true, idempotent: true, ctxOut: true },
   adminCreateSetupLink: { method: "POST", path: "/admin/users/{id}/setup-link", idempotent: true },
   adminStartRecovery: { method: "POST", path: "/admin/users/{id}/recovery", idempotent: true },
   adminListGroups: { method: "GET", path: "/admin/groups", query: ["q", "cursor", "page_size"] },
