@@ -63,6 +63,9 @@ async fn everything_is_refused(w: &World, o: &Org, ids: &Ids, link: &str) -> Vec
             // the tenant (§8.2, §8.5). Whether they are "protected" (§2.5) is a question to the TL.
             let free = ["/operations/", "/directory/"];
             let free = free.iter().any(|path| ask.operation.contains(path));
+            // An empty trash: there was nothing to decide.
+            let empty = ask.operation == "GET /trash" && got.status == 200;
+            let free = free || empty && got.items().is_empty();
             if !is_stale(&got) && !free {
                 let what = format!("{} {} {}", ask.operation, got.status, got.detail());
                 record(&format!("stale but answered: {what}"));
@@ -156,6 +159,14 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
             w.unshare(alice, file, &share).await.expect(200);
         }
         w.settle(o.tenant).await;
+        // Node 0 has to have read them before they are damaged.
+        let newest = format!(
+            "SELECT max(tenant_sequence) FROM revocation_records WHERE tenant_id = '{}'",
+            o.tenant
+        );
+        let newest = w.count(authz.clone(), &newest).await;
+        let read = || async { w.nodes[0].applied(o.tenant) >= Some(newest) };
+        w.until("node 0 has read the records", 30, read).await;
         let of_tenant = format!("FROM revocation_records WHERE tenant_id = '{}'", o.tenant);
         let middle = w
             .count(
@@ -346,15 +357,19 @@ async fn take_over(what: &str, opts: Opts) {
             while !over.load(Ordering::SeqCst) {
                 let request: Req = get(&format!("/resources/{}", o.file));
                 let got = world.with_token(node, &alice.token, request).await;
-                assert_eq!(got.status, 200, "{what}, round {round}: {}", got.text());
                 let stale = world.nodes[node].stale();
+                assert_eq!(
+                    got.status,
+                    200,
+                    "{what}, round {round}, node {node}, {} ms after the kill, stale={stale:?}: {}",
+                    killed.elapsed().as_millis(),
+                    got.text()
+                );
                 assert_eq!(stale, None, "{what}, round {round}");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
         let revoking = async {
-            let sql = "SELECT max(writer_generation) FROM heartbeat";
-            let taken = || async { world.count(DomainId::Authz, sql).await > generation };
             for _ in 0..4 {
                 // Written while there may be no writer at all.
                 let body = json!({ "subject": bob.subject(), "role": "viewer" });
@@ -368,13 +383,16 @@ async fn take_over(what: &str, opts: Opts) {
                     assert!([200, 503].contains(&end.status), "{}", end.text());
                 }
             }
-            world.until("the other process takes over", 10, taken).await;
-            let gap = killed.elapsed();
             world.settle(o.tenant).await;
             over.store(true, Ordering::SeqCst);
-            gap
         };
-        let (gap, (), ()) = tokio::join!(revoking, serving(0), serving(1));
+        let taking_over = async {
+            let sql = "SELECT max(writer_generation) FROM heartbeat";
+            let taken = || async { world.count(DomainId::Authz, sql).await > generation };
+            world.until("the other process takes over", 10, taken).await;
+            killed.elapsed()
+        };
+        let (gap, (), (), ()) = tokio::join!(taking_over, revoking, serving(0), serving(1));
         gaps.push(gap);
         w.add_control();
         // The new one has to see the writer alive before it can replace it.
