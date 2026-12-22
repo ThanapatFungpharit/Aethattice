@@ -59,14 +59,24 @@ async fn crossing_moves_never_make_a_cycle() {
             let request = moving(fx::id(one), version(one), fx::id(next));
             w.with_token(n % 2, &alice.token, request.idem(&new_id()))
         });
-        let answers: Vec<R> = futures::future::join_all(moves).await;
+        let mut answers: Vec<R> = futures::future::join_all(moves).await;
         let moved = answers.iter().filter(|a| a.status == 200).count();
         // All but one can succeed. None at all would be a refusal without a reason.
         assert!(
             (1..size).contains(&moved),
             "round {round}: {moved} of {size}"
         );
-        for answer in &answers {
+        for (n, answer) in answers.iter_mut().enumerate() {
+            // Outdated twice (§4.5): the caller may ask again, and then gets the real reason.
+            if answer.detail() == "projection_behind" {
+                *outcomes.entry("asked again".to_owned()).or_default() += 1;
+                w.settle(o.tenant).await;
+                let (one, next) = (&ring[n], &ring[(n + 1) % size]);
+                let again = moving(fx::id(one), version(one), fx::id(next));
+                *answer = w
+                    .with_token(n % 2, &alice.token, again.idem(&new_id()))
+                    .await;
+            }
             let what = format!("{} {} {}", answer.status, answer.code(), answer.detail());
             if answer.status != 200 {
                 assert_eq!(answer.detail(), "move_cycle", "{}", answer.text());

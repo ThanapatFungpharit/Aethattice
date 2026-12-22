@@ -120,6 +120,16 @@ async fn who_sees_a_resource_learns_what_is_wrong() {
     // Someone without view gets no other answer, also when more is wrong.
     for (what, request) in everything(77) {
         let got = w.by(&guest, request).await;
+        if what == "link" {
+            // A guest makes no links at all (§5.2), so this tells nothing, if it is the same
+            // for what does not exist.
+            got.refused(403, "permission_denied", "");
+            let body = json!({ "role": "viewer", "audience": "tenant" });
+            let path = format!("/resources/{}/link-shares", new_id());
+            let missing = w.by(&guest, post(&path, body)).await;
+            missing.refused(403, "permission_denied", "");
+            continue;
+        }
         assert_eq!(got.status, 404, "{what}: {}", got.text());
     }
 
@@ -155,12 +165,15 @@ async fn who_sees_a_resource_learns_what_is_wrong() {
     nowhere.not_found();
     let cycle = w.move_to(&o.alice, &o.sub, current, &o.sub).await;
     cycle.refused(400, "invalid_request", "move_cycle");
-    let into_file = w.move_to(&o.alice, &o.sub, current, &o.file).await;
-    into_file.refused(400, "invalid_request", "type_not_accepted");
     // Creation: the parent, then the type.
     let bad = w.create(&o.alice, &new_id(), "no.such", "n").await;
     bad.not_found();
     let bad = w.create(&o.alice, &o.folder, "no.such", "n").await;
     bad.refused(400, "invalid_request", "type_not_accepted");
+    // Alice owns the file, and owners have `create_child` on `drive.file` too (§8.7).
+    let into_file = w.move_to(&o.alice, &o.sub, current, &o.file).await;
+    let in_file = w.create(&o.alice, &o.file, "drive.file", "n").await;
+    into_file.refused(400, "invalid_request", "type_not_accepted");
+    in_file.refused(400, "invalid_request", "type_not_accepted");
     w.finish().await;
 }

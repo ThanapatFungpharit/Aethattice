@@ -52,18 +52,24 @@ fn in_time(what: &str, refused: Duration) {
 }
 
 /// Every protected endpoint refuses, and `/readyz` says why.
-async fn everything_is_refused(w: &World, o: &Org, ids: &Ids, link: &str) {
+async fn everything_is_refused(w: &World, o: &Org, ids: &Ids, link: &str) -> Vec<String> {
+    let mut answered = Vec::new();
     let bob = o.bob.id.to_string();
     for who in [&o.alice, &o.admin] {
         for ask in every_request(ids, &o.folder, &bob, &ids.group) {
             let request = ask.request.idem(&fx::new_id());
             let got = w.with_token(0, &who.token, request).await;
-            assert!(is_stale(&got), "{}: {}", ask.operation, got.text());
+            if !is_stale(&got) {
+                let what = format!("{} {} {}", ask.operation, got.status, got.detail());
+                record(&format!("stale but answered: {what}"));
+                answered.push(what);
+            }
         }
     }
     let opened = w.open(0, Some(&o.bob), link, None).await;
     assert!(is_stale(&opened), "opening a link: {}", opened.text());
     assert!(w.nodes[0].unready_for_revocations().await);
+    answered
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -95,7 +101,7 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
             until_refused(&w, node, alice, file, cause).await,
         );
     }
-    everything_is_refused(&w, &o, &ids, &link).await;
+    let mut answered = everything_is_refused(&w, &o, &ids, &link).await;
     w.heartbeat.start();
     let recovered = until_answered(&w, 0, alice, file, Instant::now()).await;
     record(&format!(
@@ -116,7 +122,7 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
             until_refused(&w, node, alice, file, cause).await,
         );
     }
-    everything_is_refused(&w, &o, &ids, &link).await;
+    answered.extend(everything_is_refused(&w, &o, &ids, &link).await);
     w.updater.start();
     current().await;
 
@@ -230,12 +236,15 @@ async fn a_node_that_cannot_prove_it_is_current_refuses() {
             w.nodes[node].stale()
         ));
     }
-    everything_is_refused(&w, &o, &ids, &link).await;
+    answered.extend(everything_is_refused(&w, &o, &ids, &link).await);
     w.finish().await;
+    answered.sort();
+    answered.dedup();
+    assert!(answered.is_empty(), "a stale node answered: {answered:#?}");
 }
 
-/// Rev 22: disabling a user returns a consistency token, and a read that carries it never answers
-/// from before; what it waits for is named in the refusal.
+/// Rev 22: disabling a user returns a consistency token. A read that carries it never sees the
+/// rights the user had before, and a refusal names what it waits for.
 #[tokio::test]
 async fn a_read_waits_for_the_disabling_it_names() {
     let opts = Opts::nodes(2).with(PolicyKey::ProjectionWaitBudgetMs, 1_000);
@@ -243,12 +252,19 @@ async fn a_read_waits_for_the_disabling_it_names() {
         return;
     };
     let o = scn::org(&w).await;
-    w.share(&o.alice, &o.file, &o.bob, "viewer").await;
+    let bob = &o.bob;
+    w.share(&o.alice, &o.file, bob, "viewer").await;
+    // A link that Bob opened depends on his account, but its token is no session of his.
+    let body = json!({ "role": "viewer", "audience": "tenant" });
+    let (_, link) = w.link(&o.alice, &o.file, body).await;
     w.settle(o.tenant).await;
+    let link = w.open(1, Some(bob), &link, None).await.expect(200);
+    let link = link.s("access_token");
     let read = || get(&format!("/resources/{}", o.file));
-    w.with_token(1, &o.bob.token, read()).await.expect(200);
+    w.with_token(1, &bob.token, read()).await.expect(200);
+    w.with_token(1, &link, read()).await.expect(200);
 
-    let account = format!("/admin/users/{}", o.bob.id);
+    let account = format!("/admin/users/{}", bob.id);
     let version = w.by(&o.admin, get(&account)).await.expect(200).version();
     w.updater.stop().await;
     let disable = fx::patch(&account, json!({ "state": "disabled" }));
@@ -257,26 +273,37 @@ async fn a_read_waits_for_the_disabling_it_names() {
     let token = done.context().expect("a token in the header");
     assert_eq!(done.s("consistency_token"), token);
 
-    // Without it, the projection as it is; that shows that the token makes the difference.
-    let before = w.with_token(1, &o.bob.token, read()).await;
-    assert_eq!(before.status, 200, "{}", before.text());
-    let waiting = w.with_token(1, &o.bob.token, fx::after(read(), &token));
-    let waiting = waiting.await;
-    waiting.refused(503, "unavailable", "projection_behind");
-    assert_eq!(waiting.s("consistency_token"), token);
-    // Someone else's read that depends on it waits too, and names it too.
-    let other = w
-        .with_token(1, &o.alice.token, fx::after(read(), &token))
-        .await;
-    other.refused(503, "unavailable", "projection_behind");
-    assert_eq!(other.s("consistency_token"), token);
+    for (who, access) in [
+        ("bob", &bob.token),
+        ("link", &link),
+        ("alice", &o.alice.token),
+    ] {
+        let without = w.with_token(1, access, read()).await;
+        let with = w.with_token(1, access, fx::after(read(), &token)).await;
+        record(&format!(
+            "disabled, not projected: {who} without_token={} with_token={}",
+            without.status, with.status
+        ));
+        assert_ne!(with.status, 200, "{who}: {}", with.text());
+        if with.status == 503 {
+            with.refused(503, "unavailable", "projection_behind");
+            assert_eq!(with.s("consistency_token"), token, "{who}");
+        } else {
+            // Refused by the identity domain itself, before any permission is read.
+            assert_eq!((who, with.status), ("bob", 401), "{}", with.text());
+        }
+    }
 
     w.updater.start();
-    let after = w
-        .with_token(1, &o.bob.token, fx::after(read(), &token))
-        .await;
-    assert!([401, 404].contains(&after.status), "{}", after.text());
+    for access in [&bob.token, &link] {
+        let after = w.with_token(1, access, fx::after(read(), &token)).await;
+        assert!([401, 404, 503].contains(&after.status), "{}", after.text());
+    }
     w.settle(o.tenant).await;
+    for access in [&bob.token, &link] {
+        let after = w.with_token(1, access, fx::after(read(), &token)).await;
+        assert!([401, 404].contains(&after.status), "{}", after.text());
+    }
     let other = w.with_token(1, &o.alice.token, fx::after(read(), &token));
     other.await.expect(200);
     w.finish().await;

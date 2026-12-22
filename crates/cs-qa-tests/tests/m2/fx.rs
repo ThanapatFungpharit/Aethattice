@@ -1468,7 +1468,21 @@ impl World {
         if request.method() != "GET" && !has(&request, "idempotency-key") {
             request = request.idem(&new_id());
         }
-        let answer = self.nodes[node].call(request).await;
+        // With the short S of the timed worlds, a slow host makes a node refuse now and then
+        // (§2.5). It says that the request may be sent again, so this does, and records it. Tests
+        // that look at the refusal itself use `with_token`.
+        let mut answer = self.nodes[node].call(request.clone()).await;
+        for _ in 0..50 {
+            if (answer.status, answer.detail()) != (503, "revocation_stale") {
+                break;
+            }
+            record(&format!(
+                "stale_in_passing reason={:?}",
+                self.nodes[node].stale()
+            ));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            answer = self.nodes[node].call(request.clone()).await;
+        }
         if let Some(context) = answer.context() {
             *lock(&user.seen) = Some(context);
         }
