@@ -1116,6 +1116,7 @@ dependencies = [
  "cs-kms",
  "cs-ops",
  "cs-resources",
+ "cs-resources-http",
  "ed25519-dalek 3.0.0",
  "futures",
  "hex",
