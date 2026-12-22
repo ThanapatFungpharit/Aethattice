@@ -156,6 +156,8 @@ describe("users page", () => {
     const { el, be } = await mountShell("/#/admin/users");
     const bob = be.state.users[1]!;
     await press(deep(page(el), `tr[data-user="${bob.id}"] cs-button`));
+    // They have set up their account.
+    expect(sr(page(el)).querySelector(".setup-link")).toBeNull();
     await press(deep(page(el), "cs-button.recovery"));
     expect(deep<HTMLInputElement>(page(el), ".secret-url").value).toMatch(/#\/recover\/rt1\.recovery$/);
     await press(deep(page(el), "cs-button.disable"));
@@ -174,12 +176,12 @@ describe("users page", () => {
       },
     });
     await press(deep(page(el), `tr[data-user="${id(901)}"] cs-button`));
-    await press(deep(page(el), "cs-button.setup-link"));
+    await press(deep(page(el), "cs-button.recovery"));
     deep(el, "cs-step-up-dialog").dispatchEvent(new CustomEvent("cs-step-up-cancel"));
     await settle(el);
     expect(alert(page(el)).length).toBeGreaterThan(0);
     expect(sr(page(el)).querySelector(".secret")).toBeNull();
-    expect(be.calls(`POST /api/v2/admin/users/${id(901)}/setup-link`)).toHaveLength(1);
+    expect(be.calls(`POST /api/v2/admin/users/${id(901)}/recovery`)).toHaveLength(1);
   });
 });
 

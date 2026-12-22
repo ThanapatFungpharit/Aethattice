@@ -421,7 +421,9 @@ impl Services {
         cursor: Option<&str>,
         scope: Scope,
     ) -> Result<Option<(String, Uuid)>, ApiError> {
-        self.limits.listing(caller.tenant, caller.id()).await?;
+        self.limits
+            .listing(caller.tenant, caller.accountable())
+            .await?;
         let request = caller.page(size, cursor);
         let (after, _) = self.listings.resume(&request, scope).await?;
         let text = |(key, entry)| Some((String::from_utf8(key).ok()?, entry));
@@ -538,7 +540,9 @@ impl Services {
         change: Change,
     ) -> Result<Changed, ApiError> {
         let Signed { user, session, .. } = caller.member()?;
-        self.limits.write(caller.tenant, caller.id()).await?;
+        self.limits
+            .write(caller.tenant, caller.accountable())
+            .await?;
         let idem = match idem {
             Some(idem) => {
                 let keys = self.auth.keys().await?;
@@ -549,6 +553,10 @@ impl Services {
             None => None,
         };
         if let Some(changed) = self.admin.changed_before(idem.as_ref()).await? {
+            // A token lets its holder into an account, so it is not shown to a former administrator.
+            if matches!(changed, Changed::Token { .. }) {
+                self.administer_now(caller).await?;
+            }
             return Ok(changed);
         }
         let resource = self.administer_now(caller).await?;
@@ -1115,7 +1123,11 @@ async fn update_policy(
     let Outcome::TenantPolicy(policy) = done.result else {
         return Err(failed(ErrorCode::Internal));
     };
-    let resource = services.administer_now(&caller).await?;
-    let capabilities = services.capabilities_on(&caller, resource).await;
+    // The change has happened: nothing here may refuse the answer any more.
+    let tenant_resource = provisioning::tenant_resource(&services.resources.pool, caller.tenant);
+    let capabilities = match tenant_resource.await {
+        Ok(Some(resource)) => services.capabilities_on(&caller, resource).await,
+        _ => Capabilities::default(),
+    };
     json(StatusCode::OK, &policy_body(policy, capabilities))
 }

@@ -808,7 +808,8 @@ async fn disable_user_is_conditional_and_writes_one_event() {
             .all(|(event_type, _)| event_type != "identity.user.disabled")
     );
 
-    // The matching version disables the user and bumps the version.
+    // The matching version disables the user and bumps the version. Their setup link ends with it.
+    a.issue_setup_link(ten, alice.user_id).await.unwrap();
     let disabled = a
         .disable_user(ten, alice.user_id, Some(alice.version))
         .await
@@ -819,6 +820,9 @@ async fn disable_user_is_conditional_and_writes_one_event() {
     let stored = a.user(ten, alice.user_id).await.unwrap().unwrap();
     assert_eq!(stored.status, UserStatus::Disabled);
     assert_eq!(stored.version, disabled.version);
+    let links = rows(&p, "SELECT state FROM setup_links").await;
+    let states: Vec<String> = links.iter().map(|row| row.get(0)).collect();
+    assert_eq!(states, ["revoked"]);
 
     // Disabling again (a retry or replay of the command) changes nothing and writes no event;
     // the old version is now stale.

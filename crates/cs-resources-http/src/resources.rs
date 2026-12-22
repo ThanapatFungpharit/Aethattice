@@ -421,7 +421,10 @@ async fn list_spaces(
 ) -> Result<Response, ApiError> {
     let paging = query(paging)?;
     let request = caller.page(page_size(paging.page_size)?, paging.cursor.as_deref());
-    services.limits.listing(caller.tenant, caller.id()).await?;
+    services
+        .limits
+        .listing(caller.tenant, caller.accountable())
+        .await?;
     let page = services.listings.spaces(request).await?;
     let ids = page.items.iter().map(|item| item.space_id).collect();
     let kinds = services.kinds(caller.tenant, ids).await?;
@@ -490,7 +493,10 @@ async fn create(
     // Who would own what is created through a link is not decided, so nobody creates through one.
     let member = caller.member()?;
     let idem = require_key(idem)?;
-    services.limits.write(caller.tenant, caller.id()).await?;
+    services
+        .limits
+        .write(caller.tenant, caller.accountable())
+        .await?;
     let request = CreateRequest {
         tenant: caller.tenant,
         principal: caller.principal_id()?,
@@ -808,7 +814,10 @@ async fn list_children(
         descending: asked.direction == Some(Direction::Desc),
     };
     let request = caller.page(page_size(asked.page_size)?, asked.cursor.as_deref());
-    services.limits.listing(caller.tenant, caller.id()).await?;
+    services
+        .limits
+        .listing(caller.tenant, caller.accountable())
+        .await?;
     let page = services.listings.children(request, folder, sort).await?;
     listed(page)
 }
@@ -820,7 +829,10 @@ async fn list_trash(
 ) -> Result<Response, ApiError> {
     let paging = query(paging)?;
     let request = caller.page(page_size(paging.page_size)?, paging.cursor.as_deref());
-    services.limits.listing(caller.tenant, caller.id()).await?;
+    services
+        .limits
+        .listing(caller.tenant, caller.accountable())
+        .await?;
     let page = services.listings.trash(request).await?;
     listed(page)
 }
@@ -851,7 +863,10 @@ async fn bulk_move(
 ) -> Result<Response, ApiError> {
     let member = caller.member()?;
     let idem = require_key(idem)?;
-    services.limits.write(caller.tenant, caller.id()).await?;
+    services
+        .limits
+        .write(caller.tenant, caller.accountable())
+        .await?;
     if !(1..=bulk_move::MAX_ITEMS).contains(&body.items.len()) {
         let detail = "Name 1 to 1000 items.";
         return Err(invalid("/items", "invalid", detail));

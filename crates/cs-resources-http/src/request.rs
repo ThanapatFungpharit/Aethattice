@@ -73,6 +73,18 @@ impl Caller {
         }
     }
 
+    /// Who is counted for limits and repeated requests: the member who opened a link, so that others
+    /// with the same link do not matter to them. Those without an account are one per link (§5.2).
+    pub fn accountable(&self) -> Uuid {
+        match self.principal {
+            Principal::Link {
+                member: Some(member),
+                ..
+            } => member.user,
+            _ => self.id(),
+        }
+    }
+
     /// For what no link share allows, whatever its role.
     pub fn member(&self) -> Result<Member<'_>, ApiError> {
         let denied = || failed(ErrorCode::PermissionDenied);
@@ -93,7 +105,7 @@ impl Caller {
     pub fn scope(&self, idem: &IdemRequest) -> Result<IdempotencyScope, ApiError> {
         Ok(IdempotencyScope {
             tenant_id: self.tenant,
-            principal_id: self.principal_id()?,
+            principal_id: PrincipalId::from_uuid(self.accountable()).map_err(Error::internal)?,
             key: idem.key.clone(),
         })
     }

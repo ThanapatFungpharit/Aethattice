@@ -18,6 +18,10 @@ CREATE TABLE IF NOT EXISTS account_links (
 );
 CREATE INDEX IF NOT EXISTS account_links_user_idx ON account_links ((tenant_id, user_id) HASH);
 
+-- Every setup link of the version before says 'first_admin', whoever it was for. Only a link that
+-- was issued to make an administrator does so.
+ALTER TABLE setup_links ADD COLUMN IF NOT EXISTS grants_admin boolean NOT NULL DEFAULT false;
+
 -- Listings in the order of logins and names, and searches for how one starts.
 CREATE INDEX IF NOT EXISTS users_directory_idx
   ON users (tenant_id HASH, login COLLATE "C" ASC);

@@ -23,7 +23,7 @@ use cs_common::error::{Error, ErrorCode};
 use cs_common::id::{GroupId, ResourceId, TenantId, UserId, new_v7};
 use cs_identity::admin::{UserKind, UserStatus};
 use cs_identity::http::{IdemJson, IdemParts};
-use cs_resources::sharing::{self, Ending, MAX_MESSAGE_BYTES, NewShare, Role};
+use cs_resources::sharing::{self, Ending, MAX_MESSAGE_BYTES, NewRole, NewShare, Role, Subject};
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -59,7 +59,7 @@ pub(crate) fn routes() -> Vec<Route<ApiState>> {
                 .json_body::<ShareRequest>()
                 .response(share("201"))
                 .permission("share (the Owner role also needs own)")
-                .step_up_when("when the subject is a guest")
+                .step_up_when("when the subject is a guest, or a group with one")
                 .consistency_out()
                 .errors(&[
                     "not_found",
@@ -78,8 +78,13 @@ pub(crate) fn routes() -> Vec<Route<ApiState>> {
                 .json_body::<RoleChange>()
                 .response(share("200"))
                 .permission("share")
+                .step_up_when("when the role of a guest, or of a group with one, is raised")
                 .consistency_out()
-                .errors(&["not_found", "permission_denied"]),
+                .errors(&[
+                    "not_found",
+                    "permission_denied",
+                    "permission_denied/external_sharing_disabled",
+                ]),
             update_share,
         ),
         endpoint(
@@ -181,6 +186,31 @@ impl Services {
     }
 }
 
+impl Services {
+    /// Whether something given to `subject` leaves the tenant (§5.1): to a guest, or to a group with
+    /// a guest in it.
+    async fn is_external(&self, tenant: TenantId, subject: SubjectBody) -> Result<bool, ApiError> {
+        Ok(self.is_guest(tenant, subject).await?
+            || self.holds_guest(tenant, subject.into()).await?)
+    }
+
+    /// Whether `subject` is a guest or a group with one, whatever has become of them.
+    async fn holds_guest(&self, tenant: TenantId, subject: Subject) -> Result<bool, ApiError> {
+        let invalid = |error| ApiError::from(Error::internal(error));
+        Ok(match subject {
+            Subject::User(id) => {
+                let user = UserId::from_uuid(id).map_err(invalid)?;
+                let user = self.admin.user(tenant, user).await?;
+                user.is_some_and(|user| user.kind == UserKind::Guest)
+            }
+            Subject::Group(id) => {
+                let group = GroupId::from_uuid(id).map_err(invalid)?;
+                self.admin.has_guest(tenant, group).await?
+            }
+        })
+    }
+}
+
 async fn list_shares(
     Extension(services): Shared,
     caller: Caller,
@@ -190,7 +220,10 @@ async fn list_shares(
     let paging = query(paging)?;
     let size = page_size(paging.page_size)?;
     let (tenant, id) = (caller.tenant, resource_id(id)?);
-    services.limits.listing(tenant, caller.id()).await?;
+    services
+        .limits
+        .listing(tenant, caller.accountable())
+        .await?;
     let scope = Scope::Shares(id.into_uuid());
     let (after, context) = services
         .listings
@@ -261,7 +294,7 @@ async fn create_share(
         let detail = "A message has at most 4096 bytes.";
         return Err(invalid("/message", "invalid", detail));
     }
-    let to_guest = services.is_guest(caller.tenant, body.subject).await?;
+    let to_guest = services.is_external(caller.tenant, body.subject).await?;
     if to_guest {
         services.auth.require_step_up(member.claims).await?;
     }
@@ -302,18 +335,17 @@ struct RoleChange {
 }
 
 impl Services {
-    /// Whether a share gives the owner role now. Only to know what to ask the decision service for:
-    /// the write checks it again.
-    async fn gives_ownership(
+    /// A share as it is now. Only to know what a change of it needs: the write checks it again.
+    async fn share_now(
         &self,
         tenant: TenantId,
         resource: ResourceId,
         share: Uuid,
-    ) -> Result<bool, ApiError> {
+    ) -> Result<Option<sharing::Share>, ApiError> {
         let read = self.resources.pool.transaction(move |tx| {
             Box::pin(async move { sharing::share(tx, tenant, resource, share).await })
         });
-        Ok(read.await?.is_some_and(|share| share.role == Role::Owner))
+        Ok(read.await?)
     }
 }
 
@@ -324,14 +356,39 @@ async fn update_share(
     IdemJson(body, idem): IdemJson<RoleChange>,
 ) -> Result<Response, ApiError> {
     let id = resource_id(id)?;
+    let member = caller.member()?;
     let role = Role::from(body.role);
-    let owners = role == Role::Owner || services.gives_ownership(caller.tenant, id, share).await?;
+    let now = services.share_now(caller.tenant, id, share).await?;
+    let seen = now.as_ref().map(|now| now.role);
+    let owners = role == Role::Owner || seen == Some(Role::Owner);
+    // Raising a role gives a guest more, as a new share would.
+    let raised = now.filter(|now| role > now.role);
+    let to_guest = match raised {
+        Some(now) => services.holds_guest(caller.tenant, now.subject).await?,
+        None => false,
+    };
+    let needs = needs(id, owners);
+    if to_guest && services.earlier(&caller, idem.as_ref()).await?.is_none() {
+        // Whoever may not share learns nothing about who the share is for.
+        for need in &needs {
+            services
+                .require(&caller, need.resource, need.permission)
+                .await?;
+        }
+        services.auth.require_step_up(member.claims).await?;
+    }
     let writer = caller.writer(&services);
     let done = services
-        .write(&caller, idem, &needs(id, owners), move |tx, fence| {
+        .write(&caller, idem, &needs, move |tx, fence| {
             Box::pin(async move {
                 let ctx = writer.context(&fence);
-                let changed = sharing::change_role(tx, &ctx, id, share, role, owners);
+                let new = NewRole {
+                    role,
+                    seen,
+                    may_own: owners,
+                    to_guest,
+                };
+                let changed = sharing::change_role(tx, &ctx, id, share, new);
                 let (share, written) = changed.await?;
                 Ok(Done::new(share_outcome(&share)?, &written))
             })
@@ -348,7 +405,10 @@ async fn revoke_share(
 ) -> Result<Response, ApiError> {
     let id = resource_id(id)?;
     let idem = idem.absent_body()?;
-    let owners = services.gives_ownership(caller.tenant, id, share).await?;
+    let owners = services
+        .share_now(caller.tenant, id, share)
+        .await?
+        .is_some_and(|share| share.role == Role::Owner);
     let needs: Vec<Need> = needs(id, owners).into_iter().map(in_trash).collect();
     let writer = caller.writer(&services);
     let done = services

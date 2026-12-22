@@ -7,7 +7,7 @@
 use crate::cache::{Cache, Key, unix_micros};
 use crate::consumer::Consumer;
 use crate::error::AuthzError;
-use crate::schema::{COMPUTED_MEMBER, Schema, Term};
+use crate::schema::{COMPUTED_MEMBER, CORE_TENANT, Schema, Term};
 use crate::shared::{Found, Scope, Shared};
 use cs_common::error::{Error, ErrorCode, FieldError};
 use cs_common::id::{ResourceId, TenantId, new_v7};
@@ -299,19 +299,27 @@ impl Base {
         let Some(target) = nodes.first().filter(|_| self.active && !gone) else {
             return decision;
         };
-        if let Some(Grant(expires)) = grant(&nodes, 0, permission, self.member, known) {
+        // A guest has no part in the administration, also not through a group that has (§8.6).
+        let closed = target.schema.type_name == CORE_TENANT && !self.member;
+        let mut held = |name| {
+            if closed {
+                return None;
+            }
+            grant(&nodes, 0, name, self.member, known)
+        };
+        if let Some(Grant(expires)) = held(permission) {
             decision.allowed = true;
             decision.expires_at_us = expires;
         }
         // `core.tenant` has no `view`: every user of the tenant knows that it exists.
         decision.visible = if target.schema.permissions.contains_key("view") {
-            grant(&nodes, 0, "view", self.member, known).is_some()
+            held("view").is_some()
         } else {
             !self.link
         };
         for (place, name) in PERMISSIONS.into_iter().enumerate() {
             let defined = target.schema.permissions.contains_key(name);
-            if defined && grant(&nodes, 0, name, self.member, known).is_some() {
+            if defined && held(name).is_some() {
                 decision.capabilities.0 |= 1 << place;
             }
         }

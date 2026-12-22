@@ -353,7 +353,7 @@ impl Updater {
             Event::UserCreated(user) if user.kind == "member" => {
                 Provision::PersonalSpace(event::tenant_of(record)?, user.user_id)
             }
-            Event::SetupCompleted(setup) if setup.purpose == "first_admin" => {
+            Event::SetupCompleted(setup) if setup.grants_admin => {
                 Provision::FirstAdmin(event::tenant_of(record)?, setup.user_id)
             }
             Event::BucketingCandidate { folder } => {

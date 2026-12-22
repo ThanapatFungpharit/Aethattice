@@ -900,6 +900,28 @@ impl IdentityAdmin {
         Ok(r)
     }
 
+    /// Whether a group has a guest among its members, also through other groups.
+    pub async fn has_guest(&self, tenant: TenantId, group: GroupId) -> AdminResult<bool> {
+        let found = self.pool.transaction(move |tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "WITH RECURSIVE inside (group_id) AS (SELECT $2::uuid \
+                     UNION SELECT m.member_id FROM inside i JOIN group_members m \
+                     ON m.tenant_id = $1 AND m.group_id = i.group_id AND m.member_kind = 'group') \
+                     SELECT EXISTS (SELECT 1 FROM inside i JOIN group_members m \
+                     ON m.tenant_id = $1 AND m.group_id = i.group_id AND m.member_kind = 'user' \
+                     JOIN users u ON u.tenant_id = $1 AND u.user_id = m.member_id \
+                     WHERE u.kind = 'guest')",
+                )
+                .bind(tenant.as_uuid())
+                .bind(group.as_uuid())
+                .fetch_one(tx.conn())
+                .await?)
+            })
+        });
+        Ok(found.await?)
+    }
+
     /// `disable_user` (M1 contract §1 rev 17): set the user's status to `disabled`, conditional
     /// on the user's `version`, and write `identity.user.disabled` in the same identity
     /// transaction. With `expected_version`, a mismatch is `precondition_failed`; without it the
@@ -1393,6 +1415,23 @@ pub(crate) async fn remove_member_in(
     finish_membership_change(tx, tenant, change, version, via).await
 }
 
+/// Revoke the active setup links of a user. Returns how many there were.
+async fn revoke_links(tx: &mut DomainTx, tenant: TenantId, user: UserId) -> Result<u64, DbError> {
+    let mut revoked = 0;
+    for statement in [
+        "UPDATE setup_links SET state = 'revoked', version = version + 1 \
+         WHERE tenant_id = $1 AND user_id = $2 AND state = 'active'",
+        "UPDATE account_links SET state = 'revoked', version = version + 1 \
+         WHERE tenant_id = $1 AND user_id = $2 AND state = 'active'",
+    ] {
+        let statement = sqlx::query(statement)
+            .bind(tenant.as_uuid())
+            .bind(user.as_uuid());
+        revoked += statement.execute(tx.conn()).await?.rows_affected();
+    }
+    Ok(revoked)
+}
+
 /// [`IdentityAdmin::issue_setup_link`] in a transaction of the caller, for any `purpose`.
 pub(crate) async fn setup_link_in(
     tx: &mut DomainTx,
@@ -1423,25 +1462,15 @@ pub(crate) async fn setup_link_in(
         )));
     }
     // A user has at most one active link, whatever it is for.
-    let mut revoked = 0;
-    for earlier in [
-        "UPDATE setup_links SET state = 'revoked', version = version + 1 \
-         WHERE tenant_id = $1 AND user_id = $2 AND state = 'active'",
-        "UPDATE account_links SET state = 'revoked', version = version + 1 \
-         WHERE tenant_id = $1 AND user_id = $2 AND state = 'active'",
-    ] {
-        let earlier = sqlx::query(earlier)
-            .bind(tenant.as_uuid())
-            .bind(user.as_uuid());
-        revoked += earlier.execute(tx.conn()).await?.rows_affected();
-    }
+    let revoked = revoke_links(tx, tenant, user).await?;
     let issued = token::generate(tenant)?;
     let insert = match purpose {
         Purpose::FirstAdmin => {
             "INSERT INTO setup_links \
-               (tenant_id, token_hash, user_id, purpose, state, expires_at, version) \
+               (tenant_id, token_hash, user_id, purpose, state, expires_at, version, \
+                grants_admin) \
              VALUES ($1, $2, $3, 'first_admin', 'active', \
-                     now() + make_interval(secs => $4::float8), 1) \
+                     now() + make_interval(secs => $4::float8), 1, true) \
              RETURNING expires_at::text, (extract(epoch FROM expires_at) * 1000000)::bigint"
         }
         Purpose::Account => {
@@ -1551,6 +1580,8 @@ pub(crate) async fn disable_user_in(
         },
     )
     .await?;
+    // A link that was sent to them must not work again when they are enabled.
+    revoke_links(tx, tenant, user).await?;
     // Every active session and refresh family of the user ends with the disable
     // (owner decision D2), as recovery completion does for a new password.
     let active_session_ids: Vec<Uuid> = sqlx::query_scalar(

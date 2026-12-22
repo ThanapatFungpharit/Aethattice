@@ -127,7 +127,10 @@ async fn list_links(
     Ids([id]): Ids<1>,
 ) -> Result<Response, ApiError> {
     let (tenant, id) = (caller.tenant, resource_id(id)?);
-    services.limits.listing(tenant, caller.id()).await?;
+    services
+        .limits
+        .listing(tenant, caller.accountable())
+        .await?;
     services.require(&caller, id, "share").await?;
     let read = services
         .resources
@@ -187,7 +190,10 @@ async fn create_link(
     if request.audience == AudienceBody::Anyone {
         services.auth.require_step_up(member.claims).await?;
     }
-    services.limits.write(caller.tenant, caller.id()).await?;
+    services
+        .limits
+        .write(caller.tenant, caller.accountable())
+        .await?;
     // Also for a repeat, which gives the token out again.
     services.require(&caller, id, "share").await?;
     let idem = digest(&caller, idem, &body, password.as_ref()).await?;

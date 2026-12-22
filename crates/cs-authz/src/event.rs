@@ -91,6 +91,9 @@ pub struct SetupCompleted {
     tenant_id: Uuid,
     pub user_id: UserId,
     pub purpose: String,
+    /// Absent in events of the first version, whose links give no role.
+    #[serde(default)]
+    pub grants_admin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

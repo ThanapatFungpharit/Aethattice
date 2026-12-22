@@ -776,6 +776,14 @@ async fn a_first_administrator_gets_the_role_once() {
         let admin = (TenantRole::Admin, Subject::User(user.into_uuid()));
         assert_eq!(roles(tenant).await, [admin]);
         assert_eq!(env.resources(tenant).await.len(), 1);
+        // Whoever comes second does not get it as well.
+        let late = UserId::generate().unwrap();
+        let requested = provisioning::request_first_admin(&executor, tenant, late).await;
+        requested.unwrap();
+        for operation in env.operations(tenant).await {
+            assert_eq!(env.finish(tenant, operation).await, SagaState::Completed);
+        }
+        assert_eq!(roles(tenant).await, [admin]);
         if !crashed {
             // Another administrator takes the role away; the event does not give it back, an
             // operator does.
