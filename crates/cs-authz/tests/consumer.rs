@@ -183,8 +183,10 @@ async fn a_tenant_whose_projection_lags_is_refused_alone() {
     beat().await;
     consumer.admit(other).await.unwrap();
 
-    // The updater does not run. A head seen for the first time may still be unapplied.
+    // The updater does not run. A new head may still be unapplied.
+    consumer.admit(env.tenant).await.unwrap();
     env.create("core.space", None).await;
+    consumer.sample(&tenants).await.unwrap();
     consumer.admit(env.tenant).await.unwrap();
     tokio::time::sleep(Duration::from_millis(3_100)).await;
     beat().await;
