@@ -256,3 +256,4 @@ OpenTelemetry tracing with W3C trace context propagation, structured JSON logs, 
 - 2026-12-22 rev 15 (TL; from the QA review of M2 slices 4 and 5, finding S45-F10, and the HTTP API of `M2-resources-authz.md` rev 20):
   - **KMS keys (§9).** The `authz-cache` HMAC-SHA-256 key authenticates the shared authorization cache entries in Valkey (`M2-resources-authz.md` §4.4). It is made, wrapped, stored and rotated like `listing-cursor`.
   - **Configuration (§6).** An `api` process with `[domains.authz]` also needs `[domains.operations]`, for the sagas it starts (`M2-resources-authz.md` §15.9, D15).
+- 2026-12-22 rev 16 (TL; from the reconcilers, `M2-resources-authz.md` rev 21): the `control` role also needs `[control.reconcilers.identity]` and `[control.reconcilers.resources]`, the connections of the reconcilers' database user, unless it runs with `--dev` (§6).

@@ -13,9 +13,11 @@ use cs_kms::Kms;
 use cs_ops::saga::{Reconciler, SagaDefinition, SagaExecutor};
 use cs_resources::bulk_move::BulkMoveSaga;
 use cs_resources::creation::CreationSaga;
+use cs_resources::expiry;
 use cs_resources::folder::BucketingPolicy;
 use cs_resources::provisioning::{self, ProvisioningSaga};
 use cs_resources::rebucket::{self, RebucketSaga};
+use cs_resources::reconcile::{self, ProvisioningReconciler};
 use futures::future::BoxFuture;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,9 +25,12 @@ use std::time::Duration;
 
 /// What this build's control role does; everything else of the control plane is refused (§0.2).
 const FUNCTIONS: &str =
-    "projection updater, revocation sequencer, heartbeat publisher, saga driver";
+    "projection updater, revocation sequencer, heartbeat publisher, saga driver, reconcilers";
 /// Time between two passes over unfinished sagas.
 const SAGA_PASS_INTERVAL: Duration = Duration::from_secs(1);
+/// Time in which every tenant and member is looked at once, and every journal entry.
+const PROVISIONING_PERIOD: Duration = Duration::from_secs(3_600);
+const JOURNAL_PERIOD: Duration = Duration::from_secs(86_400);
 /// Failed passes in a row before a saga past its pivot waits for an operator: at least ten minutes,
 /// longer than a database fails over.
 const MAX_FORWARD_ATTEMPTS: u32 = 600;
@@ -132,10 +137,16 @@ pub fn build(
         .cluster
         .id
         .ok_or("cs: the control role needs [cluster].id")?;
-    let source = |domain: DomainId| -> Result<SourceDomain, String> {
-        let restricted = cfg.control.as_ref().map(|control| match domain {
-            DomainId::Identity => &control.sources.identity,
-            _ => &control.sources.resources,
+    let source = |domain: DomainId, user: &str| -> Result<SourceDomain, String> {
+        let restricted = cfg.control.as_ref().map(|control| {
+            let connections = match user {
+                "sources" => &control.sources,
+                _ => &control.reconcilers,
+            };
+            match domain {
+                DomainId::Identity => &connections.identity,
+                _ => &connections.resources,
+            }
         });
         let pool = match restricted {
             Some(connection) => DomainPool::connect_lazy(
@@ -143,9 +154,9 @@ pub fn build(
                 connection,
                 RetryPolicy::from_policy(&cfg.policy),
             )
-            .map_err(|e| format!("cs: control.sources.{domain}: {e}"))?,
+            .map_err(|e| format!("cs: control.{user}.{domain}: {e}"))?,
             None if dev => pool(&pools, &domain)?,
-            None => return Err("cs: the control role needs [control.sources]".into()),
+            None => return Err(format!("cs: the control role needs [control.{user}]")),
         };
         Ok(SourceDomain {
             domain,
@@ -153,17 +164,42 @@ pub fn build(
             pool,
         })
     };
-    let sources = vec![source(DomainId::Identity)?, source(DomainId::Resources)?];
+    let of = |user| -> Result<[SourceDomain; 2], String> {
+        Ok([
+            source(DomainId::Identity, user)?,
+            source(DomainId::Resources, user)?,
+        ])
+    };
+    let (sources, reconciled) = (of("sources")?, of("reconcilers")?);
     if cfg.control.is_none() {
         tracing::warn!(
-            "[control.sources] not configured: the updater reads the source domains with their own users (--dev only)"
+            "[control] not configured: the updater and the reconcilers read the source domains with their own users (--dev only)"
         );
     }
     let executor = Arc::new(executor(cfg, cluster_id, &pools)?);
     let reconciler = Reconciler::new(executor.clone());
+    let provisioning = ProvisioningReconciler {
+        executor: executor.clone(),
+        identity: reconciled[0].pool.clone(),
+        resources: reconciled[1].pool.clone(),
+    };
+    let bucketing = BucketingPolicy::from_policy(&cfg.policy);
+    let resources = pool(&pools, &DomainId::Resources)?;
+    let expiry_period = cfg.policy.get(PolicyKey::ShareExpiryReconcilerPeriodMs);
+    let expiry_period = Duration::from_millis(expiry_period.unsigned_abs());
     let while_active: WhileActive = Arc::new(move || {
         let reconciler = reconciler.clone();
-        Box::pin(reconciler.run(SAGA_PASS_INTERVAL, std::future::pending()))
+        let provisioning = provisioning.clone();
+        let journal = provisioning.resources.clone();
+        let resources = resources.clone();
+        Box::pin(async move {
+            tokio::join!(
+                reconciler.run(SAGA_PASS_INTERVAL, std::future::pending()),
+                provisioning.run(PROVISIONING_PERIOD),
+                reconcile::watch_journal(journal, JOURNAL_PERIOD),
+                expiry::run(&resources, bucketing, expiry_period),
+            );
+        })
     });
     tracing::info!(%cluster_id, functions = FUNCTIONS, "control role (partly implemented)");
     Ok(Control {
@@ -171,11 +207,12 @@ pub fn build(
         node_id: cfg.node_id.into_uuid(),
         timing: Timing::from_policy(&cfg.policy),
         authz: pool(&pools, &DomainId::Authz)?,
-        sources,
+        sources: sources.into(),
+        reconciled,
         kms,
         provisioner: Arc::new(Sagas {
             executor,
-            bucketing: BucketingPolicy::from_policy(&cfg.policy),
+            bucketing,
             cap: cfg.policy.get(PolicyKey::BucketCountCap),
         }),
         while_active,

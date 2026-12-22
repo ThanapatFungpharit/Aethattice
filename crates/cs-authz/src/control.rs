@@ -5,6 +5,8 @@ use crate::error::AuthzError;
 use crate::feed::Sequencer;
 use crate::heartbeat::Publisher;
 use crate::keys;
+use crate::reconcile::ProjectionReconciler;
+use crate::sweep;
 use crate::updater::{Provisioner, SourceDomain, Updater};
 use crate::writer::{TakeoverClock, Writer, WriterProgress};
 use cs_common::config::{Policy, PolicyKey};
@@ -15,6 +17,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 use tokio::time::{sleep, sleep_until, timeout};
 use uuid::Uuid;
 
@@ -44,6 +47,10 @@ pub struct Timing {
     pub start_budget: Duration,
     /// How long an HMAC key signs before the next version (§6).
     pub key_rotation: Duration,
+    /// Time in which the projection is compared with its sources once (§2.7).
+    pub reconcile_period: Duration,
+    /// How long revocation records are kept (§2.5).
+    pub record_retention_hours: i32,
 }
 
 impl Timing {
@@ -57,6 +64,16 @@ impl Timing {
             start_budget: ms(PolicyKey::TakeoverStartBudgetMs),
             key_rotation: DAY
                 * u32::try_from(policy.get(PolicyKey::ListingCursorKeyRotationDays)).unwrap_or(1),
+            reconcile_period: Duration::from_secs(
+                3_600
+                    * policy
+                        .get(PolicyKey::ProjectionReconcilerFullPassHours)
+                        .unsigned_abs(),
+            ),
+            record_retention_hours: i32::try_from(
+                policy.get(PolicyKey::RevocationRecordRetentionHours),
+            )
+            .unwrap_or(i32::MAX),
         }
     }
 }
@@ -73,6 +90,8 @@ pub struct Control {
     pub timing: Timing,
     pub authz: DomainPool,
     pub sources: Vec<SourceDomain>,
+    /// The identity and the resources domain, read with the reconcilers' own user (§2.7).
+    pub reconciled: [SourceDomain; 2],
     pub kms: Arc<dyn Kms>,
     pub provisioner: Arc<dyn Provisioner>,
     pub while_active: WhileActive,
@@ -125,7 +144,16 @@ impl Control {
     async fn watch_sources(&self, fit: &AtomicBool) -> Infallible {
         let mut last_problem = String::new();
         loop {
-            let checks = self.sources.iter().map(check_source_user);
+            let [identity, resources] = &self.reconciled;
+            let checks = self
+                .sources
+                .iter()
+                .map(|source| (source, &UPDATER))
+                .chain([
+                    (identity, &RECONCILER_IDENTITY),
+                    (resources, &RECONCILER_RESOURCES),
+                ])
+                .map(|(source, rights)| check_rights(source, rights));
             let mut problem = String::new();
             let mut unknown = false;
             for result in futures::future::join_all(checks).await {
@@ -145,7 +173,7 @@ impl Control {
                 fit.store(problem.is_empty(), Ordering::Relaxed);
             }
             if !problem.is_empty() && problem != last_problem {
-                tracing::error!(%problem, "a source domain does not fit the updater");
+                tracing::error!(%problem, "a source domain does not fit the control role");
             }
             sleep(if problem.is_empty() {
                 SOURCE_CHECK_INTERVAL
@@ -228,6 +256,7 @@ impl Control {
         mut updater: Updater,
         mut publisher: Publisher,
     ) -> AuthzError {
+        let gate = updater.gate();
         let ticks = AtomicU64::new(0);
         let heartbeats = async {
             let mut next = tokio::time::Instant::now();
@@ -266,7 +295,33 @@ impl Control {
             error = updates => error,
             never = others => match never {},
             error = self.maintain_keys(writer) => error,
+            error = self.reconcile(writer, gate) => error,
+            error = sweep::run(&self.authz, writer, self.timing.record_retention_hours) => error,
         }
+    }
+
+    /// Returns only when the generation is lost.
+    async fn reconcile(&self, writer: Writer, gate: Arc<Mutex<()>>) -> AuthzError {
+        let sequencer = loop {
+            match Sequencer::new(writer, self.kms.clone()).await {
+                Ok(sequencer) => break sequencer,
+                Err(error) => {
+                    tracing::error!(%error, "the projection reconciler has no signing key");
+                    sleep(KEY_RETRY_INTERVAL).await;
+                }
+            }
+        };
+        let [identity, resources] = self.reconciled.clone();
+        ProjectionReconciler::new(
+            writer,
+            self.authz.clone(),
+            identity,
+            resources,
+            sequencer,
+            gate,
+        )
+        .run(self.timing.reconcile_period)
+        .await
     }
 
     /// Returns only when the generation is lost. Any other failure is tried again: it must not cost
@@ -308,12 +363,50 @@ impl Control {
     }
 }
 
-/// Everything the updater's user may do beyond its grants, one line each. System schemas are left
-/// out: what they allow, every user may do.
+/// What a restricted database user may do in one source domain.
+#[derive(Debug, Clone, Copy)]
+pub struct Rights {
+    pub select: &'static [&'static str],
+    pub delete: &'static [&'static str],
+}
+
+/// The updater reads the outbox tables and deletes activity rows (§0.4).
+pub const UPDATER: Rights = Rights {
+    select: &["outbox", "outbox_counters", "outbox_activity"],
+    delete: &["outbox_activity"],
+};
+/// What the reconcilers compare (§2.7).
+pub const RECONCILER_IDENTITY: Rights = Rights {
+    select: &[
+        "tenants",
+        "users",
+        "groups",
+        "group_members",
+        "setup_links",
+        "outbox_counters",
+    ],
+    delete: &[],
+};
+pub const RECONCILER_RESOURCES: Rights = Rights {
+    select: &[
+        "resources",
+        "tuples",
+        "spaces",
+        "journal_shard_counters",
+        "journal_entries",
+        "outbox_counters",
+    ],
+    delete: &[],
+};
+
+/// Everything the user may do beyond the rights `$1` (`SELECT`) and `$2` (`DELETE`), one line each.
+/// System schemas are left out: what they allow, every user may do.
 const EXCESS_RIGHTS: &str = "\
     WITH me AS (SELECT * FROM pg_roles WHERE rolname = session_user), \
     schemas AS (SELECT oid, nspname::text AS name FROM pg_namespace \
       WHERE nspname <> 'information_schema' AND nspname NOT LIKE 'pg\\_%'), \
+    readable (oid) AS (SELECT to_regclass(name)::oid FROM unnest($1::text[]) AS name), \
+    deletable (oid) AS (SELECT to_regclass(name)::oid FROM unnest($2::text[]) AS name), \
     excess (what) AS ( \
       SELECT 'role attributes' FROM me \
         WHERE rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls OR rolreplication \
@@ -332,31 +425,41 @@ const EXCESS_RIGHTS: &str = "\
         AND (has_any_column_privilege(c.oid, 'INSERT, UPDATE, REFERENCES') \
         OR has_table_privilege(c.oid, 'TRUNCATE, TRIGGER') \
         OR (has_table_privilege(c.oid, 'DELETE') \
-          AND c.oid IS DISTINCT FROM to_regclass('outbox_activity')) \
+          AND NOT EXISTS (SELECT 1 FROM deletable d WHERE d.oid = c.oid)) \
         OR (has_any_column_privilege(c.oid, 'SELECT') \
-          AND c.oid IS DISTINCT FROM to_regclass('outbox') \
-          AND c.oid IS DISTINCT FROM to_regclass('outbox_counters') \
-          AND c.oid IS DISTINCT FROM to_regclass('outbox_activity')))) \
+          AND NOT EXISTS (SELECT 1 FROM readable r WHERE r.oid = c.oid)))) \
     SELECT string_agg(what, ', ' ORDER BY what) FROM excess";
 
-/// Granted tables the updater's user cannot use. Without USAGE on the schema, to_regclass finds none.
+/// Tables of `$1` and `$2` the user cannot use. Without USAGE on the schema, to_regclass finds none.
 const MISSING_RIGHTS: &str = "\
-    SELECT string_agg(DISTINCT t.name, ', ' ORDER BY t.name) FROM (VALUES ('outbox', 'SELECT'), \
-      ('outbox_counters', 'SELECT'), ('outbox_activity', 'SELECT'), ('outbox_activity', 'DELETE')) \
-      AS t (name, needed) \
+    SELECT string_agg(DISTINCT t.name, ', ' ORDER BY t.name) FROM ( \
+      SELECT name, 'SELECT' FROM unnest($1::text[]) AS name \
+      UNION ALL SELECT name, 'DELETE' FROM unnest($2::text[]) AS name) AS t (name, needed) \
     WHERE NOT coalesce(has_table_privilege(to_regclass(t.name), t.needed), false)";
 
-/// The updater's user may read the outbox tables and delete activity rows, and nothing else (§0.4).
-/// Missing rights are refused as well: an updater that cannot read a source sees no revocations.
+/// [`check_rights`] of the updater's user.
 pub async fn check_source_user(source: &SourceDomain) -> Result<(), AuthzError> {
+    check_rights(source, &UPDATER).await
+}
+
+/// The user of `source` has exactly `rights`. Missing ones are refused as well: an updater that
+/// cannot read a source sees no revocations, and a reconciler no divergence.
+pub async fn check_rights(
+    source: &SourceDomain,
+    rights: &'static Rights,
+) -> Result<(), AuthzError> {
     let (excess, missing): (Option<String>, Option<String>) = source
         .pool
-        .transaction(|tx| {
+        .transaction(move |tx| {
             Box::pin(async move {
                 let excess = sqlx::query_scalar(EXCESS_RIGHTS)
+                    .bind(rights.select)
+                    .bind(rights.delete)
                     .fetch_one(tx.conn())
                     .await?;
                 let missing = sqlx::query_scalar(MISSING_RIGHTS)
+                    .bind(rights.select)
+                    .bind(rights.delete)
                     .fetch_one(tx.conn())
                     .await?;
                 Ok((excess, missing))
