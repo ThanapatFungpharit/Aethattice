@@ -14,6 +14,7 @@
 //!   runs each action as one identity-domain transaction that writes an outbox event.
 
 mod control;
+mod revocation;
 
 use clap::{Parser, Subcommand};
 use cs_api::{ApiState, DomainReachable, MigrationsCurrent, ReadinessBarrier};
@@ -345,6 +346,20 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
             control.run(stopped).await;
             Ok(())
         }));
+    }
+    if roles.contains(&Role::Api) {
+        let kms = kms.clone().map(|kms| kms as Arc<dyn cs_kms::Kms>);
+        if let Some(consumer) = revocation::consumer(&cfg, &pools, kms)? {
+            barriers.push(Arc::new(revocation::RevocationCurrent(consumer.clone())));
+            let stopped = stopped(rx.clone());
+            tasks.push(tokio::spawn(async move {
+                tokio::select! {
+                    () = consumer.run() => {}
+                    () = stopped => {}
+                }
+                Ok(())
+            }));
+        }
     }
     for pool in pools {
         if pool.domain() == &DomainId::Identity {

@@ -2,7 +2,7 @@
 //! saga driver.
 
 use cs_authz::control::{Control, Timing, WhileActive};
-use cs_authz::decision::Decisions;
+use cs_authz::decision::{Currency, Decisions};
 use cs_authz::updater::{Provision, Provisioner, SourceDomain};
 use cs_authz::write::Writes;
 use cs_common::config::{Config, PolicyKey};
@@ -60,7 +60,11 @@ fn executor(
     let budget = |key| Duration::from_millis(cfg.policy.get(key).unsigned_abs());
     let authz = pool(pools, &DomainId::Authz)?;
     let authorizer = Arc::new(Writes::new(
-        Decisions::new(authz, budget(PolicyKey::ProjectionWaitBudgetMs)),
+        Decisions::new(
+            authz,
+            Currency::WriteHeads,
+            budget(PolicyKey::ProjectionWaitBudgetMs),
+        ),
         own(DomainId::Identity)?,
         own(DomainId::Resources)?,
         budget(PolicyKey::WriteDeadlineMs),

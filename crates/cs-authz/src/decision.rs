@@ -4,6 +4,7 @@
 //! the applied positions; [`grant`] then decides without touching the database. Anything the
 //! projection cannot answer yet is [`projection_behind`], never a guess.
 
+use crate::consumer::Consumer;
 use crate::error::AuthzError;
 use crate::schema::{COMPUTED_MEMBER, Schema, Term};
 use cs_common::error::{Error, ErrorCode, FieldError};
@@ -203,11 +204,22 @@ type Schemas = HashMap<(String, i32), Arc<Schema>>;
 
 type ChainRow = (Uuid, Option<Uuid>, String, i32, String, bool, i64, i64);
 
+/// What proves that the projection is recent enough (§2.5).
+#[derive(Debug, Clone)]
+pub enum Currency {
+    /// The revocation consumer of this process. For everything that serves requests.
+    Consumer(Arc<Consumer>),
+    /// Only the source heads that each write decision waits for (§4.5). For the saga driver, which
+    /// takes no other decisions.
+    WriteHeads,
+}
+
 /// The Authorization Decision Service: the only code that interprets the projection and its vector
 /// (§4.1). Cheap to clone; clones share the schemas.
 #[derive(Debug, Clone)]
 pub struct Decisions {
     authz: DomainPool,
+    currency: Currency,
     wait_budget: Duration,
     /// A stored schema version never changes.
     schemas: Arc<RwLock<Schemas>>,
@@ -215,15 +227,17 @@ pub struct Decisions {
 
 impl Decisions {
     /// `wait_budget`: how long a check waits for the projection.
-    pub fn new(authz: DomainPool, wait_budget: Duration) -> Self {
+    pub fn new(authz: DomainPool, currency: Currency, wait_budget: Duration) -> Self {
         Self {
             authz,
+            currency,
             wait_budget,
             schemas: Arc::default(),
         }
     }
 
-    /// Decide at or after `context`, the positions the request depends on.
+    /// Decide at or after `context`, the positions the request depends on. Fails with
+    /// `revocation_stale` while this process cannot prove that the projection is recent.
     pub async fn check(
         &self,
         tenant: TenantId,
@@ -233,11 +247,18 @@ impl Decisions {
         context: &ConsistencyVector,
     ) -> Result<Decision, Box<Error>> {
         let end = Instant::now() + self.wait_budget;
+        if let Currency::Consumer(consumer) = &self.currency {
+            consumer.admit(tenant).await?;
+        }
         loop {
             if let Some(decision) = self
                 .check_now(tenant, principal, resource, permission, context)
                 .await?
             {
+                // It may have become stale during the wait.
+                if let Currency::Consumer(consumer) = &self.currency {
+                    consumer.check(tenant)?;
+                }
                 return Ok(decision);
             }
             if Instant::now() >= end {
@@ -286,7 +307,8 @@ impl Decisions {
         permission: &str,
         context: &ConsistencyVector,
     ) -> Result<Option<Decision>, DbError> {
-        let vector = applied_vector(tx, tenant).await?;
+        let mut vectors = applied_vectors(tx, &[tenant]).await?;
+        let vector = vectors.remove(&tenant).unwrap_or_default();
         if !vector.dominates(context) {
             return Ok(None);
         }
@@ -438,19 +460,26 @@ impl Decisions {
     }
 }
 
-/// The positions this snapshot has applied for the tenant.
-async fn applied_vector(tx: &mut DomainTx, tenant: Uuid) -> Result<ConsistencyVector, DbError> {
-    let rows: Vec<(String, Uuid, i32, i64)> = sqlx::query_as(
-        "SELECT source_domain, source_cluster, partition, sequence FROM applied_positions \
-         WHERE tenant_id = $1 AND source_domain IN ('identity', 'resources')",
+/// The positions this snapshot has applied for each tenant.
+pub(crate) async fn applied_vectors(
+    tx: &mut DomainTx,
+    tenants: &[Uuid],
+) -> Result<HashMap<Uuid, ConsistencyVector>, DbError> {
+    let rows: Vec<(Uuid, String, Uuid, i32, i64)> = sqlx::query_as(
+        "/*+ IndexScan(applied_positions applied_positions_pkey) */ \
+         SELECT tenant_id, source_domain, source_cluster, partition, sequence \
+         FROM applied_positions \
+         WHERE tenant_id = ANY($1) AND source_domain IN ('identity', 'resources')",
     )
-    .bind(tenant)
+    .bind(tenants)
     .fetch_all(tx.conn())
     .await?;
-    let mut vector = ConsistencyVector::new();
-    for (domain, cluster_id, partition, sequence) in rows {
+    let mut vectors: HashMap<Uuid, ConsistencyVector> = HashMap::new();
+    for (tenant, domain, cluster_id, partition, sequence) in rows {
         let invalid = |_| DbError::Invalid("applied position".to_owned());
-        vector
+        vectors
+            .entry(tenant)
+            .or_default()
             .advance(VectorComponent {
                 cluster_id,
                 domain_id: match domain.as_str() {
@@ -462,7 +491,7 @@ async fn applied_vector(tx: &mut DomainTx, tenant: Uuid) -> Result<ConsistencyVe
             })
             .map_err(|error| DbError::Invalid(error.to_string()))?;
     }
-    Ok(vector)
+    Ok(vectors)
 }
 
 async fn epochs(tx: &mut DomainTx, tenant: Uuid) -> Result<Epochs, DbError> {

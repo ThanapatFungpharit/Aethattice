@@ -2,15 +2,18 @@
 //!
 //! Spec: §6. Contract: `docs/contracts/M2-resources-authz.md` §1.2, §2, §8.7. Status: M2 in progress
 //! (domain schema, permission schemas, projection updater, revocation feed and heartbeat, permission
-//! check, authorized writes).
+//! check, authorized writes, revocation consumer).
 
 pub mod artifact;
+pub mod consumer;
+pub mod context;
 pub mod control;
 pub mod core_schemas;
 pub mod decision;
 pub mod error;
 pub mod event;
 pub mod feed;
+pub mod freshness;
 pub mod heartbeat;
 pub mod projection;
 pub mod schema;

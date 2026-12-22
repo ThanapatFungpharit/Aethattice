@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use cs_authz::decision::{CHAIN, Decision, Decisions, Principal};
+use cs_authz::decision::{CHAIN, Currency, Decision, Decisions, Principal};
 use cs_common::error::{Code, Error, ErrorCode};
 use cs_common::id::{ResourceId, TenantId};
 use cs_common::vector::{ConsistencyVector, DomainId, VectorComponent};
@@ -56,7 +56,7 @@ impl Env {
         let set = common_migrations().unwrap().merge(own).unwrap();
         Migrator::run(&pool, &set).await.unwrap();
         Some(Self {
-            decisions: Decisions::new(pool, Duration::from_millis(300)),
+            decisions: Decisions::new(pool, Currency::WriteHeads, Duration::from_millis(300)),
             domains,
             tenant: TenantId::generate().unwrap(),
             cluster: id(),

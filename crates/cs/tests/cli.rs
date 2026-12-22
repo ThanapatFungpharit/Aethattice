@@ -536,7 +536,7 @@ impl Drop for Process {
 }
 
 /// Two `control` processes create what a new tenant and its members need, also after one of them is
-/// killed (M2 contract §2.3, §2.8, §7.6.2, §7.6.3).
+/// killed, and the api process becomes ready (M2 contract §2.3, §2.5, §2.8, §7.6.2, §7.6.3).
 #[tokio::test]
 async fn control_processes_provision_tenants_and_members_and_replace_each_other() {
     const DOMAINS: [DomainId; 4] = [
@@ -563,10 +563,13 @@ async fn control_processes_provision_tenants_and_members_and_replace_each_other(
     );
     let mut directories = Vec::new();
     let mut configs = Vec::new();
-    for _ in 0..2 {
+    let mut api_port = 0;
+    // With `--dev` an api process is a control process too.
+    for role in ["\"control\"", "\"api\""] {
         let d = tempfile::tempdir().unwrap();
         let (port, admin) = distinct_free_ports();
-        let text = config("\"control\"", &domains, port, admin, &extra);
+        api_port = port;
+        let text = config(role, &domains, port, admin, &extra);
         configs.push(write(d.path(), &text).to_str().unwrap().to_owned());
         directories.push(d);
     }
@@ -638,6 +641,17 @@ async fn control_processes_provision_tenants_and_members_and_replace_each_other(
     drop(first);
     user("b", "member");
     provisioned(2).await;
+    // Ready only once the revocation consumer has followed the new writer's heartbeats.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let answer = http_get(api_port, "/readyz").await;
+        if let Some((200, body)) = &answer {
+            assert!(body.contains("revocation_current"), "{body}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "never ready: {answer:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     drop(second);
     t.cleanup().await;
 }

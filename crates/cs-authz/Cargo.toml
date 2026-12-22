@@ -22,6 +22,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 cs-identity.workspace = true
 cs-db = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
