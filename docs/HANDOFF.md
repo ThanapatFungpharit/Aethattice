@@ -8,7 +8,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 |---|---|
 | M0 Foundations | Gate passed. Merged to `main`. `docs/qa/M0-gate.md` |
 | M1 Identity | Gate passed 2026-11-26. Merged to `main` (5c34fea). `docs/qa/M1-gate.md` §7.5 |
-| M2 Resources and authorization | Contract frozen 2026-12-17, now rev 21 (`docs/contracts/M2-resources-authz.md`). **In progress**: slices 1 to 3 are merged into `milestone/m2-resources-authz`; slice 4 (decisions, sampling, write fence, contexts, epochs) is on `m2/authz-decisions`; slice 5 (cursors, listings, bulk moves, rebuckets, shared permission cache) is on `m2/listings`, stacked on it; slice 6 (the HTTP API with sharing, links, directory and administration) is on `m2/http-api`, stacked on that; slice 7 (the reconcilers, expiry and the sweeps) is on `m2/reconcilers`, stacked on that; the frontend, merged with slice 6, is on `m2/frontend-4`; the QA suite is being written on `m2/qa-gate`. All are local and not pushed. QA reviewed slices 4 and 5 on 2026-12-22 (M2 §15.10); slices 6 and 7 are not reviewed. See "Next step" |
+| M2 Resources and authorization | Contract frozen 2026-12-17, now rev 22 (`docs/contracts/M2-resources-authz.md`). **In progress**: slices 1 to 3 are merged into `milestone/m2-resources-authz`; slice 4 (decisions, sampling, write fence, contexts, epochs) is on `m2/authz-decisions`; slice 5 (cursors, listings, bulk moves, rebuckets, shared permission cache) is on `m2/listings`, stacked on it; slice 6 (the HTTP API with sharing, links, directory and administration) is on `m2/http-api`, stacked on that; slice 7 (the reconcilers, expiry and the sweeps) is on `m2/reconcilers`, stacked on that; slice 8 (the frontend joined with the API, and an end-to-end test of the workspace) is on `m2/slice-8`; the QA suite is on `m2/qa-gate`, stacked on that. All are local and not pushed. QA reviewed slices 4 and 5 on 2026-12-22 (M2 §15.10); slices 6 to 8 are not reviewed. See "Next step" |
 | M3 Object storage (single node) | Approved, not started |
 | M4–M9 | Planned, **not approved**. The owner must approve the scope first |
 
@@ -83,7 +83,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 
 **State (2026-12-20).** The slices and what each takes from the older local code are in `docs/design/M2-local-code-gap.md`.
 
-- Left: 8, which joins the frontend with the API; then the QA suite, the measurements of M2 §13 and the gate.
+- Left: the run of the QA suite, the measurements of M2 §13, the QA review of slices 6 to 8, and the gate. The shell has not been tried in a real browser against the server.
 - **Open owner questions:** `N10` (who owns what is created through an editor link; refused until decided) and `N11` (an erratum to spec §18.4 for the batches of a saga), both in M2 §15.
 - A migration of the class `expand` cannot loosen a constraint: the migrator refuses it. Links for accounts have their own table for that reason.
 - API routes call the resources code only through `Writes::run` or a saga with an `Authorizer` (§4.5); `Authority::System` is for the system's own work.

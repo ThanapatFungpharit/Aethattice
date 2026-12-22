@@ -650,12 +650,12 @@ async fn administrators_manage_users_groups_roles_and_policy() {
         (&json!("nia@example.com"), &json!(true))
     );
     // A read can be made to depend on the change of a user.
-    let people = |token: &str| api.call("GET", "/directory/users").by(&admin).after(token);
-    people(context(&changed)).send().await.ok(200);
+    let spaces = |token: &str| api.call("GET", "/spaces").by(&admin).after(token);
+    spaces(context(&changed)).send().await.ok(200);
     let held = api.hold_projection().await;
     let disable = change(&changed, json!({ "state": "disabled" }));
     let disabled = disable.send().await.ok(200);
-    let early = people(context(&disabled)).send().await;
+    let early = spaces(context(&disabled)).send().await;
     assert_eq!(early.problem(), "projection_behind");
     drop(held);
     assert_eq!(disabled["state"], "disabled");
