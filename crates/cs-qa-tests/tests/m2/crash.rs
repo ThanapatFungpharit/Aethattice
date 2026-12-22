@@ -26,6 +26,11 @@ fn points(trace: &[String]) -> Vec<(String, usize)> {
     all
 }
 
+/// Whether the process can die between a batch and its record (rev 22).
+fn has_batches(points: &[(String, usize)]) -> bool {
+    points.iter().any(|(point, _)| point.contains("AfterBatch"))
+}
+
 /// The last operation of this type.
 async fn operation(w: &World, tenant: TenantId, saga_type: &str) -> String {
     let sql = format!(
@@ -295,7 +300,7 @@ async fn a_bulk_move_survives_a_crash_after_every_batch() {
     assert!(w.drive_mortal(o.tenant, &saga).await);
     let points = points(&fx::lock(&trace));
     record(&format!("crash_points saga=resources.bulk_move {points:?}"));
-    assert!(points.len() >= 5, "{points:?}");
+    assert!(points.len() >= 5 && has_batches(&points), "{points:?}");
 
     let mut target = &here;
     for (point, nth) in &points {
@@ -379,7 +384,7 @@ async fn a_rebucket_survives_a_crash_after_every_step() {
     let points = points(&fx::lock(&trace));
     w.crash.clear();
     record(&format!("crash_points saga=resources.rebucket {points:?}"));
-    assert!(points.len() >= 4, "{points:?}");
+    assert!(points.len() >= 4 && has_batches(&points), "{points:?}");
 
     for (n, (point, nth)) in points.iter().enumerate() {
         let (folder, mut files) = filled(&format!("crash {n}")).await;

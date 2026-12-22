@@ -1078,6 +1078,19 @@ impl World {
         read.await.unwrap_or_else(|error| panic!("{sql}: {error}"))
     }
 
+    /// [`Self::texts`] in the resources domain, after the statement `setting` in its transaction.
+    pub async fn texts_with(&self, setting: &'static str, sql: &str) -> Vec<String> {
+        let query = sql.to_owned();
+        let read = self.pool(DomainId::Resources).transaction(move |tx| {
+            let query = sqlx::query_scalar(sqlx::AssertSqlSafe(query.clone()));
+            Box::pin(async move {
+                sqlx::query(setting).execute(tx.conn()).await?;
+                Ok(query.fetch_all(tx.conn()).await?)
+            })
+        });
+        read.await.unwrap_or_else(|error| panic!("{sql}: {error}"))
+    }
+
     /// Wait until `done`, at most `seconds`.
     pub async fn until<F, Fut>(&self, what: &str, seconds: u64, done: F)
     where
