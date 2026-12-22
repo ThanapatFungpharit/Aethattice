@@ -224,6 +224,16 @@ export function isApiError(e: unknown): e is ApiError {
   return e instanceof ApiError;
 }
 
+/** True when an `errors[]` entry of the problem has this code (the typed sub-codes of M2 §9.2). */
+export function hasErrorDetail(problem: Problem, code: string): boolean {
+  return (problem.errors ?? []).some((e) => e.code === code);
+}
+
+/** `unauthenticated` with `link_password_required`: the link needs a password, or the one given was wrong (M2 §9.2). */
+export function isLinkPasswordRequired(problem: Problem): boolean {
+  return problem.code === "unauthenticated" && hasErrorDetail(problem, "link_password_required");
+}
+
 /** `errors[].code` that marks an `unauthenticated` problem as a step-up request (contract M1 §2.3 [R2], §6.1). */
 export const STEP_UP_REQUIRED_CODE = "step_up_required";
 

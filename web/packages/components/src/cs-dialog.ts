@@ -8,6 +8,9 @@ export interface DialogCloseDetail {
   readonly reason: DialogCloseReason;
 }
 
+/** The open dialogs, the topmost last. */
+const stack: CsDialog[] = [];
+
 /**
  * Modal dialog (WAI-ARIA APG dialog pattern).
  * - role="dialog", aria-modal="true", labelled by its heading.
@@ -16,6 +19,8 @@ export interface DialogCloseDetail {
  *   focus that escapes (e.g. via pointer) is pulled back.
  * - Escape, the close button and a backdrop click request closing: a cancelable `cs-request-close`
  *   event is dispatched first; if not cancelled the dialog closes and fires `cs-close`.
+ * - A dialog opened while another one is open (a step-up over the share dialog) lies above it and alone holds the
+ *   focus until it closes.
  * - On close, focus returns to the element that had it when the dialog opened.
  */
 export class CsDialog extends LitElement {
@@ -34,11 +39,11 @@ export class CsDialog extends LitElement {
         position: fixed;
         inset: 0;
         background: var(--cs-color-backdrop);
-        z-index: 1000;
+        z-index: calc(1000 + 2 * var(--cs-dialog-level, 0));
       }
       .panel {
         position: fixed;
-        z-index: 1001;
+        z-index: calc(1001 + 2 * var(--cs-dialog-level, 0));
         top: 50%;
         left: 50%;
         transform: translate(-50%, -50%);
@@ -98,7 +103,7 @@ export class CsDialog extends LitElement {
   private returnFocus: HTMLElement | null = null;
   private readonly onDocFocusIn = (e: FocusEvent): void => {
     if (!this.open) return;
-    if (!e.composedPath().includes(this)) this.focusInitial();
+    if (stack.at(-1) === this && !e.composedPath().includes(this)) this.focusInitial();
   };
 
   constructor() {
@@ -111,14 +116,27 @@ export class CsDialog extends LitElement {
   override connectedCallback(): void {
     super.connectedCallback();
     document.addEventListener("focusin", this.onDocFocusIn);
+    if (this.open) this.enterStack();
     // Listening on the host catches keydown from both shadow content and slotted light-DOM content.
     this.addEventListener("keydown", this.onKeydown);
   }
 
   override disconnectedCallback(): void {
     document.removeEventListener("focusin", this.onDocFocusIn);
+    this.leaveStack();
     this.removeEventListener("keydown", this.onKeydown);
     super.disconnectedCallback();
+  }
+
+  private enterStack(): void {
+    this.leaveStack();
+    stack.push(this);
+    this.style.setProperty("--cs-dialog-level", String(stack.length));
+  }
+
+  private leaveStack(): void {
+    const i = stack.indexOf(this);
+    if (i >= 0) stack.splice(i, 1);
   }
 
   /** Opens the dialog. */
@@ -152,8 +170,10 @@ export class CsDialog extends LitElement {
   protected override updated(changed: PropertyValues<this>): void {
     if (!changed.has("open")) return;
     if (this.open) {
+      this.enterStack();
       this.focusInitial();
     } else if (changed.get("open") === true) {
+      this.leaveStack();
       const target = this.returnFocus;
       this.returnFocus = null;
       if (target?.isConnected) target.focus();

@@ -1519,10 +1519,20 @@ paths:
                 email: { type: string }
                 email_verified: { type: boolean }
       responses:
-        '200': { description: The user., content: { application/json: { schema: { $ref: '#/components/schemas/AdminUser' } } } }
+        '200':
+          description: The user.
+          headers:
+            Cs-Consistency-Token: { $ref: '#/components/headers/ConsistencyToken' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/AdminUser'
+                  - { type: object, properties: { consistency_token: { type: string } } }
         default: { $ref: '#/components/responses/Problem' }
       x-cs-permission: admin_write on core.tenant
       x-cs-step-up: true
+      x-cs-ctx-out: true
       x-cs-errors: [permission_denied, not_found, precondition_failed, conflict/invalid_transition]
   /admin/users/{id}/setup-link:
     parameters: [ { $ref: '#/components/parameters/ResourceId' } ]

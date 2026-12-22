@@ -53,7 +53,8 @@ pub struct UserUpdate {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Changed {
-    Account(Account),
+    /// With `(partition, sequence)` of the event of an update.
+    Account(Account, Option<(i32, i64)>),
     Group(GroupRecord),
     /// A token that is shown once, and microseconds since 1970: when a setup link expires, or from
     /// when a recovery is possible.
@@ -165,25 +166,28 @@ async fn apply(
     settings: admin::Settings,
     change: &Change,
 ) -> Result<Changed, DbError> {
-    let position =
-        |event: OutboxPosition| Changed::Membership(Some((event.partition, event.sequence)));
+    let position = |event: OutboxPosition| Some((event.partition, event.sequence));
     Ok(match change {
         Change::CreateUser(new) => {
             let user = admin::create_user_in(tx, tenant, new, Via::Api).await?;
-            Changed::Account(Account {
+            let account = Account {
                 user,
                 email: None,
                 email_verified: false,
-            })
+            };
+            Changed::Account(account, None)
         }
         Change::UpdateUser {
             user,
             version,
             update,
         } => {
-            update_user(tx, tenant, *user, *version, update).await?;
+            let event = update_user(tx, tenant, *user, *version, update).await?;
             let found = account_in(tx, tenant, *user).await?;
-            Changed::Account(found.ok_or_else(|| missing("user"))?)
+            Changed::Account(
+                found.ok_or_else(|| missing("user"))?,
+                event.and_then(position),
+            )
         }
         Change::SetupLink(user) => {
             let lifetime = settings.setup_link_lifetime_secs;
@@ -212,7 +216,7 @@ async fn apply(
             let added =
                 admin::add_member_in(tx, tenant, *group, *member, None, settings.limits, Via::Api);
             match added.await? {
-                Some(change) => position(change.event),
+                Some(change) => Changed::Membership(position(change.event)),
                 None => Changed::Membership(None),
             }
         }
@@ -228,7 +232,7 @@ async fn apply(
             .await?;
             let member = Member::from_row(*id, &kind.ok_or_else(|| missing("member"))?)?;
             let removed = admin::remove_member_in(tx, tenant, *group, member, None, Via::Api);
-            position(removed.await?.event)
+            Changed::Membership(position(removed.await?.event))
         }
     })
 }
@@ -243,7 +247,7 @@ async fn update_user(
     user: UserId,
     version: i64,
     update: &UserUpdate,
-) -> Result<(), DbError> {
+) -> Result<Option<OutboxPosition>, DbError> {
     let row: Option<(String, i64, bool, bool)> = sqlx::query_as(
         "SELECT status, version, email IS NOT NULL, EXISTS (SELECT 1 FROM opaque_registrations r \
          WHERE r.tenant_id = u.tenant_id AND r.user_id = u.user_id) \
@@ -278,6 +282,8 @@ async fn update_user(
     }
     let edits =
         update.display_name.is_some() || update.email.is_some() || update.email_verified.is_some();
+    // Every event of a user goes to one partition, so the last one stands for all.
+    let mut event = None;
     if edits || enabled.is_some() {
         let status = enabled.unwrap_or(status);
         let verified: bool = sqlx::query_scalar(
@@ -299,10 +305,11 @@ async fn update_user(
         .bind(status.as_str())
         .fetch_one(tx.conn())
         .await?;
-        admin::user_updated(tx, tenant, user, status, verified).await?;
+        event = Some(admin::user_updated(tx, tenant, user, status, verified).await?);
     }
     if update.enabled == Some(false) {
-        admin::disable_user_in(tx, tenant, user, None, Via::Api).await?;
+        let disabled = admin::disable_user_in(tx, tenant, user, None, Via::Api).await?;
+        event = disabled.event.or(event);
     }
-    Ok(())
+    Ok(event)
 }

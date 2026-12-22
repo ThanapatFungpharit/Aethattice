@@ -439,6 +439,8 @@ impl From<OpsError> for CsError {
 pub enum CrashPoint {
     /// A step / compensation / fence transaction committed; the operation record is not yet updated.
     AfterStepTx { step: String, kind: &'static str },
+    /// A batch of [`SagaDefinition::advance`] committed; the operation record is not yet updated.
+    AfterBatch { step: String },
     /// The operation record was updated.
     AfterRecordUpdate { to: SagaState },
 }
@@ -1223,6 +1225,9 @@ impl SagaExecutor {
                     let batch = def.advance(&ctx, self.pool(&steps[i].domain)?).await;
                     let applied = match batch {
                         Ok(Advance::More) => {
+                            self.crash_at(CrashPoint::AfterBatch {
+                                step: steps[i].name.to_owned(),
+                            })?;
                             // Progress: earlier failed attempts no longer count, and the other
                             // sagas come first in the next pass.
                             doc.steps[i].attempts = 0;

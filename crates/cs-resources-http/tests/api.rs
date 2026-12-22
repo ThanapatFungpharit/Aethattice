@@ -447,7 +447,13 @@ async fn a_write_through_a_link_that_is_revoked_meanwhile_is_refused() {
     let held = api.hold_projection().await;
     let id = made["link_share"]["id"].as_str().unwrap();
     let revoke = format!("{}/link-shares/{id}", path(&folder));
-    api.call("DELETE", revoke).by(&owner).send().await.ok(200);
+    let revoked = api.call("DELETE", revoke).by(&owner).send().await.ok(200);
+    // Whoever depends on the revocation is told to wait for it, not given the older answer.
+    let early = api.call("GET", path(&folder)).by(&owner);
+    let early = early.after(context(&revoked)).send().await;
+    assert_eq!(early.problem(), "projection_behind");
+    let told = early.ok(503);
+    assert_eq!(context(&told), context(&revoked));
     let write = api
         .call("PATCH", path(&folder))
         .with_token(visitor)
@@ -643,10 +649,15 @@ async fn administrators_manage_users_groups_roles_and_policy() {
         (&changed["email"], &changed["email_verified"]),
         (&json!("nia@example.com"), &json!(true))
     );
-    let disabled = change(&changed, json!({ "state": "disabled" }))
-        .send()
-        .await
-        .ok(200);
+    // A read can be made to depend on the change of a user.
+    let people = |token: &str| api.call("GET", "/directory/users").by(&admin).after(token);
+    people(context(&changed)).send().await.ok(200);
+    let held = api.hold_projection().await;
+    let disable = change(&changed, json!({ "state": "disabled" }));
+    let disabled = disable.send().await.ok(200);
+    let early = people(context(&disabled)).send().await;
+    assert_eq!(early.problem(), "projection_behind");
+    drop(held);
     assert_eq!(disabled["state"], "disabled");
     let stale = change(&changed, json!({ "display_name": "N" }))
         .send()

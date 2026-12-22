@@ -1,6 +1,6 @@
 import { problemMessageKeys, t, type Problem } from "@cs/sdk";
 import { LitElement, css, html, nothing, type TemplateResult } from "lit";
-import { LocaleController, baseStyles } from "./shared";
+import { LocaleController, baseStyles, reasonOf } from "./shared";
 
 /**
  * Renders a Problem (App. D) for end users.
@@ -9,6 +9,7 @@ import { LocaleController, baseStyles } from "./shared";
  * - The server's `detail` is shown only for client errors (4xx), where D.1 guarantees it is localized
  *   and contains nothing the caller may not see. For 5xx it is never shown: internals stay in logs.
  *   Field errors (`errors[].detail`) follow the same rule.
+ * - A typed sub-code (`errors[].code`) that has a message is explained in its own line.
  * - `request_id` is shown as a support reference with a copy button.
  * - role="alert" so the problem is announced when it appears or changes.
  * - `dismissible` adds a dismiss button that fires a cancelable `cs-dismiss` event.
@@ -114,6 +115,7 @@ export class CsErrorBanner extends LitElement {
     const keys = problemMessageKeys(p.code);
     const clientError = p.status >= 400 && p.status < 500;
     const detail = clientError && p.detail ? p.detail : undefined;
+    const reason = reasonOf(p);
     const fieldErrors = clientError ? (p.errors ?? []).filter((e) => e.detail) : [];
     // navigator.clipboard is absent in insecure contexts even though the DOM types declare it.
     const clipboard = (navigator as { clipboard?: Partial<Clipboard> }).clipboard;
@@ -126,6 +128,7 @@ export class CsErrorBanner extends LitElement {
       <div class="content">
         <p class="title" part="title">${t(keys.title)}</p>
         <p class="description" part="description">${t(keys.description)}</p>
+        ${reason !== undefined ? html`<p class="reason" part="reason">${reason}</p>` : nothing}
         ${detail ? html`<p class="detail" part="detail">${detail}</p>` : nothing}
         ${fieldErrors.length > 0
           ? html`<p>${t("error.field_errors")}</p>

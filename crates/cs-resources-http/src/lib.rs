@@ -15,6 +15,9 @@ mod wire;
 mod write;
 
 use axum::Extension;
+use axum::extract::Request;
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use cs_api::ApiState;
 use cs_api::openapi::{self, Route};
 pub use services::Services;
@@ -30,5 +33,19 @@ pub fn route_table() -> Vec<Route<ApiState>> {
 }
 
 pub fn routes(services: Arc<Services>) -> axum::Router<ApiState> {
-    openapi::router(route_table()).layer(Extension(services))
+    openapi::router(route_table())
+        .layer(Extension(services))
+        .layer(middleware::from_fn(name_awaited_state))
+}
+
+/// A request whose context the projection has not reached is told what to wait for: that context
+/// (M2 contract §3.4, §4.2). It was verified before anything could be behind it.
+async fn name_awaited_state(request: Request, next: Next) -> Response {
+    let token = request.headers().get(request::CONSISTENCY_HEADER);
+    let token = token.and_then(|token| token.to_str().ok().map(str::to_owned));
+    let mut response = next.run(request).await;
+    if let Some(token) = token {
+        cs_api::attach_consistency_token(&mut response, "projection_behind", &token);
+    }
+    response
 }

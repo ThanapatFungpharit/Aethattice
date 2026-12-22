@@ -8,7 +8,7 @@ use crate::resources::{QueryOf, id_parameter, page_size, query};
 use crate::services::Services;
 use crate::sharing::consistency_only;
 use crate::wire::{
-    AllowDeny, Items, KindOnly, Page, Permission, SubjectBody, SubjectKind, timestamp,
+    AllowDeny, Items, KindOnly, Page, Permission, SubjectBody, SubjectKind, WithContext, timestamp,
 };
 use crate::write::{Done, Outcome, json, with_token};
 use axum::extract::{Extension, Path};
@@ -127,7 +127,10 @@ pub(crate) fn routes() -> Vec<Route<ApiState>> {
                     .parameter(Parameter::IfMatch),
             )
             .json_body::<UserChange>()
-            .response(RouteResponse::json::<AdminUser>("200"))
+            .response(
+                RouteResponse::json::<WithContext<AdminUser>>("200").carries_consistency_token(),
+            )
+            .consistency_out()
             .errors(&[
                 "permission_denied",
                 "not_found",
@@ -563,13 +566,9 @@ impl Services {
         Ok(self.admin.change(tenant, by, change, idem).await?)
     }
 
-    /// The consistency token after a change of a group's members.
-    async fn after_membership(
-        &self,
-        caller: &Caller,
-        changed: &Changed,
-    ) -> Result<String, ApiError> {
-        let Changed::Membership(event) = changed else {
+    /// The consistency token after a change of a user or of a group's members.
+    async fn after_change(&self, caller: &Caller, changed: &Changed) -> Result<String, ApiError> {
+        let (Changed::Membership(event) | Changed::Account(_, event)) = changed else {
             return Err(failed(ErrorCode::Internal));
         };
         let mut vector = caller.context.clone();
@@ -600,7 +599,7 @@ fn group_id(id: Uuid) -> Result<GroupId, ApiError> {
 
 fn account(changed: &Changed) -> Result<AdminUser, ApiError> {
     match changed {
-        Changed::Account(account) => Ok(account.into()),
+        Changed::Account(account, _) => Ok(account.into()),
         _ => Err(failed(ErrorCode::Internal)),
     }
 }
@@ -763,7 +762,12 @@ async fn update_user(
         update,
     };
     let changed = services.identity_change(&caller, idem, change).await?;
-    json(StatusCode::OK, &account(&changed)?)
+    let token = services.after_change(&caller, &changed).await?;
+    let body = WithContext {
+        body: account(&changed)?,
+        consistency_token: Some(token.clone()),
+    };
+    with_token(json(StatusCode::OK, &body)?, &token)
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -893,7 +897,7 @@ async fn add_member(
     };
     let change = Change::AddMember(group_id(id)?, member);
     let changed = services.identity_change(&caller, idem, change).await?;
-    no_content(&services.after_membership(&caller, &changed).await?)
+    no_content(&services.after_change(&caller, &changed).await?)
 }
 
 async fn remove_member(
@@ -904,7 +908,7 @@ async fn remove_member(
 ) -> Result<Response, ApiError> {
     let change = Change::RemoveMember(group_id(id)?, member);
     let changed = services.identity_change(&caller, idem.absent_body()?, change);
-    let token = services.after_membership(&caller, &changed.await?).await?;
+    let token = services.after_change(&caller, &changed.await?).await?;
     services.only_token(&token)
 }
 
