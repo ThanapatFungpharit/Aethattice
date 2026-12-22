@@ -102,7 +102,7 @@ impl Caller<'_> {
             let page = page.unwrap();
             pages += 1;
             assert!(page.items.len() <= size);
-            all.extend(page.items.iter().map(|item| item.resource_id));
+            all.extend(page.items.iter().map(|item| item.resource.resource_id));
             cursor = page.next_cursor;
             if cursor.is_none() {
                 return (all, pages);
@@ -254,7 +254,11 @@ async fn pages_show_what_the_caller_may_see_and_cursors_belong_to_one_listing() 
         ..owner
     };
     let page = owner.page(folder, BY_NAME, 2, cursor).await.unwrap();
-    let ids: Vec<_> = page.items.iter().map(|item| item.resource_id).collect();
+    let ids: Vec<_> = page
+        .items
+        .iter()
+        .map(|item| item.resource.resource_id)
+        .collect();
     assert_eq!(ids, by_name[2..4]);
     assert!(page.next_cursor.unwrap().starts_with("2."));
     execute(
@@ -356,7 +360,11 @@ async fn the_trash_shows_the_callers_own_items_newest_first() {
             context: &ConsistencyVector::new(),
         };
         let page = listings.trash(request).await.unwrap();
-        let ids: Vec<ResourceId> = page.items.iter().map(|item| item.resource_id).collect();
+        let ids: Vec<ResourceId> = page
+            .items
+            .iter()
+            .map(|item| item.resource.resource_id)
+            .collect();
         (ids, page.next_cursor)
     };
     let (newest, cursor) = page(None).await;

@@ -745,6 +745,43 @@ impl SagaExecutor {
         OperationId::from_uuid(id).map_err(|e| OpsError::Encoding(e.to_string()))
     }
 
+    /// The operation that an earlier [`Self::start`] with this key recorded, if there is one.
+    pub async fn find(
+        &self,
+        tenant: TenantId,
+        saga_type: &str,
+        key: &IdempotencyKey,
+        digest: &RequestDigest,
+    ) -> Result<Option<OperationId>, OpsError> {
+        let named = Arc::new((saga_type.to_owned(), key.clone()));
+        let row: Option<(Uuid, Vec<u8>)> = self
+            .ops
+            .transaction(move |tx| {
+                let named = named.clone();
+                Box::pin(async move {
+                    Ok(sqlx::query_as(
+                        "SELECT operation_id, request_digest FROM sagas \
+                         WHERE tenant_id = $1 AND saga_type = $2 AND idempotency_key = $3",
+                    )
+                    .bind(tenant.as_uuid())
+                    .bind(&named.0)
+                    .bind(named.1.as_str())
+                    .fetch_optional(tx.conn())
+                    .await?)
+                })
+            })
+            .await?;
+        let Some((id, found)) = row else {
+            return Ok(None);
+        };
+        if found.as_slice() != digest.as_slice() {
+            let mismatch = CsError::new(ErrorCode::IdempotencyMismatch);
+            return Err(DbError::app(mismatch).into());
+        }
+        let id = OperationId::from_uuid(id).map_err(|e| OpsError::Encoding(e.to_string()))?;
+        Ok(Some(id))
+    }
+
     /// Load an operation record.
     pub async fn load(&self, tenant: TenantId, op: OperationId) -> Result<SagaRecord, OpsError> {
         let row: Option<Row> = self

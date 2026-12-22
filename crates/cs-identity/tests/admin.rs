@@ -114,6 +114,7 @@ async fn schema_follows_contract_and_appendix_e() {
         "recovery_codes",
         "recovery_requests",
         "setup_links",
+        "account_links",
         "outbox",
         "outbox_counters",
         "idempotency_records",

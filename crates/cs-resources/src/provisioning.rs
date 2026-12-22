@@ -1,5 +1,6 @@
-//! The resources every tenant and member user has: the `tenant.bootstrap` and
-//! `user.personal_space` sagas (M2 contract §7.6.2, §7.6.3).
+//! The resources every tenant and member user has, and the tenant's first administrator: the
+//! `tenant.bootstrap`, `tenant.first_admin` and `user.personal_space` sagas (M2 contract §7.6.2,
+//! §7.6.3).
 //!
 //! Each is one step, the pivot, which creates the resource unless it is already there. The control
 //! role calls these functions from the identity events and from its reconcilers, and repeats them
@@ -14,6 +15,7 @@ use crate::folder::BucketingPolicy;
 use crate::hierarchy::{self, NewResource, WriteContext};
 use crate::model::SpaceKind;
 use crate::name::ResourceName;
+use crate::sharing::{self, Subject, TenantRole};
 use crate::types;
 use cs_common::error::{Error as PlatformError, ErrorCode};
 use cs_common::id::{OperationId, PrincipalId, ResourceId, TenantId, UserId};
@@ -29,6 +31,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 pub const TENANT_BOOTSTRAP: &str = "tenant.bootstrap";
+/// Makes a user the first administrator of their tenant.
+pub const FIRST_ADMIN: &str = "tenant.first_admin";
 pub const PERSONAL_SPACE: &str = "user.personal_space";
 /// Names of system-created resources (§7.5); not taken from the identity domain.
 pub const TENANT_NAME: &str = "Tenant";
@@ -43,7 +47,7 @@ const NO_DEADLINE: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 struct Input {
     /// The ID to use if the resource has to be created.
     resource_id: ResourceId,
-    /// The owner of a personal space; `None` for the tenant resource.
+    /// The owner of a personal space, or the first administrator; `None` for the tenant resource.
     user: Option<UserId>,
 }
 
@@ -64,6 +68,88 @@ pub async fn request_personal_space(
 ) -> Result<(), ResourceError> {
     request(executor, PERSONAL_SPACE, tenant, Some(user)).await?;
     Ok(())
+}
+
+/// Record that a user completed the setup link of a first administrator; a saga driver gives them
+/// the role. Once per user: a repeated event does not give back a role that was taken since.
+pub async fn request_first_admin(
+    executor: &SagaExecutor,
+    tenant: TenantId,
+    user: UserId,
+) -> Result<(), ResourceError> {
+    request(executor, FIRST_ADMIN, tenant, Some(user)).await?;
+    Ok(())
+}
+
+/// `cs admin tenant grant-admin`: the operator makes a user an administrator (`OQ-M2-18`). The
+/// caller has checked that it is an active member. False when they are one already.
+pub async fn grant_admin(
+    pool: &DomainPool,
+    bucketing: BucketingPolicy,
+    tenant: TenantId,
+    user: UserId,
+) -> Result<bool, ResourceError> {
+    pool.transaction(move |tx| {
+        Box::pin(async move {
+            let write = system_write(tenant, bucketing);
+            let proposed = ResourceId::generate()?;
+            let (_, outbox) = make_admin(tx, &write, proposed, user).await?;
+            Ok(!outbox.is_empty())
+        })
+    })
+    .await
+    .map_err(ResourceError::from_db)
+}
+
+fn system_write(tenant: TenantId, bucketing: BucketingPolicy) -> WriteContext<'static> {
+    WriteContext {
+        tenant,
+        actor: None,
+        member: None,
+        bucketing,
+        authority: Authority::System,
+    }
+}
+
+/// Give the role on the tenant resource, which is created first if it is not there yet. Returns the
+/// tenant resource and the events.
+async fn make_admin(
+    tx: &mut DomainTx,
+    write: &WriteContext<'_>,
+    proposed: ResourceId,
+    user: UserId,
+) -> Result<(ResourceId, Vec<OutboxRef>), DbError> {
+    let (resource, mut outbox) = match find(tx, write.tenant, None).await? {
+        Some(existing) => (existing, Vec::new()),
+        None => (proposed, create(tx, write, proposed, None).await?),
+    };
+    let (role, subject) = (TenantRole::Admin, Subject::User(user.into_uuid()));
+    let given = sharing::set_tenant_role(tx, write, resource, role, subject, true).await?;
+    outbox.extend(given.outbox.iter().map(OutboxRef::from));
+    Ok((resource, outbox))
+}
+
+/// Create the tenant resource, or the personal space of `user`.
+async fn create(
+    tx: &mut DomainTx,
+    write: &WriteContext<'_>,
+    resource_id: ResourceId,
+    user: Option<UserId>,
+) -> Result<Vec<OutboxRef>, DbError> {
+    let (type_name, name, space) = match user {
+        Some(_) => (types::SPACE, PERSONAL_SPACE_NAME, Some(SpaceKind::Personal)),
+        None => (types::TENANT, TENANT_NAME, None),
+    };
+    let new = NewResource {
+        resource_id,
+        type_name: type_name.to_owned(),
+        parent_id: None,
+        name: ResourceName::parse(name).map_err(ResourceError::from)?,
+        owner: user.map(UserId::into_uuid),
+    };
+    hierarchy::reserve(tx, write, &new).await?;
+    let written = hierarchy::activate(tx, write, resource_id, space).await?;
+    Ok(written.outbox.iter().map(OutboxRef::from).collect())
 }
 
 /// Make sure the tenant has its `core.tenant` resource.
@@ -96,6 +182,7 @@ async fn request(
     user: Option<UserId>,
 ) -> Result<OperationId, ResourceError> {
     let key = match user {
+        Some(user) if saga_type == FIRST_ADMIN => format!("first-admin:{tenant}:{user}"),
         Some(user) => format!("personal-space:{tenant}:{user}"),
         None => format!("tenant-resource:{tenant}"),
     };
@@ -149,7 +236,7 @@ async fn provision(
     }
 }
 
-/// Both provisioning sagas; they differ in what they look for and create.
+/// The provisioning sagas; they differ in what they look for and write.
 #[derive(Debug, Clone)]
 pub struct ProvisioningSaga {
     saga_type: &'static str,
@@ -164,6 +251,13 @@ impl ProvisioningSaga {
         }
     }
 
+    pub fn first_admin(bucketing: BucketingPolicy) -> Self {
+        Self {
+            saga_type: FIRST_ADMIN,
+            bucketing,
+        }
+    }
+
     pub fn personal_space(bucketing: BucketingPolicy) -> Self {
         Self {
             saga_type: PERSONAL_SPACE,
@@ -173,37 +267,29 @@ impl ProvisioningSaga {
 
     async fn run(&self, ctx: &StepContext, tx: &mut DomainTx) -> Result<StepDone, DbError> {
         let input: Input = decode(&ctx.input)?;
-        if let Some(existing) = find(tx, ctx.tenant_id, input.user).await? {
-            return silent_step(tx, ctx, self.saga_type, CREATE, existing).await;
+        let write = system_write(ctx.tenant_id, self.bucketing);
+        let (resource, outbox) = match input.user {
+            Some(user) if self.saga_type == FIRST_ADMIN => {
+                make_admin(tx, &write, input.resource_id, user).await?
+            }
+            user => match find(tx, ctx.tenant_id, user).await? {
+                Some(existing) => (existing, Vec::new()),
+                None => {
+                    let events = create(tx, &write, input.resource_id, user).await?;
+                    (input.resource_id, events)
+                }
+            },
+        };
+        if outbox.is_empty() {
+            return silent_step(tx, ctx, self.saga_type, CREATE, resource).await;
         }
-        let (type_name, name, space) = match input.user {
-            Some(_) => (types::SPACE, PERSONAL_SPACE_NAME, Some(SpaceKind::Personal)),
-            None => (types::TENANT, TENANT_NAME, None),
-        };
-        let write = WriteContext {
-            tenant: ctx.tenant_id,
-            actor: None,
-            bucketing: self.bucketing,
-            authority: Authority::System,
-        };
-        let new = NewResource {
-            resource_id: input.resource_id,
-            type_name: type_name.to_owned(),
-            parent_id: None,
-            name: ResourceName::parse(name).map_err(ResourceError::from)?,
-            owner: input.user.map(UserId::into_uuid),
-        };
-        hierarchy::reserve(tx, &write, &new).await?;
-        let written = hierarchy::activate(tx, &write, input.resource_id, space).await?;
         Ok(StepDone {
-            result: input.resource_id.as_bytes().to_vec(),
-            outbox: written.outbox.iter().map(OutboxRef::from).collect(),
+            result: resource.as_bytes().to_vec(),
+            outbox,
         })
     }
 }
 
-/// The tenant resource, or the personal space of `user`. Two creations at once are stopped by the
-/// unique indexes; the loser finds the other's resource when it is repeated.
 /// The tenant's `core.tenant` resource, once it is provisioned.
 pub async fn tenant_resource(
     pool: &DomainPool,
@@ -213,6 +299,8 @@ pub async fn tenant_resource(
         .await
 }
 
+/// The tenant resource, or the personal space of `user`. Two creations at once are stopped by the
+/// unique indexes; the loser finds the other's resource when it is repeated.
 async fn find(
     tx: &mut DomainTx,
     tenant: TenantId,
@@ -291,10 +379,12 @@ impl SagaDefinition for ProvisioningSaga {
         Box::pin(async move {
             let input: Input = decode(ctx.input)?;
             let tenant = ctx.tenant_id;
+            let user = input.user.filter(|_| self.saga_type == PERSONAL_SPACE);
             let found = resources_pool(ctx.pools)?
-                .transaction(move |tx| Box::pin(find(tx, tenant, input.user)))
+                .transaction(move |tx| Box::pin(find(tx, tenant, user)))
                 .await?;
             let consistent = ctx.state != SagaState::Completed || found.is_some();
+            // The role of a first administrator may have been taken since, so it proves nothing.
             Ok(verdict(consistent, ctx.state, &found))
         })
     }

@@ -169,6 +169,7 @@ pub(crate) fn unix_micros() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decision::Capabilities;
     use crate::decision::Epochs;
     use cs_common::vector::{DomainId, VectorComponent};
 
@@ -189,6 +190,7 @@ mod tests {
             expires_at_us: None,
             visible: true,
             trashed: false,
+            capabilities: Capabilities::default(),
             vector: vector(5),
             epochs: Epochs {
                 global: 1,

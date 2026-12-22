@@ -4,8 +4,7 @@
 //! Verification accepts only EdDSA and only `kid`s of the configured KMS key name that the KMS
 //! knows. `alg: none`, HS* and every other algorithm, and `jwk` / `jku` / `x5u` / `x5c` /
 //! `crit` headers are rejected. `exp` has 0 s leeway; `iat` may be at most 60 s in the future
-//! (`[R12]`). `iss` and `aud` must match exactly (rev 6). Unknown claims are ignored (`[R9]`: `av`
-//! is reserved for M2).
+//! (`[R12]`). `iss` and `aud` must match exactly (rev 6). Unknown claims are ignored (`[R9]`).
 
 use crate::admin::{AdminError as AuthError, AdminResult as AuthResult};
 use base64::Engine as _;
@@ -50,7 +49,42 @@ pub struct AccessClaims {
     /// (rev 11) `"mfa_enrolment"` on an enrolment-only session; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scp: Option<String>,
+    /// The authorization epochs `(global, tenant)` at issuance (M2 contract §8.9). Absent without
+    /// an authz domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub av: Option<(i64, i64)>,
 }
+
+/// Claims of a link-share access token (M2 contract §5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkClaims {
+    pub iss: String,
+    pub aud: String,
+    /// `link:<share_id>`.
+    pub sub: String,
+    pub tid: String,
+    /// The member who opened a link of audience `tenant`, and the session it was opened in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<LinkMember>,
+    pub iat: i64,
+    pub exp: i64,
+    pub jti: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cnf: Option<Confirmation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkMember {
+    pub sub: String,
+    pub sid: String,
+}
+
+/// `typ` of a user's access token.
+const ACCESS_TYP: &str = "at+jwt";
+/// `typ` of a link-share access token. One is never accepted as the other.
+const LINK_TYP: &str = "cs-link+jwt";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Header {
@@ -164,13 +198,31 @@ impl AccessTokens {
     ) -> AuthResult<Result<String, KmsError>> {
         claims.iss = self.iss.clone();
         claims.aud = self.aud.clone();
+        self.sign_as(ACCESS_TYP, kid, &claims).await
+    }
+
+    /// Sign a link-share access token (`iss` / `aud` are overwritten).
+    pub async fn sign_link(&self, mut claims: LinkClaims) -> AuthResult<String> {
+        claims.iss = self.iss.clone();
+        claims.aud = self.aud.clone();
+        let kid = self.current_key().await?;
+        let signed = self.sign_as(LINK_TYP, &kid, &claims).await?;
+        signed.map_err(kms_err)
+    }
+
+    async fn sign_as(
+        &self,
+        typ: &str,
+        kid: &KeyId,
+        claims: &impl Serialize,
+    ) -> AuthResult<Result<String, KmsError>> {
         let header = Header {
             alg: "EdDSA".to_owned(),
-            typ: "at+jwt".to_owned(),
+            typ: typ.to_owned(),
             kid: kid.to_string(),
         };
         let h = serde_json::to_vec(&header).map_err(Error::internal)?;
-        let c = serde_json::to_vec(&claims).map_err(Error::internal)?;
+        let c = serde_json::to_vec(claims).map_err(Error::internal)?;
         let signing_input = format!(
             "{}.{}",
             URL_SAFE_NO_PAD.encode(h),
@@ -186,6 +238,41 @@ impl AccessTokens {
     /// Verify a token at `now` (unix seconds). Every failure is `unauthenticated`, except an
     /// unavailable KMS (`unavailable`).
     pub async fn verify(&self, token: &str, now: i64) -> AuthResult<AccessClaims> {
+        let claims: AccessClaims = self.verify_as(ACCESS_TYP, token).await?;
+        self.check_claims(&claims.iss, &claims.aud, claims.iat, claims.exp, now)?;
+        Ok(claims)
+    }
+
+    /// Like [`Self::verify`], for a link-share access token.
+    pub async fn verify_link(&self, token: &str, now: i64) -> AuthResult<LinkClaims> {
+        let claims: LinkClaims = self.verify_as(LINK_TYP, token).await?;
+        self.check_claims(&claims.iss, &claims.aud, claims.iat, claims.exp, now)?;
+        Ok(claims)
+    }
+
+    /// Whether `token` says it is a link-share access token. Nothing is verified.
+    pub fn is_link(token: &str) -> bool {
+        let header = token
+            .split('.')
+            .next()
+            .filter(|h| h.len() <= MAX_TOKEN_BYTES);
+        let header = header.and_then(|h| URL_SAFE_NO_PAD.decode(h).ok());
+        let header = header.and_then(|h| serde_json::from_slice::<Header>(&h).ok());
+        header.is_some_and(|header| header.typ == LINK_TYP)
+    }
+
+    fn check_claims(&self, iss: &str, aud: &str, iat: i64, exp: i64, now: i64) -> AuthResult<()> {
+        if iss != self.iss || aud != self.aud || now >= exp || iat > now + MAX_IAT_SKEW_SECS {
+            return Err(unauthenticated());
+        }
+        Ok(())
+    }
+
+    async fn verify_as<T: serde::de::DeserializeOwned>(
+        &self,
+        typ: &str,
+        token: &str,
+    ) -> AuthResult<T> {
         if token.len() > MAX_TOKEN_BYTES {
             return Err(unauthenticated());
         }
@@ -206,7 +293,7 @@ impl AccessTokens {
             return Err(unauthenticated());
         }
         let header: Header = serde_json::from_slice(&h).map_err(|_| unauthenticated())?;
-        if header.alg != "EdDSA" || header.typ != "at+jwt" {
+        if header.alg != "EdDSA" || header.typ != typ {
             return Err(unauthenticated());
         }
         let kid: KeyId = header.kid.parse().map_err(|_| unauthenticated())?;
@@ -227,15 +314,7 @@ impl AccessTokens {
         vk.verify_strict(signing_input.as_bytes(), &sig)
             .map_err(|_| unauthenticated())?;
         let c = URL_SAFE_NO_PAD.decode(c64).map_err(|_| unauthenticated())?;
-        let claims: AccessClaims = serde_json::from_slice(&c).map_err(|_| unauthenticated())?;
-        if claims.iss != self.iss
-            || claims.aud != self.aud
-            || now >= claims.exp
-            || claims.iat > now + MAX_IAT_SKEW_SECS
-        {
-            return Err(unauthenticated());
-        }
-        Ok(claims)
+        serde_json::from_slice(&c).map_err(|_| unauthenticated())
     }
 
     /// JWKS document: the current key and the previous version, if any (contract §3).

@@ -112,6 +112,7 @@ impl Env {
         let ctx = WriteContext {
             tenant: self.tenant,
             actor: Some(self.actor),
+            member: None,
             bucketing: self.bucketing,
             authority: Authority::System,
         };

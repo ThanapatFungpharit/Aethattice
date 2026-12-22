@@ -8,8 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// Observations kept while something is behind. The oldest one decides; the newest is kept so that
-/// the end of the delay is seen.
+/// Observations kept while something is behind. The oldest one decides.
 const MAX_TRAIL: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,7 +63,14 @@ impl<H: PartialEq> Trail<H> {
             return;
         }
         if self.0.len() == MAX_TRAIL {
-            self.0.pop_back();
+            // Of two neighbours, the later heads get the earlier time: they may count as late too
+            // early, never too late.
+            let mut kept = VecDeque::with_capacity(MAX_TRAIL);
+            while let Some((earlier, heads)) = self.0.pop_front() {
+                let later = self.0.pop_front().map(|(_, heads)| heads);
+                kept.push_back((earlier, later.unwrap_or(heads)));
+            }
+            self.0 = kept;
         }
         self.0.push_back((at, heads));
     }
@@ -128,6 +134,11 @@ impl Feed {
             good_heartbeats: 0,
             lapses: 0,
         }
+    }
+
+    pub fn heartbeat_age(&self, now: Instant) -> Option<Duration> {
+        let seen = self.seen.as_ref()?;
+        Some(now.saturating_duration_since(seen.at))
     }
 
     pub fn stale(&self, now: Instant) -> Option<StaleReason> {
@@ -407,6 +418,22 @@ mod tests {
     }
 
     /// Generation 1; the tick equals the sequence.
+    #[test]
+    fn a_long_delay_is_dated_from_its_beginning_however_many_heads_follow() {
+        let start = Instant::now();
+        let mut trail = Trail::new();
+        for head in 0..1_000u64 {
+            trail.observe(start + ms(100 * head), head);
+        }
+        // Everything up to head 500 is applied: what is left was first seen at 50.1 s.
+        trail.settle(|head| *head <= 500);
+        let first_seen = start + ms(50_100);
+        assert!(trail.older_than(ms(30_000), first_seen + ms(30_001)));
+        // The age may be overstated by the space between two kept observations.
+        assert!(!trail.older_than(ms(30_000), first_seen + ms(30_000 - 6_400)));
+        assert!(trail.0.len() <= MAX_TRAIL);
+    }
+
     fn beat(sequence: i64, head: i64) -> Heartbeat {
         let mut heads = vec![0; FEED_PARTITIONS];
         heads[3] = head;

@@ -206,7 +206,11 @@ impl Shared {
     /// for one that does (§9.1).
     pub(crate) async fn read(&self, scope: Scope, target: Uuid) -> Found {
         let chain = scope.chain(target);
-        let keys = match self.get(vec![chain.clone()]).await.remove(&chain) {
+        let known = self.get(vec![chain.clone()]).await.remove(&chain);
+        // Also when nothing exists: then that is kept, and later requests ask Valkey as rarely as
+        // for a hidden resource.
+        let absent = known.is_none();
+        let keys = match known {
             Some(chain) => {
                 let acls = chain.resources.iter().map(|one| scope.acl(*one));
                 let closures = chain.groups.iter().map(|one| scope.closure(*one));
@@ -217,7 +221,7 @@ impl Shared {
         Found {
             scope,
             items: self.get(keys).await,
-            absent: AtomicBool::new(false),
+            absent: AtomicBool::new(absent),
         }
     }
 

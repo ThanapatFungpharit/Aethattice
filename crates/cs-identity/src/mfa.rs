@@ -183,7 +183,7 @@ impl AuthService {
             .await?
             .ok_or_else(unauthenticated)?;
         let (policy, source, ua) = (
-            self.policy,
+            self.issuing_policy(tenant).await,
             source.to_owned(),
             user_agent.map(str::to_owned),
         );

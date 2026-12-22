@@ -49,6 +49,7 @@ async fn setup() -> Option<(TestDomains, Tree)> {
         ctx: WriteContext {
             tenant: TenantId::generate().unwrap(),
             actor: Some(id().into_uuid()),
+            member: None,
             bucketing: BucketingPolicy::from_policy(&Policy::default()),
             authority: Authority::System,
         },

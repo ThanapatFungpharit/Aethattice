@@ -78,7 +78,12 @@ struct Handle {
     handle_id: Uuid,
 }
 
-fn refused(code: &str, detail: &str) -> Box<Error> {
+fn count_rejection(reason: &'static str) {
+    metrics::counter!("cs_authz_context_rejections_total", "reason" => reason).increment(1);
+}
+
+fn refused(code: &'static str, detail: &str) -> Box<Error> {
+    count_rejection(code);
     let error = Error::new(ErrorCode::InvalidRequest).with_field_error(FieldError {
         pointer: String::new(),
         code: code.to_owned(),
@@ -96,6 +101,7 @@ fn invalid() -> Box<Error> {
 
 /// As for a missing resource, so that nothing about another tenant shows (§3.3).
 fn not_found() -> Box<Error> {
+    count_rejection("other_caller");
     Box::new(Error::new(ErrorCode::NotFound))
 }
 

@@ -79,9 +79,10 @@ pub async fn plan(
     event: &Event,
 ) -> Result<Plan, AuthzError> {
     match event {
-        Event::NoEffect | Event::TenantCreated | Event::BucketingCandidate { .. } => {
-            Ok(Plan::default())
-        }
+        Event::NoEffect
+        | Event::TenantCreated
+        | Event::SetupCompleted(_)
+        | Event::BucketingCandidate { .. } => Ok(Plan::default()),
         Event::Resource(after) => plan_resource(tx, position, after).await,
         Event::UserCreated(created) => {
             let id = created.user_id.into_uuid();
@@ -574,11 +575,25 @@ async fn write_resource(
             .await?;
         return Ok(());
     }
+    for tuple in &after.tuples_removed {
+        sqlx::query(
+            "DELETE FROM proj_tuples WHERE tenant_id = $1 AND resource_id = $2 AND relation = $3 \
+             AND subject_kind = $4 AND subject_id = $5 AND subject_relation = $6",
+        )
+        .bind(position.tenant)
+        .bind(after.resource_id)
+        .bind(&tuple.relation)
+        .bind(&tuple.subject_kind)
+        .bind(tuple.subject_id)
+        .bind(&tuple.subject_relation)
+        .execute(tx.conn())
+        .await?;
+    }
     for tuple in &after.tuples_added {
         sqlx::query(
             "INSERT INTO proj_tuples (tenant_id, resource_id, relation, subject_kind, subject_id, \
-             subject_relation, expires_at) VALUES ($1, $2, $3, $4, $5, $6, \
-             timestamptz 'epoch' + $7 * interval '1 microsecond') \
+             subject_relation, expires_at, on_space) VALUES ($1, $2, $3, $4, $5, $6, \
+             timestamptz 'epoch' + $7 * interval '1 microsecond', $8) \
              ON CONFLICT (tenant_id, resource_id, relation, subject_kind, subject_id, subject_relation) \
              DO UPDATE SET expires_at = EXCLUDED.expires_at",
         )
@@ -589,6 +604,7 @@ async fn write_resource(
         .bind(tuple.subject_id)
         .bind(&tuple.subject_relation)
         .bind(tuple.expires_at_us)
+        .bind(after.type_name == "core.space")
         .execute(tx.conn())
         .await?;
     }

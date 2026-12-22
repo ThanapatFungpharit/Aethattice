@@ -23,7 +23,7 @@ use cs_db::idempotency::RequestDigest;
 use cs_db::{DbError, DomainPool, DomainTx};
 use cs_ops::saga::{
     MAX_DOC_BYTES, OpsError, OutboxRef, Prepared, ReconcileContext, ReconcileVerdict,
-    SagaDefinition, SagaExecutor, SagaState, StartSaga, StepContext, StepDef, StepDone,
+    SagaDefinition, SagaExecutor, SagaRecord, SagaState, StartSaga, StepContext, StepDef, StepDone,
 };
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -151,6 +151,12 @@ pub async fn create(
         .load(tenant, operation_id)
         .await
         .map_err(from_ops)?;
+    outcome(record)
+}
+
+/// What an operation record of [`SAGA_TYPE`] says about the creation.
+pub fn outcome(record: SagaRecord) -> Result<Creation, ResourceError> {
+    let operation_id = record.operation_id;
     match record.state {
         SagaState::Completed => {
             let pivot = record
@@ -219,6 +225,7 @@ impl CreationSaga {
         let write = WriteContext {
             tenant: ctx.tenant_id,
             actor: Some(actor),
+            member: None,
             bucketing: self.bucketing,
             authority: Authority::Decided(fence_of(ctx)?),
         };

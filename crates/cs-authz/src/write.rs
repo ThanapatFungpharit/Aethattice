@@ -79,6 +79,7 @@ impl Writes {
         let deadline = Instant::now() + self.deadline;
         let heads = heads(&self.identity, tenant).await?;
         let context = merge(context, &heads)?;
+        let started = Instant::now();
         let mut rows = Vec::new();
         for need in needs {
             let decision = self
@@ -92,7 +93,30 @@ impl Writes {
             }
             rows.extend(versions(decision)?);
         }
+        metrics::histogram!("cs_authz_write_decision_seconds")
+            .record(started.elapsed().as_secs_f64());
         Ok(Fence::new(rows, deadline))
+    }
+
+    /// Decide on a write to another domain than resources. It must commit before the returned
+    /// moment (§4.5); the rows the decision depends on are not locked by it, so the decision is at
+    /// or after everything committed so far in both source domains.
+    pub async fn authorize_elsewhere(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        need: Need,
+        context: &ConsistencyVector,
+    ) -> Result<Instant, Box<Error>> {
+        let deadline = Instant::now() + self.deadline;
+        let context = merge(context, &self.resources_head(tenant).await?)?;
+        self.authorize(tenant, principal, &[need], &context).await?;
+        Ok(deadline)
+    }
+
+    /// Everything committed in the resources domain so far.
+    pub async fn resources_head(&self, tenant: TenantId) -> Result<ConsistencyVector, Box<Error>> {
+        heads(&self.resources, tenant).await
     }
 
     /// Run `write` in one resources transaction that commits only on a current decision. `write`
@@ -148,19 +172,24 @@ impl Authorizer for Writes {
         Box::pin(async move {
             let tenant = request.tenant;
             let mut needs = Vec::with_capacity(request.needs.len());
+            let mut all = request.again;
             for (resource, permission) in request.needs {
                 let resource = match resource {
                     Some(resource) => resource,
-                    // Not there yet right after the tenant was created.
-                    None => provisioning::tenant_resource(&self.resources.pool, tenant)
-                        .await
-                        .map_err(|error| Box::new(error.into()))?
-                        .ok_or_else(projection_behind)?,
+                    // Right after the tenant was created it is not there yet, or not projected yet,
+                    // which must not count as a refusal.
+                    None => {
+                        all = true;
+                        provisioning::tenant_resource(&self.resources.pool, tenant)
+                            .await
+                            .map_err(|error| Box::new(error.into()))?
+                            .ok_or_else(projection_behind)?
+                    }
                 };
                 needs.push(Need::new(resource, permission));
             }
             let mut context = request.context;
-            if request.again {
+            if all {
                 context = merge(&context, &heads(&self.resources, tenant).await?)?;
             }
             let user = Principal::User {

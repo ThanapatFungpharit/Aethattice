@@ -15,6 +15,7 @@ use cs_db::{DbError, DomainPool, DomainTx};
 use cs_kms::Kms;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// Feed partitions P (contract §11, a fixed format constant).
@@ -66,6 +67,14 @@ pub struct Source {
     pub partition: i32,
     pub position: i64,
     pub event_id: Uuid,
+}
+
+/// How long ago the event with this ID was written, for metrics only: the clocks may differ.
+pub(crate) fn seconds_since(event_id: Uuid) -> Option<f64> {
+    let (seconds, nanos) = event_id.get_timestamp()?.to_unix();
+    let written = UNIX_EPOCH + Duration::new(seconds, nanos);
+    let age = SystemTime::now().duration_since(written);
+    Some(age.unwrap_or_default().as_secs_f64())
 }
 
 /// Payload of `revocation-record/v1`.

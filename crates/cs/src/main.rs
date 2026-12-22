@@ -14,6 +14,7 @@
 //!   runs each action as one identity-domain transaction that writes an outbox event.
 
 mod control;
+mod resources;
 mod revocation;
 
 use clap::{Parser, Subcommand};
@@ -23,7 +24,7 @@ use cs_common::id::{GroupId, TenantId, UserId};
 use cs_common::vector::DomainId;
 use cs_db::migrate::{MigrationSet, Migrator, common_migrations};
 use cs_db::{DomainPool, RetryPolicy};
-use cs_identity::admin::{AdminError, IdentityAdmin, Member, NewUser, UserKind};
+use cs_identity::admin::{AdminError, IdentityAdmin, Member, NewUser, UserKind, UserStatus};
 use cs_kms::LocalSoftwareKms;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -123,6 +124,14 @@ enum TenantCmd {
     Create {
         #[arg(long)]
         name: String,
+    },
+    /// Make an active member an administrator of the tenant, for tenants that have none (M2
+    /// contract §7.6.2). Needs `[domains.resources]` as well.
+    GrantAdmin {
+        #[arg(long)]
+        tenant: TenantId,
+        #[arg(long)]
+        user: UserId,
     },
 }
 
@@ -333,6 +342,7 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
     let kms = open_kms(&cfg)?.map(Arc::new);
     let mut barriers: Vec<Arc<dyn ReadinessBarrier>> = Vec::new();
     let mut identity_pool = None;
+    let mut current = None;
     let pools = pools(&cfg)?;
     let (tx, rx) = tokio::sync::watch::channel(false);
     let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
@@ -350,6 +360,7 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
     if roles.contains(&Role::Api) {
         let kms = kms.clone().map(|kms| kms as Arc<dyn cs_kms::Kms>);
         if let Some(consumer) = revocation::consumer(&cfg, &pools, kms)? {
+            current = Some(consumer.clone());
             barriers.push(Arc::new(revocation::RevocationCurrent(consumer.clone())));
             let stopped = stopped(rx.clone());
             tasks.push(tokio::spawn(async move {
@@ -361,6 +372,10 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
             }));
         }
     }
+    let by_domain: std::collections::BTreeMap<DomainId, DomainPool> = pools
+        .iter()
+        .map(|pool| (pool.domain().clone(), pool.clone()))
+        .collect();
     for pool in pools {
         if pool.domain() == &DomainId::Identity {
             identity_pool = Some(pool.clone());
@@ -385,6 +400,7 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
     let api_document = cs_api::openapi::api_document(
         cs_identity::http::route_table()
             .iter()
+            .chain(&cs_resources_http::route_table())
             .map(cs_api::openapi::Route::operation),
     );
     // Identity routes (M1 contract §2, §3) need the identity domain and a KMS.
@@ -393,7 +409,7 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
         (Some(pool), Some(kms)) => {
             let auth = cs_identity::auth::AuthService::new(
                 pool,
-                kms,
+                kms.clone(),
                 &api.deployment_domain,
                 cs_identity::session::SessionPolicy::from_policy(&cfg.policy),
             );
@@ -427,7 +443,29 @@ async fn serve(path: &Path, dev: bool) -> Result<(), String> {
             )
             .map_err(|e| format!("cs: invalid [notifier]: {}", admin_error(&e)))?;
             let auth = auth.with_notifier(notifier);
-            routes = routes.merge(cs_identity::http::routes(Arc::new(auth)));
+            let decisions = match current {
+                Some(consumer) => {
+                    let decisions =
+                        resources::decisions(&cfg, &by_domain, consumer.clone(), kms.clone())?;
+                    Some((decisions, consumer))
+                }
+                None => None,
+            };
+            let auth = match &decisions {
+                Some((decisions, consumer)) => auth.with_epochs(Arc::new(resources::TokenEpochs {
+                    decisions: decisions.clone(),
+                    consumer: consumer.clone(),
+                })),
+                None => auth,
+            };
+            let auth = Arc::new(auth);
+            if let Some((decisions, _)) = decisions {
+                let domain = &api.deployment_domain;
+                let services =
+                    resources::services(&cfg, domain, &by_domain, decisions, auth.clone(), kms)?;
+                routes = routes.merge(cs_resources_http::routes(Arc::new(services)));
+            }
+            routes = routes.merge(cs_identity::http::routes(auth));
         }
         _ => tracing::warn!(
             "identity routes disabled: they need [domains.identity] and a [kms] section"
@@ -543,9 +581,65 @@ async fn admin(path: &Path, action: AdminCmd) -> Result<(), String> {
         RetryPolicy::from_policy(&cfg.policy),
     )
     .map_err(|e| format!("cs admin: {e}"))?;
-    let res = admin_run(&pool, &cfg.policy, action).await;
+    let res = match action {
+        AdminCmd::Tenant(TenantCmd::GrantAdmin { tenant, user }) => {
+            grant_admin(&pool, &cfg, tenant, user).await
+        }
+        action => admin_run(&pool, &cfg.policy, action).await,
+    };
     pool.close().await;
     res
+}
+
+async fn grant_admin(
+    identity: &DomainPool,
+    cfg: &Config,
+    tenant: TenantId,
+    user: UserId,
+) -> Result<(), String> {
+    let domain = DomainId::Resources;
+    let connection = cfg.domains.get(&domain);
+    let connection = connection.ok_or("cs admin: no [domains.resources] configured")?;
+    let retry = RetryPolicy::from_policy(&cfg.policy);
+    let resources = DomainPool::connect_lazy(domain.clone(), connection, retry)
+        .map_err(|e| format!("cs admin: {e}"))?;
+    let granted = async {
+        require_current(identity).await?;
+        require_current(&resources).await?;
+        let admin = IdentityAdmin::with_policy(identity.clone(), &cfg.policy)
+            .map_err(|e| admin_error(&e))?;
+        let found = admin
+            .user(tenant, user)
+            .await
+            .map_err(|e| admin_error(&e))?;
+        let found = found.ok_or("cs admin: not_found: user not found")?;
+        if found.kind != UserKind::Member || found.status != UserStatus::Active {
+            return Err("cs admin: only an active member can be an administrator".to_owned());
+        }
+        let bucketing = cs_resources::folder::BucketingPolicy::from_policy(&cfg.policy);
+        let grant = cs_resources::provisioning::grant_admin(&resources, bucketing, tenant, user);
+        grant.await.map_err(|e| format!("cs admin: {e}"))
+    };
+    let granted = granted.await;
+    resources.close().await;
+    println!("user_id={user} admin=true changed={}", granted?);
+    Ok(())
+}
+
+/// Refuse to write into a schema this binary does not match (J.4 step 3 runs first).
+async fn require_current(pool: &DomainPool) -> Result<(), String> {
+    let domain = pool.domain();
+    let set = migration_set(domain)?;
+    let status = Migrator::status(pool, &set)
+        .await
+        .map_err(|e| format!("cs admin: {domain} domain: {e}"))?;
+    if !status.is_current() {
+        return Err(format!(
+            "cs admin: {domain} domain migrations pending {:?}; run `cs migrate --config <file>` first",
+            status.pending
+        ));
+    }
+    Ok(())
 }
 
 async fn admin_run(
@@ -553,23 +647,16 @@ async fn admin_run(
     policy: &cs_common::config::Policy,
     action: AdminCmd,
 ) -> Result<(), String> {
-    // Refuse to write into a schema this binary does not match (J.4 step 3 runs first).
-    let set = migration_set(&DomainId::Identity)?;
-    let status = Migrator::status(pool, &set)
-        .await
-        .map_err(|e| format!("cs admin: identity domain: {e}"))?;
-    if !status.is_current() {
-        return Err(format!(
-            "cs admin: identity domain migrations pending {:?}; run `cs migrate --config <file>` first",
-            status.pending
-        ));
-    }
+    require_current(pool).await?;
     let a = IdentityAdmin::with_policy(pool.clone(), policy).map_err(|e| admin_error(&e))?;
     let err = |e: AdminError| admin_error(&e);
     match action {
         AdminCmd::Tenant(TenantCmd::Create { name }) => {
             let t = a.create_tenant(&name).await.map_err(err)?;
             println!("tenant_id={}", t.tenant_id);
+        }
+        AdminCmd::Tenant(TenantCmd::GrantAdmin { .. }) => {
+            return Err("cs admin: grant-admin runs on two domains".to_owned());
         }
         AdminCmd::User(UserCmd::SetEmail {
             tenant,

@@ -867,6 +867,7 @@ dependencies = [
  "cs-kms",
  "cs-ops",
  "cs-resources",
+ "cs-resources-http",
  "futures",
  "serde_json",
  "sqlx",
@@ -914,6 +915,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "chacha20poly1305",
  "cs-common",
  "cs-crypto",
  "cs-db",
@@ -1155,6 +1157,39 @@ dependencies = [
  "unicase",
  "unicode-normalization",
  "uuid",
+]
+
+[[package]]
+name = "cs-resources-http"
+version = "0.0.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64 0.22.1",
+ "blake3",
+ "cs-api",
+ "cs-authz",
+ "cs-common",
+ "cs-crypto",
+ "cs-db",
+ "cs-identity",
+ "cs-kms",
+ "cs-ops",
+ "cs-resources",
+ "futures",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "time",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-normalization",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

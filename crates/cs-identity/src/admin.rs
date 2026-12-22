@@ -25,7 +25,7 @@ use cs_common::secret::Secret;
 use cs_common::vector::DomainId;
 use cs_db::outbox::{NewEvent, Outbox, OutboxPosition};
 use cs_db::{DbError, DomainPool, DomainTx};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
@@ -34,8 +34,49 @@ pub const GROUP_COMPLEXITY_LIMIT: &str = "group_complexity_limit";
 /// `errors[].code` for a membership change that would create a cycle (contract §6.1 rev 4).
 pub const GROUP_CYCLE: &str = "group_cycle";
 
-/// Marker recorded in outbox payloads for actions taken through the CLI.
-const VIA_CLI: &str = "cs-admin";
+/// What an administrative action came through, as its event records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// `cs admin`.
+    Cli,
+    /// The admin API (M2 contract §8.6).
+    Api,
+}
+
+impl Via {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Via::Cli => "cs-admin",
+            Via::Api => "admin-api",
+        }
+    }
+}
+
+/// What completing a setup link does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// Sets up the account and makes its user the first administrator (M2 contract §7.6.2).
+    FirstAdmin,
+    /// Sets up the account.
+    Account,
+}
+
+impl Purpose {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Purpose::FirstAdmin => "first_admin",
+            Purpose::Account => "account",
+        }
+    }
+}
+
+/// What the transactions of [`IdentityAdmin`] need of the policy.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Settings {
+    pub limits: GroupLimits,
+    pub setup_link_lifetime_secs: i64,
+    pub recovery_wait_secs: i64,
+}
 
 /// Group expansion limits (§6.4). The values are the policies `group_max_depth` and
 /// `group_max_closure` (erratum C13, contract §1 rev 4), range-checked by `check-config`.
@@ -78,7 +119,7 @@ impl TenantState {
         }
     }
 
-    fn parse(s: &str) -> Result<Self, DbError> {
+    pub(crate) fn parse(s: &str) -> Result<Self, DbError> {
         match s {
             "active" => Ok(TenantState::Active),
             "suspended" => Ok(TenantState::Suspended),
@@ -89,7 +130,8 @@ impl TenantState {
 }
 
 /// User status (contract §1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UserStatus {
     Invited,
     Active,
@@ -105,7 +147,7 @@ impl UserStatus {
         }
     }
 
-    fn parse(s: &str) -> Result<Self, DbError> {
+    pub(crate) fn parse(s: &str) -> Result<Self, DbError> {
         match s {
             "invited" => Ok(UserStatus::Invited),
             "active" => Ok(UserStatus::Active),
@@ -116,7 +158,8 @@ impl UserStatus {
 }
 
 /// User kind (§5.1: members of the home tenant, or invited guests).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UserKind {
     Member,
     Guest,
@@ -130,7 +173,7 @@ impl UserKind {
         }
     }
 
-    fn parse(s: &str) -> Result<Self, DbError> {
+    pub(crate) fn parse(s: &str) -> Result<Self, DbError> {
         match s {
             "member" => Ok(UserKind::Member),
             "guest" => Ok(UserKind::Guest),
@@ -161,7 +204,7 @@ impl Member {
         }
     }
 
-    fn from_row(id: Uuid, kind: &str) -> Result<Self, DbError> {
+    pub(crate) fn from_row(id: Uuid, kind: &str) -> Result<Self, DbError> {
         let bad = |e: cs_common::id::IdError| DbError::Invalid(format!("stored member id: {e}"));
         match kind {
             "user" => Ok(Member::User(UserId::from_uuid(id).map_err(bad)?)),
@@ -179,7 +222,7 @@ pub struct TenantRecord {
     pub version: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRecord {
     pub tenant_id: TenantId,
     pub user_id: UserId,
@@ -204,7 +247,7 @@ pub struct UserDisabled {
     pub revoked_sessions: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupRecord {
     pub tenant_id: TenantId,
     pub group_id: GroupId,
@@ -231,6 +274,8 @@ pub struct IssuedSetupLink {
     pub user_id: UserId,
     /// Database rendering of `expires_at`.
     pub expires_at: String,
+    /// The same in microseconds since 1970.
+    pub expires_at_us: i64,
     /// Active links of the same user that this issuance revoked.
     pub revoked_previous: u64,
 }
@@ -241,6 +286,48 @@ pub struct NewUser {
     pub login: String,
     pub kind: UserKind,
     pub display_name: Option<String>,
+}
+
+impl NewUser {
+    /// With the login normalized, or what is wrong with it.
+    pub fn checked(mut self) -> AdminResult<Self> {
+        self.login =
+            normalize_login(&self.login).map_err(|e| invalid_field("/login", &e.to_string()))?;
+        if let Some(name) = &self.display_name {
+            valid_name("display_name", name)?;
+        }
+        Ok(self)
+    }
+}
+
+/// An email address without the spaces around it.
+pub fn checked_email(email: &str) -> AdminResult<String> {
+    let email = email.trim();
+    if email.len() < 3 || email.len() > 254 || !email.contains('@') {
+        let detail = "email must be an address of 3-254 bytes";
+        return Err(invalid_field("/email", detail).into());
+    }
+    Ok(email.to_owned())
+}
+
+pub(crate) fn invalid_field(pointer: &str, detail: &str) -> Error {
+    Error::new(ErrorCode::InvalidRequest)
+        .with_detail(detail)
+        .with_field_error(FieldError {
+            pointer: pointer.to_owned(),
+            code: "invalid".to_owned(),
+            detail: detail.to_owned(),
+        })
+}
+
+pub(crate) fn invalid_transition(detail: &str) -> Error {
+    Error::new(ErrorCode::Conflict)
+        .with_detail(detail)
+        .with_field_error(FieldError {
+            pointer: "/state".to_owned(),
+            code: "invalid_transition".to_owned(),
+            detail: detail.to_owned(),
+        })
 }
 
 // ----- outbox payloads (deterministic CBOR; no secrets) -----
@@ -339,7 +426,7 @@ fn is_unique_violation(e: &DbError) -> bool {
 
 /// Validate a display name (tenant, group or user display name): 1–200 characters, no control
 /// characters, no leading or trailing whitespace.
-fn valid_name(field: &str, s: &str) -> AdminResult<()> {
+pub fn valid_name(field: &str, s: &str) -> AdminResult<()> {
     let n = s.chars().count();
     if n == 0 || n > 200 || s.chars().any(char::is_control) || s.trim() != s {
         return Err(Error::new(ErrorCode::InvalidRequest)
@@ -647,6 +734,18 @@ impl IdentityAdmin {
         self
     }
 
+    pub(crate) fn pool(&self) -> &DomainPool {
+        &self.pool
+    }
+
+    pub(crate) fn settings(&self) -> Settings {
+        Settings {
+            limits: self.limits,
+            setup_link_lifetime_secs: self.setup_link_lifetime_secs,
+            recovery_wait_secs: self.recovery_wait_secs,
+        }
+    }
+
     pub fn group_limits(&self) -> GroupLimits {
         self.limits
     }
@@ -683,7 +782,7 @@ impl IdentityAdmin {
                                 tenant_id,
                                 state: TenantState::Active.as_str(),
                                 version: 1,
-                                via: VIA_CLI,
+                                via: Via::Cli.as_str(),
                             },
                         },
                     )
@@ -703,77 +802,13 @@ impl IdentityAdmin {
     /// Create a user in status `invited` (credentials come from a setup link or invitation).
     /// The login is normalized and unique per tenant (`conflict` otherwise). Outbox:
     /// `identity.user.created`.
-    pub async fn create_user(&self, tenant: TenantId, u: NewUser) -> AdminResult<UserRecord> {
-        let login = normalize_login(&u.login).map_err(|e| {
-            Error::new(ErrorCode::InvalidRequest)
-                .with_detail(e.to_string())
-                .with_field_error(FieldError {
-                    pointer: "/login".to_owned(),
-                    code: "invalid".to_owned(),
-                    detail: e.to_string(),
-                })
-        })?;
-        if let Some(d) = &u.display_name {
-            valid_name("display_name", d)?;
-        }
-        let (kind, display_name) = (u.kind, u.display_name);
+    pub async fn create_user(&self, tenant: TenantId, new: NewUser) -> AdminResult<UserRecord> {
+        let new = new.checked()?;
         let rec = self
             .pool
             .transaction(move |tx| {
-                let (login, display_name) = (login.clone(), display_name.clone());
-                Box::pin(async move {
-                    require_active_tenant(tx, tenant).await?;
-                    let user_id = UserId::generate()?;
-                    let r = sqlx::query(
-                        "INSERT INTO users (tenant_id, user_id, login, status, kind, display_name, version) \
-                         VALUES ($1, $2, $3, 'invited', $4, $5, 1)",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(user_id.as_uuid())
-                    .bind(&login)
-                    .bind(kind.as_str())
-                    .bind(display_name.as_deref())
-                    .execute(tx.conn())
-                    .await
-                    .map_err(DbError::from);
-                    match r {
-                        Err(e) if is_unique_violation(&e) => {
-                            return Err(app(
-                                ErrorCode::Conflict,
-                                "a user with this login already exists in the tenant",
-                            ));
-                        }
-                        Err(e) => return Err(e),
-                        Ok(_) => {}
-                    }
-                    Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: "identity.user.created",
-                            event_version: 1,
-                            partition_key: user_id.into_uuid(),
-                            payload: &UserCreated {
-                                tenant_id: tenant,
-                                user_id,
-                                kind: kind.as_str(),
-                                status: UserStatus::Invited.as_str(),
-                                version: 1,
-                                via: VIA_CLI,
-                            },
-                        },
-                    )
-                    .await?;
-                    Ok(UserRecord {
-                        tenant_id: tenant,
-                        user_id,
-                        login,
-                        status: UserStatus::Invited,
-                        kind,
-                        display_name,
-                        version: 1,
-                    })
-                })
+                let new = new.clone();
+                Box::pin(async move { create_user_in(tx, tenant, &new, Via::Cli).await })
             })
             .await?;
         Ok(rec)
@@ -787,40 +822,7 @@ impl IdentityAdmin {
             .pool
             .transaction(move |tx| {
                 let name = name.clone();
-                Box::pin(async move {
-                    require_active_tenant(tx, tenant).await?;
-                    let group_id = GroupId::generate()?;
-                    sqlx::query(
-                        "INSERT INTO groups (tenant_id, group_id, name, membership_version) VALUES ($1, $2, $3, 1)",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(group_id.as_uuid())
-                    .bind(&name)
-                    .execute(tx.conn())
-                    .await?;
-                    Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: "identity.group.created",
-                            event_version: 1,
-                            partition_key: group_id.into_uuid(),
-                            payload: &GroupCreated {
-                                tenant_id: tenant,
-                                group_id,
-                                membership_version: 1,
-                                via: VIA_CLI,
-                            },
-                        },
-                    )
-                    .await?;
-                    Ok(GroupRecord {
-                        tenant_id: tenant,
-                        group_id,
-                        name,
-                        membership_version: 1,
-                    })
-                })
+                Box::pin(async move { create_group_in(tx, tenant, &name, false, Via::Cli).await })
             })
             .await?;
         Ok(rec)
@@ -841,53 +843,10 @@ impl IdentityAdmin {
             .pool
             .transaction(move |tx| {
                 Box::pin(async move {
-                    lock_tenant_membership(tx, tenant).await?;
-                    let version = group_version(tx, tenant, group)
+                    let version = expected_version;
+                    add_member_in(tx, tenant, group, member, version, limits, Via::Cli)
                         .await?
-                        .ok_or_else(|| app(ErrorCode::NotFound, "group not found"))?;
-                    if expected_version.is_some_and(|e| e != version) {
-                        return Err(app(
-                            ErrorCode::PreconditionFailed,
-                            "group membership_version does not match",
-                        ));
-                    }
-                    let exists: Option<i32> = match member {
-                        Member::User(u) => {
-                            sqlx::query_scalar(
-                                "SELECT 1 FROM users WHERE tenant_id = $1 AND user_id = $2",
-                            )
-                            .bind(tenant.as_uuid())
-                            .bind(u.as_uuid())
-                            .fetch_optional(tx.conn())
-                            .await?
-                        }
-                        Member::Group(g) => group_version(tx, tenant, g).await?.map(|_| 1),
-                    };
-                    if exists.is_none() {
-                        return Err(app(ErrorCode::NotFound, "member not found"));
-                    }
-                    let already: Option<i32> = sqlx::query_scalar(
-                        "SELECT 1 FROM group_members WHERE tenant_id = $1 AND group_id = $2 AND member_id = $3",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(group.as_uuid())
-                    .bind(member.id())
-                    .fetch_optional(tx.conn())
-                    .await?;
-                    if already.is_some() {
-                        return Err(app(ErrorCode::Conflict, "already a direct member"));
-                    }
-                    check_closure(tx, tenant, group, member, limits).await?;
-                    sqlx::query(
-                        "INSERT INTO group_members (tenant_id, group_id, member_id, member_kind) VALUES ($1, $2, $3, $4)",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(group.as_uuid())
-                    .bind(member.id())
-                    .bind(member.kind())
-                    .execute(tx.conn())
-                    .await?;
-                    finish_membership_change(tx, tenant, group, member, version, "added").await
+                        .ok_or_else(|| app(ErrorCode::Conflict, "already a direct member"))
                 })
             })
             .await?;
@@ -906,32 +865,15 @@ impl IdentityAdmin {
         let r = self
             .pool
             .transaction(move |tx| {
-                Box::pin(async move {
-                    lock_tenant_membership(tx, tenant).await?;
-                    let version = group_version(tx, tenant, group)
-                        .await?
-                        .ok_or_else(|| app(ErrorCode::NotFound, "group not found"))?;
-                    if expected_version.is_some_and(|e| e != version) {
-                        return Err(app(
-                            ErrorCode::PreconditionFailed,
-                            "group membership_version does not match",
-                        ));
-                    }
-                    let n = sqlx::query(
-                        "DELETE FROM group_members WHERE tenant_id = $1 AND group_id = $2 AND member_id = $3 AND member_kind = $4",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(group.as_uuid())
-                    .bind(member.id())
-                    .bind(member.kind())
-                    .execute(tx.conn())
-                    .await?
-                    .rows_affected();
-                    if n == 0 {
-                        return Err(app(ErrorCode::NotFound, "not a direct member"));
-                    }
-                    finish_membership_change(tx, tenant, group, member, version, "removed").await
-                })
+                let version = expected_version;
+                Box::pin(remove_member_in(
+                    tx,
+                    tenant,
+                    group,
+                    member,
+                    version,
+                    Via::Cli,
+                ))
             })
             .await?;
         Ok(r)
@@ -950,75 +892,8 @@ impl IdentityAdmin {
         let r = self
             .pool
             .transaction(move |tx| {
-                Box::pin(async move {
-                    require_active_tenant(tx, tenant).await?;
-                    let row: Option<(String, String)> = sqlx::query_as(
-                        "SELECT status, kind FROM users WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(user.as_uuid())
-                    .fetch_optional(tx.conn())
-                    .await?;
-                    let (status, kind) =
-                        row.ok_or_else(|| app(ErrorCode::NotFound, "user not found"))?;
-                    if UserKind::parse(&kind)? != UserKind::Member {
-                        return Err(app(
-                            ErrorCode::InvalidRequest,
-                            "a guest cannot be the first administrator",
-                        ));
-                    }
-                    if UserStatus::parse(&status)? != UserStatus::Invited {
-                        return Err(app(
-                            ErrorCode::Conflict,
-                            "setup links are issued only for invited users",
-                        ));
-                    }
-                    let revoked = sqlx::query(
-                        "UPDATE setup_links SET state = 'revoked', version = version + 1 \
-                         WHERE tenant_id = $1 AND user_id = $2 AND state = 'active'",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(user.as_uuid())
-                    .execute(tx.conn())
-                    .await?
-                    .rows_affected();
-                    let issued = token::generate(tenant)?;
-                    let expires_at: String = sqlx::query_scalar(
-                        "INSERT INTO setup_links (tenant_id, token_hash, user_id, purpose, state, expires_at, version) \
-                         VALUES ($1, $2, $3, 'first_admin', 'active', now() + make_interval(secs => $4::float8), 1) \
-                         RETURNING expires_at::text",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(issued.hash.as_bytes().as_slice())
-                    .bind(user.as_uuid())
-                    .bind(lifetime as f64)
-                    .fetch_one(tx.conn())
-                    .await?;
-                    Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: "identity.setup_link.issued",
-                            event_version: 1,
-                            partition_key: user.into_uuid(),
-                            payload: &SetupLinkIssued {
-                                tenant_id: tenant,
-                                user_id: user,
-                                purpose: "first_admin",
-                                revoked_previous: revoked,
-                                via: VIA_CLI,
-                            },
-                        },
-                    )
-                    .await?;
-                    Ok(IssuedSetupLink {
-                        token: issued.token,
-                        tenant_id: tenant,
-                        user_id: user,
-                        expires_at,
-                        revoked_previous: revoked,
-                    })
-                })
+                let purpose = Purpose::FirstAdmin;
+                Box::pin(setup_link_in(tx, tenant, user, purpose, lifetime, Via::Cli))
             })
             .await?;
         Ok(r)
@@ -1043,93 +918,13 @@ impl IdentityAdmin {
         let r = self
             .pool
             .transaction(move |tx| {
-                Box::pin(async move {
-                    require_active_tenant(tx, tenant).await?;
-                    let row: Option<(String, i64)> = sqlx::query_as(
-                        "SELECT status, version FROM users WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(user.as_uuid())
-                    .fetch_optional(tx.conn())
-                    .await?;
-                    let (status, current_version) =
-                        row.ok_or_else(|| app(ErrorCode::NotFound, "user not found"))?;
-                    if expected_version.is_some_and(|expected| expected != current_version) {
-                        return Err(app(
-                            ErrorCode::PreconditionFailed,
-                            "user version does not match",
-                        ));
-                    }
-                    let previous_status = UserStatus::parse(&status)?;
-                    if previous_status == UserStatus::Disabled {
-                        return Ok(UserDisabled {
-                            tenant_id: tenant,
-                            user_id: user,
-                            previous_status,
-                            version: current_version,
-                            changed: false,
-                            revoked_sessions: 0,
-                        });
-                    }
-                    let new_version: Option<i64> = sqlx::query_scalar(
-                        "UPDATE users SET status = 'disabled', version = version + 1, updated_at = now() \
-                         WHERE tenant_id = $1 AND user_id = $2 AND version = $3 RETURNING version",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(user.as_uuid())
-                    .bind(current_version)
-                    .fetch_optional(tx.conn())
-                    .await?;
-                    // The row lock is held, so the version cannot move under us.
-                    let new_version = new_version.ok_or_else(|| {
-                        DbError::Invalid("user version changed under the row lock".into())
-                    })?;
-                    Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: "identity.user.disabled",
-                            event_version: 1,
-                            partition_key: user.into_uuid(),
-                            payload: &UserDisabledEvent {
-                                tenant_id: tenant,
-                                user_id: user,
-                                previous_status: previous_status.as_str(),
-                                status: "disabled",
-                                version: new_version,
-                                via: VIA_CLI,
-                            },
-                        },
-                    )
-                    .await?;
-                    // Every active session and refresh family of the user ends with the disable
-                    // (owner decision D2), as recovery completion does for a new password.
-                    let active_session_ids: Vec<Uuid> = sqlx::query_scalar(
-                        "SELECT session_id FROM sessions \
-                         WHERE tenant_id = $1 AND user_id = $2 AND state = 'active'",
-                    )
-                    .bind(tenant.as_uuid())
-                    .bind(user.as_uuid())
-                    .fetch_all(tx.conn())
-                    .await?;
-                    let mut revoked_sessions = 0;
-                    for session_uuid in active_session_ids {
-                        let session_id = SessionId::from_uuid(session_uuid)
-                            .map_err(|e| DbError::Invalid(e.to_string()))?;
-                        if session::revoke_session(tx, tenant, session_id, "user_disabled").await?
-                        {
-                            revoked_sessions += 1;
-                        }
-                    }
-                    Ok(UserDisabled {
-                        tenant_id: tenant,
-                        user_id: user,
-                        previous_status,
-                        version: new_version,
-                        changed: true,
-                        revoked_sessions,
-                    })
-                })
+                Box::pin(disable_user_in(
+                    tx,
+                    tenant,
+                    user,
+                    expected_version,
+                    Via::Cli,
+                ))
             })
             .await?;
         Ok(r)
@@ -1254,7 +1049,10 @@ impl IdentityAdmin {
             .read_snapshot(move |tx| {
                 Box::pin(async move {
                     let row: Option<(String, Uuid)> = sqlx::query_as(
-                        "SELECT state, user_id FROM setup_links WHERE tenant_id = $1 AND token_hash = $2",
+                        "SELECT state, user_id FROM setup_links \
+                         WHERE tenant_id = $1 AND token_hash = $2 \
+                         UNION ALL SELECT state, user_id FROM account_links \
+                         WHERE tenant_id = $1 AND token_hash = $2",
                     )
                     .bind(tenant.as_uuid())
                     .bind(hash.as_bytes().as_slice())
@@ -1298,12 +1096,7 @@ impl IdentityAdmin {
         email: &str,
         verified: bool,
     ) -> AdminResult<()> {
-        let email = email.trim().to_owned();
-        if email.len() < 3 || email.len() > 254 || !email.contains('@') {
-            return Err(Error::new(ErrorCode::InvalidRequest)
-                .with_detail("email must be an address of 3-254 bytes")
-                .into());
-        }
+        let email = checked_email(email)?;
         self.pool
             .transaction(move |tx| {
                 let email = email.clone();
@@ -1323,22 +1116,7 @@ impl IdentityAdmin {
                     .await?;
                     let status =
                         status.ok_or_else(|| app(ErrorCode::NotFound, "user not found"))?;
-                    Outbox::append(
-                        tx,
-                        NewEvent {
-                            tenant_id: Some(tenant),
-                            event_type: "identity.user.updated",
-                            event_version: 1,
-                            partition_key: user.into_uuid(),
-                            payload: &EmailUpdated {
-                                tenant_id: tenant,
-                                user_id: user,
-                                status,
-                                email_verified: verified,
-                            },
-                        },
-                    )
-                    .await?;
+                    user_updated(tx, tenant, user, UserStatus::parse(&status)?, verified).await?;
                     Ok(())
                 })
             })
@@ -1355,15 +1133,464 @@ struct EmailUpdated {
     email_verified: bool,
 }
 
-/// Bump membership_version by compare-and-set and write the membership event.
-async fn finish_membership_change(
+pub(crate) async fn user_updated(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    user: UserId,
+    status: UserStatus,
+    email_verified: bool,
+) -> Result<(), DbError> {
+    Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: "identity.user.updated",
+            event_version: 1,
+            partition_key: user.into_uuid(),
+            payload: &EmailUpdated {
+                tenant_id: tenant,
+                user_id: user,
+                status: status.as_str().to_owned(),
+                email_verified,
+            },
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// A change of a group's direct members.
+struct Edge {
+    group: GroupId,
+    member: Member,
+    change: &'static str,
+}
+
+/// [`IdentityAdmin::create_user`] in a transaction of the caller.
+pub(crate) async fn create_user_in(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    new: &NewUser,
+    via: Via,
+) -> Result<UserRecord, DbError> {
+    let (login, kind) = (&new.login, new.kind);
+    let display_name = new.display_name.as_deref();
+    require_active_tenant(tx, tenant).await?;
+    let user_id = UserId::generate()?;
+    let r = sqlx::query(
+        "INSERT INTO users (tenant_id, user_id, login, status, kind, display_name, version) \
+         VALUES ($1, $2, $3, 'invited', $4, $5, 1)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(user_id.as_uuid())
+    .bind(login)
+    .bind(kind.as_str())
+    .bind(display_name)
+    .execute(tx.conn())
+    .await
+    .map_err(DbError::from);
+    match r {
+        Err(e) if is_unique_violation(&e) => {
+            return Err(app(
+                ErrorCode::Conflict,
+                "a user with this login already exists in the tenant",
+            ));
+        }
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: "identity.user.created",
+            event_version: 1,
+            partition_key: user_id.into_uuid(),
+            payload: &UserCreated {
+                tenant_id: tenant,
+                user_id,
+                kind: kind.as_str(),
+                status: UserStatus::Invited.as_str(),
+                version: 1,
+                via: via.as_str(),
+            },
+        },
+    )
+    .await?;
+    Ok(UserRecord {
+        tenant_id: tenant,
+        user_id,
+        login: login.clone(),
+        status: UserStatus::Invited,
+        kind,
+        display_name: new.display_name.clone(),
+        version: 1,
+    })
+}
+
+/// [`IdentityAdmin::create_group`] in a transaction of the caller. With `unique`, another group of
+/// the same name is a conflict.
+pub(crate) async fn create_group_in(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    name: &str,
+    unique: bool,
+    via: Via,
+) -> Result<GroupRecord, DbError> {
+    require_active_tenant(tx, tenant).await?;
+    if unique {
+        // Held until the end, so that two groups of one name cannot be made at the same time.
+        lock_tenant_membership(tx, tenant).await?;
+        let taken: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM groups WHERE tenant_id = $1 \
+             AND lower(name) COLLATE \"C\" = lower($2) COLLATE \"C\" LIMIT 1",
+        )
+        .bind(tenant.as_uuid())
+        .bind(name)
+        .fetch_optional(tx.conn())
+        .await?;
+        if taken.is_some() {
+            return Err(app(
+                ErrorCode::Conflict,
+                "a group with this name already exists",
+            ));
+        }
+    }
+    let group_id = GroupId::generate()?;
+    sqlx::query(
+        "INSERT INTO groups (tenant_id, group_id, name, membership_version) VALUES ($1, $2, $3, 1)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(group_id.as_uuid())
+    .bind(name)
+    .execute(tx.conn())
+    .await?;
+    Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: "identity.group.created",
+            event_version: 1,
+            partition_key: group_id.into_uuid(),
+            payload: &GroupCreated {
+                tenant_id: tenant,
+                group_id,
+                membership_version: 1,
+                via: via.as_str(),
+            },
+        },
+    )
+    .await?;
+    Ok(GroupRecord {
+        tenant_id: tenant,
+        group_id,
+        name: name.to_owned(),
+        membership_version: 1,
+    })
+}
+
+/// [`IdentityAdmin::add_member`] in a transaction of the caller; `None` when it is one already.
+pub(crate) async fn add_member_in(
     tx: &mut DomainTx,
     tenant: TenantId,
     group: GroupId,
     member: Member,
-    version: i64,
-    change: &str,
+    expected_version: Option<i64>,
+    limits: GroupLimits,
+    via: Via,
+) -> Result<Option<MembershipChange>, DbError> {
+    lock_tenant_membership(tx, tenant).await?;
+    let version = group_version(tx, tenant, group)
+        .await?
+        .ok_or_else(|| app(ErrorCode::NotFound, "group not found"))?;
+    if expected_version.is_some_and(|e| e != version) {
+        return Err(app(
+            ErrorCode::PreconditionFailed,
+            "group membership_version does not match",
+        ));
+    }
+    let exists: Option<i32> = match member {
+        Member::User(u) => {
+            sqlx::query_scalar("SELECT 1 FROM users WHERE tenant_id = $1 AND user_id = $2")
+                .bind(tenant.as_uuid())
+                .bind(u.as_uuid())
+                .fetch_optional(tx.conn())
+                .await?
+        }
+        Member::Group(g) => group_version(tx, tenant, g).await?.map(|_| 1),
+    };
+    if exists.is_none() {
+        return Err(app(ErrorCode::NotFound, "member not found"));
+    }
+    let already: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM group_members WHERE tenant_id = $1 AND group_id = $2 AND member_id = $3",
+    )
+    .bind(tenant.as_uuid())
+    .bind(group.as_uuid())
+    .bind(member.id())
+    .fetch_optional(tx.conn())
+    .await?;
+    if already.is_some() {
+        return Ok(None);
+    }
+    check_closure(tx, tenant, group, member, limits).await?;
+    sqlx::query(
+        "INSERT INTO group_members (tenant_id, group_id, member_id, member_kind) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(group.as_uuid())
+    .bind(member.id())
+    .bind(member.kind())
+    .execute(tx.conn())
+    .await?;
+    let change = Edge {
+        group,
+        member,
+        change: "added",
+    };
+    finish_membership_change(tx, tenant, change, version, via)
+        .await
+        .map(Some)
+}
+
+/// [`IdentityAdmin::remove_member`] in a transaction of the caller.
+pub(crate) async fn remove_member_in(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    group: GroupId,
+    member: Member,
+    expected_version: Option<i64>,
+    via: Via,
 ) -> Result<MembershipChange, DbError> {
+    lock_tenant_membership(tx, tenant).await?;
+    let version = group_version(tx, tenant, group)
+        .await?
+        .ok_or_else(|| app(ErrorCode::NotFound, "group not found"))?;
+    if expected_version.is_some_and(|e| e != version) {
+        return Err(app(
+            ErrorCode::PreconditionFailed,
+            "group membership_version does not match",
+        ));
+    }
+    let n = sqlx::query(
+        "DELETE FROM group_members WHERE tenant_id = $1 AND group_id = $2 AND member_id = $3 AND member_kind = $4",
+    )
+    .bind(tenant.as_uuid())
+    .bind(group.as_uuid())
+    .bind(member.id())
+    .bind(member.kind())
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(app(ErrorCode::NotFound, "not a direct member"));
+    }
+    let change = Edge {
+        group,
+        member,
+        change: "removed",
+    };
+    finish_membership_change(tx, tenant, change, version, via).await
+}
+
+/// [`IdentityAdmin::issue_setup_link`] in a transaction of the caller, for any `purpose`.
+pub(crate) async fn setup_link_in(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    user: UserId,
+    purpose: Purpose,
+    lifetime: i64,
+    via: Via,
+) -> Result<IssuedSetupLink, DbError> {
+    require_active_tenant(tx, tenant).await?;
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT status, kind FROM users WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(tenant.as_uuid())
+    .bind(user.as_uuid())
+    .fetch_optional(tx.conn())
+    .await?;
+    let (status, kind) = row.ok_or_else(|| app(ErrorCode::NotFound, "user not found"))?;
+    if purpose == Purpose::FirstAdmin && UserKind::parse(&kind)? != UserKind::Member {
+        return Err(app(
+            ErrorCode::InvalidRequest,
+            "a guest cannot be the first administrator",
+        ));
+    }
+    if UserStatus::parse(&status)? != UserStatus::Invited {
+        return Err(DbError::app(invalid_transition(
+            "setup links are issued only for invited users",
+        )));
+    }
+    // A user has at most one active link, whatever it is for.
+    let mut revoked = 0;
+    for earlier in [
+        "UPDATE setup_links SET state = 'revoked', version = version + 1 \
+         WHERE tenant_id = $1 AND user_id = $2 AND state = 'active'",
+        "UPDATE account_links SET state = 'revoked', version = version + 1 \
+         WHERE tenant_id = $1 AND user_id = $2 AND state = 'active'",
+    ] {
+        let earlier = sqlx::query(earlier)
+            .bind(tenant.as_uuid())
+            .bind(user.as_uuid());
+        revoked += earlier.execute(tx.conn()).await?.rows_affected();
+    }
+    let issued = token::generate(tenant)?;
+    let insert = match purpose {
+        Purpose::FirstAdmin => {
+            "INSERT INTO setup_links \
+               (tenant_id, token_hash, user_id, purpose, state, expires_at, version) \
+             VALUES ($1, $2, $3, 'first_admin', 'active', \
+                     now() + make_interval(secs => $4::float8), 1) \
+             RETURNING expires_at::text, (extract(epoch FROM expires_at) * 1000000)::bigint"
+        }
+        Purpose::Account => {
+            "INSERT INTO account_links \
+               (tenant_id, token_hash, user_id, state, expires_at, version) \
+             VALUES ($1, $2, $3, 'active', now() + make_interval(secs => $4::float8), 1) \
+             RETURNING expires_at::text, (extract(epoch FROM expires_at) * 1000000)::bigint"
+        }
+    };
+    let (expires_at, expires_at_us): (String, i64) = sqlx::query_as(insert)
+        .bind(tenant.as_uuid())
+        .bind(issued.hash.as_bytes().as_slice())
+        .bind(user.as_uuid())
+        .bind(lifetime as f64)
+        .fetch_one(tx.conn())
+        .await?;
+    Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: "identity.setup_link.issued",
+            event_version: 1,
+            partition_key: user.into_uuid(),
+            payload: &SetupLinkIssued {
+                tenant_id: tenant,
+                user_id: user,
+                purpose: purpose.as_str(),
+                revoked_previous: revoked,
+                via: via.as_str(),
+            },
+        },
+    )
+    .await?;
+    Ok(IssuedSetupLink {
+        token: issued.token,
+        tenant_id: tenant,
+        user_id: user,
+        expires_at,
+        expires_at_us,
+        revoked_previous: revoked,
+    })
+}
+
+/// [`IdentityAdmin::disable_user`] in a transaction of the caller.
+pub(crate) async fn disable_user_in(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    user: UserId,
+    expected_version: Option<i64>,
+    via: Via,
+) -> Result<UserDisabled, DbError> {
+    require_active_tenant(tx, tenant).await?;
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT status, version FROM users WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(tenant.as_uuid())
+    .bind(user.as_uuid())
+    .fetch_optional(tx.conn())
+    .await?;
+    let (status, current_version) =
+        row.ok_or_else(|| app(ErrorCode::NotFound, "user not found"))?;
+    if expected_version.is_some_and(|expected| expected != current_version) {
+        return Err(app(
+            ErrorCode::PreconditionFailed,
+            "user version does not match",
+        ));
+    }
+    let previous_status = UserStatus::parse(&status)?;
+    if previous_status == UserStatus::Disabled {
+        return Ok(UserDisabled {
+            tenant_id: tenant,
+            user_id: user,
+            previous_status,
+            version: current_version,
+            changed: false,
+            revoked_sessions: 0,
+        });
+    }
+    let new_version: Option<i64> = sqlx::query_scalar(
+        "UPDATE users SET status = 'disabled', version = version + 1, updated_at = now() \
+         WHERE tenant_id = $1 AND user_id = $2 AND version = $3 RETURNING version",
+    )
+    .bind(tenant.as_uuid())
+    .bind(user.as_uuid())
+    .bind(current_version)
+    .fetch_optional(tx.conn())
+    .await?;
+    // The row lock is held, so the version cannot move under us.
+    let new_version = new_version
+        .ok_or_else(|| DbError::Invalid("user version changed under the row lock".into()))?;
+    Outbox::append(
+        tx,
+        NewEvent {
+            tenant_id: Some(tenant),
+            event_type: "identity.user.disabled",
+            event_version: 1,
+            partition_key: user.into_uuid(),
+            payload: &UserDisabledEvent {
+                tenant_id: tenant,
+                user_id: user,
+                previous_status: previous_status.as_str(),
+                status: "disabled",
+                version: new_version,
+                via: via.as_str(),
+            },
+        },
+    )
+    .await?;
+    // Every active session and refresh family of the user ends with the disable
+    // (owner decision D2), as recovery completion does for a new password.
+    let active_session_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT session_id FROM sessions \
+         WHERE tenant_id = $1 AND user_id = $2 AND state = 'active'",
+    )
+    .bind(tenant.as_uuid())
+    .bind(user.as_uuid())
+    .fetch_all(tx.conn())
+    .await?;
+    let mut revoked_sessions = 0;
+    for session_uuid in active_session_ids {
+        let session_id =
+            SessionId::from_uuid(session_uuid).map_err(|e| DbError::Invalid(e.to_string()))?;
+        if session::revoke_session(tx, tenant, session_id, "user_disabled").await? {
+            revoked_sessions += 1;
+        }
+    }
+    Ok(UserDisabled {
+        tenant_id: tenant,
+        user_id: user,
+        previous_status,
+        version: new_version,
+        changed: true,
+        revoked_sessions,
+    })
+}
+
+/// Bump membership_version by compare-and-set and write the membership event.
+async fn finish_membership_change(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    edge: Edge,
+    version: i64,
+    via: Via,
+) -> Result<MembershipChange, DbError> {
+    let Edge {
+        group,
+        member,
+        change,
+    } = edge;
     let new_version: Option<i64> = sqlx::query_scalar(
         "UPDATE groups SET membership_version = membership_version + 1, updated_at = now() \
          WHERE tenant_id = $1 AND group_id = $2 AND membership_version = $3 RETURNING membership_version",
@@ -1392,7 +1619,7 @@ async fn finish_membership_change(
                 member_kind: member.kind(),
                 change,
                 membership_version: new_version,
-                via: VIA_CLI,
+                via: via.as_str(),
             },
         },
     )

@@ -6,7 +6,7 @@ use crate::artifact::feed_keys;
 use crate::cache::Revision;
 use crate::decision::{applied_vectors, epochs};
 use crate::error::AuthzError;
-use crate::feed::open_record;
+use crate::feed::{RevocationRecord, open_record, seconds_since};
 use crate::freshness::{Feed, StaleReason, Tenants};
 use crate::heartbeat::open_heartbeat;
 use crate::updater::SourceDomain;
@@ -99,6 +99,13 @@ fn revocation_stale(reason: StaleReason) -> Box<Error> {
         detail: "The permission data on this server is not current.".to_owned(),
     });
     Box::new(error)
+}
+
+/// The time from the source event of a record to a stage of its way here.
+fn lag(stage: &'static str, record: &RevocationRecord) {
+    if let Some(seconds) = seconds_since(record.source.event_id) {
+        metrics::histogram!("cs_authz_revocation_lag_seconds", "stage" => stage).record(seconds);
+    }
 }
 
 impl Consumer {
@@ -268,6 +275,7 @@ impl Consumer {
             if (record.feed_partition, record.sequence) != (partition, sequence) {
                 return Ok(Err(StaleReason::Invalid));
             }
+            lag("delivered", &record);
             let applied = lock(&self.feed).apply(&record);
             if let Err(reason) = applied {
                 if reason == StaleReason::Gap && self.is_below_floor(partition, sequence).await? {
@@ -276,6 +284,7 @@ impl Consumer {
                 }
                 return Ok(Err(reason));
             }
+            lag("applied", &record);
         }
         // Every record up to the heads had committed before the heartbeat was signed.
         let left = lock(&self.feed).missing();
@@ -411,6 +420,9 @@ impl Consumer {
         let (node, role) = (self.node_id, self.role.clone());
         let (position, applied, stale) = {
             let feed = lock(&self.feed);
+            if let Some(age) = feed.heartbeat_age(Instant::now()) {
+                metrics::gauge!("cs_authz_heartbeat_age_seconds").set(age.as_secs_f64());
+            }
             let applied = feed.applied().to_vec();
             (feed.position(), applied, feed.stale(Instant::now()))
         };

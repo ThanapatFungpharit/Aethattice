@@ -379,6 +379,12 @@ impl Error {
     }
 }
 
+impl From<Box<Error>> for Error {
+    fn from(error: Box<Error>) -> Self {
+        *error
+    }
+}
+
 impl From<ErrorCode> for Error {
     fn from(c: ErrorCode) -> Self {
         Error::new(c)

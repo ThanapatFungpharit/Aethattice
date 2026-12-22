@@ -253,3 +253,6 @@ OpenTelemetry tracing with W3C trace context propagation, structured JSON logs, 
 - 2026-12-22 rev 14 (TL; from the batched sagas, `M2-resources-authz.md` §7.6.4 and §7.6.5):
   - **Saga steps (§5.4).** `SagaDefinition` gains the optional `advance`. A step stays one transaction, and stored records do not change.
   - **Saga driver (§5.4).** A pass drives up to 4 sagas at once and starts the next pass immediately while a saga has batches left and none failed. The control role allows 600 failed attempts in a row after the pivot, at least ten minutes, before `blocked_for_operator`; the framework's default stays 10.
+- 2026-12-22 rev 15 (TL; from the QA review of M2 slices 4 and 5, finding S45-F10, and the HTTP API of `M2-resources-authz.md` rev 20):
+  - **KMS keys (§9).** The `authz-cache` HMAC-SHA-256 key authenticates the shared authorization cache entries in Valkey (`M2-resources-authz.md` §4.4). It is made, wrapped, stored and rotated like `listing-cursor`.
+  - **Configuration (§6).** An `api` process with `[domains.authz]` also needs `[domains.operations]`, for the sagas it starts (`M2-resources-authz.md` §15.9, D15).

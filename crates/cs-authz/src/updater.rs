@@ -3,7 +3,7 @@
 
 use crate::error::{AuthzError, WriterError};
 use crate::event::{self, Event};
-use crate::feed::{self, Sequencer, Source as RecordSource};
+use crate::feed::{self, Sequencer, Source as RecordSource, seconds_since};
 use crate::projection::{self, Plan, Position};
 use crate::writer::Writer;
 use cs_common::id::{ResourceId, TenantId, UserId};
@@ -34,6 +34,8 @@ pub struct SourceDomain {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provision {
     TenantResource(TenantId),
+    /// The user completed the setup link of a first administrator.
+    FirstAdmin(TenantId, UserId),
     PersonalSpace(TenantId, UserId),
     /// The folder may need more buckets (§6).
     MoreBuckets(TenantId, ResourceId),
@@ -209,6 +211,13 @@ impl Updater {
             self.apply(source, record).await?;
             applied = record.sequence;
             cycle.applied += 1;
+            if let Some(seconds) = seconds_since(record.event_id) {
+                metrics::histogram!(
+                    "cs_authz_projection_lag_seconds",
+                    "domain" => source.domain.to_string()
+                )
+                .record(seconds);
+            }
             if Instant::now() >= end && applied < last_sequence {
                 cycle.more = true;
                 return Ok(());
@@ -333,6 +342,9 @@ impl Updater {
             Event::TenantCreated => Provision::TenantResource(event::tenant_of(record)?),
             Event::UserCreated(user) if user.kind == "member" => {
                 Provision::PersonalSpace(event::tenant_of(record)?, user.user_id)
+            }
+            Event::SetupCompleted(setup) if setup.purpose == "first_admin" => {
+                Provision::FirstAdmin(event::tenant_of(record)?, setup.user_id)
             }
             Event::BucketingCandidate { folder } => {
                 let folder = ResourceId::from_uuid(*folder)

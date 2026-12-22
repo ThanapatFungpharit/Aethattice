@@ -21,6 +21,7 @@ use cs_resources::hierarchy::{self, WriteContext};
 use cs_resources::model::{self, Lock, ResourceState, SpaceKind};
 use cs_resources::name::ResourceName;
 use cs_resources::provisioning::{self, ProvisioningSaga};
+use cs_resources::sharing::{self, Subject, TenantRole};
 use futures::future::BoxFuture;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -118,6 +119,9 @@ impl Env {
         executor
             .register(Arc::new(ProvisioningSaga::personal_space(bucketing)))
             .unwrap();
+        executor
+            .register(Arc::new(ProvisioningSaga::first_admin(bucketing)))
+            .unwrap();
         Arc::new(match crash {
             Some(hook) => executor.with_crash_hook(hook),
             None => executor,
@@ -169,6 +173,7 @@ impl Env {
         WriteContext {
             tenant,
             actor: Some(actor.into_uuid()),
+            member: None,
             bucketing: self.bucketing,
             authority: Authority::System,
         }
@@ -730,5 +735,83 @@ async fn an_outdated_decision_is_taken_again_once_for_each_step() {
     assert!(!committed);
     assert_eq!(env.resources(tenant).await.len(), 2);
     assert_eq!(env.finish(tenant, operation).await, SagaState::Completed);
+    env.domains.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_first_administrator_gets_the_role_once() {
+    let Some(env) = Env::new().await else { return };
+    let resources = env.domains.pool(&RESOURCES);
+    let roles = async |tenant: TenantId| {
+        let root = provisioning::tenant_resource(resources, tenant).await;
+        let root = root.unwrap().unwrap();
+        let read =
+            resources.transaction(move |tx| Box::pin(sharing::tenant_roles(tx, tenant, root)));
+        read.await.unwrap()
+    };
+    let mut crashes = 0;
+    loop {
+        let (tenant, user) = (tenant(), UserId::generate().unwrap());
+        let (hook, seen) = crash_at(crashes);
+        let run = async |executor: &SagaExecutor| {
+            provisioning::request_first_admin(executor, tenant, user)
+                .await
+                .map_err(|error| error.to_string())?;
+            for operation in env.operations(tenant).await {
+                executor
+                    .drive(tenant, operation)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok::<_, String>(())
+        };
+        let first = run(&env.executor(Some(hook))).await;
+        let crashed = seen.load(Ordering::SeqCst) > crashes;
+        assert_eq!(first.is_err(), crashed);
+        // The event comes again. The tenant had no resource yet, so the saga made it.
+        let executor = env.executor(None);
+        run(&executor).await.unwrap();
+        let operation = env.operations(tenant).await[0];
+        assert_eq!(env.finish(tenant, operation).await, SagaState::Completed);
+        let admin = (TenantRole::Admin, Subject::User(user.into_uuid()));
+        assert_eq!(roles(tenant).await, [admin]);
+        assert_eq!(env.resources(tenant).await.len(), 1);
+        if !crashed {
+            // Another administrator takes the role away; the event does not give it back, an
+            // operator does.
+            let other = UserId::generate().unwrap();
+            let grant = async |user| {
+                let granted = provisioning::grant_admin(resources, env.bucketing, tenant, user);
+                granted.await.unwrap()
+            };
+            assert!(grant(other).await);
+            assert!(!grant(other).await);
+            let bucketing = env.bucketing;
+            let root = provisioning::tenant_resource(resources, tenant).await;
+            let root = root.unwrap().unwrap();
+            let ended = resources.transaction(move |tx| {
+                Box::pin(async move {
+                    let ctx = WriteContext {
+                        tenant,
+                        actor: None,
+                        member: None,
+                        bucketing,
+                        authority: Authority::System,
+                    };
+                    let role = TenantRole::Admin;
+                    sharing::end_tenant_role(tx, &ctx, root, role, user.into_uuid()).await
+                })
+            });
+            ended.await.unwrap();
+            run(&executor).await.unwrap();
+            let other = (TenantRole::Admin, Subject::User(other.into_uuid()));
+            assert_eq!(roles(tenant).await, [other]);
+            assert!(grant(user).await);
+            assert_eq!(roles(tenant).await.len(), 2);
+            break;
+        }
+        crashes += 1;
+    }
+    assert!(crashes >= 4, "only {crashes} crash points");
     env.domains.cleanup().await;
 }

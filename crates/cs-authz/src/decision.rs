@@ -43,6 +43,22 @@ pub const ENTRIES: &str = "/*+ IndexScan(proj_resources proj_resources_pkey) */ 
       generation \
     FROM proj_resources WHERE tenant_id = $1 AND resource_id = ANY($2) AND parent_id = $3";
 
+/// Spaces with a tuple of the user or of one of the user's groups.
+pub const USER_SPACES: &str = "SELECT resource_id FROM ( \
+      SELECT resource_id FROM proj_tuples \
+      WHERE on_space AND tenant_id = $1 AND subject_kind = 'user' AND subject_id = $2 \
+        AND resource_id > $3 \
+      UNION \
+      SELECT t.resource_id FROM proj_group_closure g JOIN proj_tuples t \
+        ON t.on_space AND t.tenant_id = $1 AND t.subject_kind = 'group' \
+          AND t.subject_id = g.group_id \
+      WHERE g.tenant_id = $1 AND g.member_id = $2 AND t.resource_id > $3) AS spaces \
+    ORDER BY resource_id LIMIT $4";
+
+const LINK_SPACES: &str = "SELECT DISTINCT resource_id FROM proj_tuples \
+    WHERE on_space AND tenant_id = $1 AND subject_kind = 'link' AND subject_id = $2 \
+      AND resource_id > $3 ORDER BY resource_id LIMIT $4";
+
 /// Unexpired tuples on the chain that name the user, directly or through a group.
 const USER_TUPLES: &str = "\
     SELECT t.resource_id, t.relation, t.subject_kind, t.subject_id, \
@@ -52,6 +68,19 @@ const USER_TUPLES: &str = "\
     AND ((t.subject_kind = 'user' AND t.subject_id = $3) OR (t.subject_kind = 'group' AND EXISTS ( \
       SELECT 1 FROM proj_group_closure c WHERE c.tenant_id = $1 AND c.group_id = t.subject_id \
       AND c.member_id = $3)))";
+
+const COLLABORATORS: &str = "\
+    WITH shared AS (SELECT resource_id FROM ( \
+      (SELECT t.resource_id FROM proj_tuples t WHERE t.relation <> 'owner' AND t.tenant_id = $1 \
+        AND t.subject_id = $2 AND t.subject_kind = 'user' \
+        AND (t.expires_at IS NULL OR t.expires_at > now()) LIMIT $3) UNION \
+      (SELECT t.resource_id FROM proj_group_closure c JOIN proj_tuples t \
+        ON t.relation <> 'owner' AND t.tenant_id = $1 AND t.subject_id = c.group_id \
+        AND t.subject_kind = 'group' AND (t.expires_at IS NULL OR t.expires_at > now()) \
+        WHERE c.tenant_id = $1 AND c.member_id = $2 LIMIT $3)) found) \
+    SELECT DISTINCT o.subject_id FROM shared JOIN proj_tuples o \
+      ON o.tenant_id = $1 AND o.resource_id = shared.resource_id \
+      WHERE o.subject_kind = 'user' AND (o.expires_at IS NULL OR o.expires_at > now()) LIMIT $3";
 
 const LINK_TUPLES: &str = "\
     SELECT t.resource_id, t.relation, t.subject_kind, t.subject_id, \
@@ -66,7 +95,18 @@ pub enum Principal {
     /// A user, with the session of the request if there is one.
     User { id: Uuid, session: Option<Uuid> },
     /// A link share (§5.2). It holds only its own tuples.
-    Link(Uuid),
+    Link {
+        share: Uuid,
+        /// Who opened a link of audience `tenant`. The link serves them only while they are an
+        /// active member and the session lives.
+        member: Option<LinkMember>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LinkMember {
+    pub user: Uuid,
+    pub session: Uuid,
 }
 
 /// One resource the decision depends on. The write fence compares these with the authoritative
@@ -95,6 +135,39 @@ pub struct Epochs {
     pub tenant: i64,
 }
 
+/// The permissions that the API names (§8.7), in the order of the OpenAPI document.
+pub const PERMISSIONS: [&str; 13] = [
+    "view",
+    "view_shares",
+    "comment",
+    "edit",
+    "create_child",
+    "move",
+    "trash",
+    "share",
+    "manage_inheritance",
+    "own",
+    "admin_read",
+    "admin_write",
+    "create_space",
+];
+
+/// Which of [`PERMISSIONS`] a principal has on a resource, whether it is in the trash or not. For
+/// the user interface; a write decides again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities(u16);
+
+impl Capabilities {
+    /// What the owner of a space, a folder or a file has (§8.7): all but the last three.
+    pub const OWNER: Self = Self((1 << 10) - 1);
+
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        let has = move |(place, _): &(usize, &str)| self.0 & (1 << place) != 0;
+        let names = PERMISSIONS.into_iter().enumerate().filter(has);
+        names.map(|(_, name)| name)
+    }
+}
+
 /// The result of a check with everything it was based on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decision {
@@ -106,6 +179,8 @@ pub struct Decision {
     pub visible: bool,
     /// The resource or an ancestor is in the trash.
     pub trashed: bool,
+    /// Everything the principal may do here, not only what was asked.
+    pub capabilities: Capabilities,
     pub vector: ConsistencyVector,
     pub epochs: Epochs,
     /// `(schema type, version)` used, the target's first.
@@ -201,6 +276,7 @@ impl Base {
             expires_at_us: None,
             visible: false,
             trashed: false,
+            capabilities: Capabilities::default(),
             vector: self.vector.clone(),
             epochs: self.epochs,
             schemas: Vec::new(),
@@ -233,6 +309,12 @@ impl Base {
         } else {
             !self.link
         };
+        for (place, name) in PERMISSIONS.into_iter().enumerate() {
+            let defined = target.schema.permissions.contains_key(name);
+            if defined && grant(&nodes, 0, name, self.member, known).is_some() {
+                decision.capabilities.0 |= 1 << place;
+            }
+        }
         decision
     }
 }
@@ -244,6 +326,8 @@ pub struct Lookup {
     pub folder: Decision,
     /// The entries allowed, with the time the grant expires (microseconds since 1970).
     pub allowed: HashMap<Uuid, Option<i64>>,
+    /// What else the principal may do with them.
+    pub capabilities: HashMap<Uuid, Capabilities>,
 }
 
 /// Evaluate `name` on `chain[level]`. `member` is the computed relation of `core.tenant`.
@@ -355,8 +439,12 @@ impl Decisions {
         permission: &str,
         context: &ConsistencyVector,
     ) -> Result<Decision, Box<Error>> {
-        self.decide(tenant, principal, resource, permission, context, true)
-            .await
+        let started = Instant::now();
+        let decision = self
+            .decide(tenant, principal, resource, permission, context, true)
+            .await;
+        metrics::histogram!("cs_authz_check_seconds").record(started.elapsed().as_secs_f64());
+        decision
     }
 
     /// Like [`Self::check`] and never from the cache, for a write (§4.5).
@@ -442,6 +530,100 @@ impl Decisions {
             .await
     }
 
+    /// The epochs in force, for a consistency context.
+    pub async fn epochs(&self, tenant: TenantId) -> Result<Epochs, Box<Error>> {
+        if let Currency::Consumer(consumer) = &self.currency
+            && let Some(revision) = consumer.revision(tenant)
+        {
+            return Ok(Epochs {
+                global: revision.global_epoch,
+                tenant: revision.tenant_epoch,
+            });
+        }
+        let tenant = tenant.into_uuid();
+        let read = self.authz.read_snapshot(move |tx| {
+            Box::pin(async move { epochs(tx, &[Uuid::nil(), tenant]).await })
+        });
+        let found = read.await.map_err(|error| Box::new(error.into()))?;
+        let epoch = |scope| found.get(&scope).copied().unwrap_or(1);
+        Ok(Epochs {
+            global: epoch(Uuid::nil()),
+            tenant: epoch(tenant),
+        })
+    }
+
+    /// Wait until the projection has `context`, with a proof that it is recent.
+    pub(crate) async fn reach(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        context: &ConsistencyVector,
+    ) -> Result<(), Box<Error>> {
+        let nowhere = ResourceId::generate().map_err(Error::internal)?;
+        let nothing = Arc::new(Request::default());
+        self.current(tenant, principal, nowhere, "view", &nothing, context)
+            .await?;
+        Ok(())
+    }
+
+    /// Users who hold something directly on a resource that was shared with `user` or with a group
+    /// `user` is in, at most `limit` of them.
+    pub async fn collaborators(
+        &self,
+        tenant: TenantId,
+        user: Uuid,
+        context: &ConsistencyVector,
+        limit: i64,
+    ) -> Result<Vec<Uuid>, Box<Error>> {
+        let principal = Principal::User {
+            id: user,
+            session: None,
+        };
+        self.reach(tenant, principal, context).await?;
+        self.authz
+            .read_snapshot(move |tx| {
+                Box::pin(async move {
+                    Ok(sqlx::query_scalar(COLLABORATORS)
+                        .bind(tenant.as_uuid())
+                        .bind(user)
+                        .bind(limit)
+                        .fetch_all(tx.conn())
+                        .await?)
+                })
+            })
+            .await
+            .map_err(|error| Box::new(error.into()))
+    }
+
+    /// Spaces on which `principal` or a group it is in holds something, after `after` in the order
+    /// of their IDs. Only candidates: the caller checks each one.
+    pub(crate) async fn space_candidates(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        after: Uuid,
+        limit: i64,
+    ) -> Result<Vec<Uuid>, Box<Error>> {
+        let (statement, subject) = match principal {
+            Principal::User { id, .. } => (USER_SPACES, id),
+            Principal::Link { share, .. } => (LINK_SPACES, share),
+        };
+        self.authz
+            .read_snapshot(move |tx| {
+                Box::pin(async move {
+                    Ok(sqlx::query_scalar(statement)
+                        .bind(tenant.as_uuid())
+                        .bind(subject)
+                        .bind(after)
+                        .bind(limit)
+                        .fetch_all(tx.conn())
+                        .await?)
+                })
+            })
+            .await
+            .map_err(|error| Box::new(error.into()))
+    }
+
     /// Evaluate until the projection has what it needs, with a proof before and after
     /// that it is recent.
     async fn current(
@@ -453,10 +635,13 @@ impl Decisions {
         request: &Arc<Request>,
         context: &ConsistencyVector,
     ) -> Result<Lookup, Box<Error>> {
-        let end = Instant::now() + self.wait_budget;
+        let started = Instant::now();
+        let end = started + self.wait_budget;
         if let Currency::Consumer(consumer) = &self.currency {
             consumer.admit(tenant).await?;
         }
+        metrics::counter!("cs_authz_read_throughs_total").increment(1);
+        let mut waited = false;
         loop {
             let found = self
                 .evaluate(tenant, principal, target, permission, request, context)
@@ -466,11 +651,16 @@ impl Decisions {
                 if let Currency::Consumer(consumer) = &self.currency {
                     consumer.check(tenant)?;
                 }
+                if waited {
+                    metrics::histogram!("cs_authz_head_wait_seconds")
+                        .record(started.elapsed().as_secs_f64());
+                }
                 return Ok(found);
             }
             if Instant::now() >= end {
                 return Err(projection_behind().into());
             }
+            waited = true;
             tokio::time::sleep(BEHIND_POLL).await;
         }
     }
@@ -546,8 +736,11 @@ impl Decisions {
             let folder = base.decide(&chain, groups, permission, &mut HashMap::new());
             // Nothing hidden is answered from here: it must take as long as a missing resource.
             if folder.visible {
-                let allowed = HashMap::new();
-                return Ok(Some(Lookup { folder, allowed }));
+                return Ok(Some(Lookup {
+                    folder,
+                    allowed: HashMap::new(),
+                    capabilities: HashMap::new(),
+                }));
             }
         }
         if !request.entries.is_empty() {
@@ -566,6 +759,7 @@ impl Decisions {
         let mut chain: Vec<&Loaded> = chain.iter().collect();
         let folder = base.decide(&chain, groups, permission, &mut HashMap::new());
         let mut allowed = HashMap::new();
+        let mut capabilities = HashMap::new();
         if let Some(first) = entries.first() {
             chain.insert(0, first);
         }
@@ -576,10 +770,16 @@ impl Decisions {
             chain[0] = entry;
             let decision = base.decide(&chain, Vec::new(), permission, &mut known);
             if decision.require().is_ok() {
-                allowed.insert(entry.dependency.resource_id, decision.expires_at_us);
+                let id = entry.dependency.resource_id;
+                allowed.insert(id, decision.expires_at_us);
+                capabilities.insert(id, decision.capabilities);
             }
         }
-        Ok(Some(Lookup { folder, allowed }))
+        Ok(Some(Lookup {
+            folder,
+            allowed,
+            capabilities,
+        }))
     }
 
     /// The resources of `rows` in their order, with what the principal holds on them.
@@ -593,7 +793,7 @@ impl Decisions {
         let ids: Vec<Uuid> = rows.iter().map(|row| row.0).collect();
         let (statement, subject) = match principal {
             Principal::User { id, .. } => (USER_TUPLES, id),
-            Principal::Link(id) => (LINK_TUPLES, id),
+            Principal::Link { share, .. } => (LINK_TUPLES, share),
         };
         let tuples: Vec<(Uuid, String, String, Uuid, Option<i64>)> = sqlx::query_as(statement)
             .bind(tenant)
@@ -717,7 +917,7 @@ async fn held(
     let mut held = Held::new();
     for (resource, tuple) in tuples {
         let holds = match (principal, tuple.kind.as_str()) {
-            (Principal::User { id, .. }, "user") | (Principal::Link(id), "link") => {
+            (Principal::User { id, .. }, "user") | (Principal::Link { share: id, .. }, "link") => {
                 tuple.subject == id
             }
             (Principal::User { .. }, "group") => {
@@ -758,25 +958,32 @@ async fn base(
         link: false,
         principal_generation: None,
     };
-    match principal {
-        Principal::Link(_) => (base.active, base.link) = (true, true),
-        Principal::User { id, session } => {
-            let row: Option<(String, String, i64, bool)> = sqlx::query_as(
-                "SELECT status, kind, generation, EXISTS (SELECT 1 FROM proj_revoked_sessions s \
-                 WHERE s.tenant_id = $1 AND s.session_id = $3) \
-                 FROM proj_principals WHERE tenant_id = $1 AND principal_id = $2",
-            )
-            .bind(tenant)
-            .bind(id)
-            .bind(session)
-            .fetch_optional(tx.conn())
-            .await?;
-            if let Some((status, kind, generation, revoked)) = row {
-                base.principal_generation = Some(generation);
-                base.active = status == "active" && !revoked;
-                base.member = kind == "member";
-            }
+    let (user, session) = match principal {
+        Principal::User { id, session } => (id, session),
+        Principal::Link { member, .. } => {
+            base.link = true;
+            let Some(member) = member else {
+                base.active = true;
+                return Ok(Some(base));
+            };
+            (member.user, Some(member.session))
         }
+    };
+    let row: Option<(String, String, i64, bool)> = sqlx::query_as(
+        "SELECT status, kind, generation, EXISTS (SELECT 1 FROM proj_revoked_sessions s \
+         WHERE s.tenant_id = $1 AND s.session_id = $3) \
+         FROM proj_principals WHERE tenant_id = $1 AND principal_id = $2",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(session)
+    .fetch_optional(tx.conn())
+    .await?;
+    if let Some((status, kind, generation, revoked)) = row {
+        let member = kind == "member";
+        base.principal_generation = Some(generation);
+        base.active = status == "active" && !revoked && (member || !base.link);
+        base.member = member && !base.link;
     }
     Ok(Some(base))
 }

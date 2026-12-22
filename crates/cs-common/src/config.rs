@@ -1450,11 +1450,15 @@ impl Config {
         if !self.domains.contains_key(&DomainId::Authz) {
             return Vec::new();
         }
-        let mut missing: Vec<String> = [DomainId::Identity, DomainId::Resources]
-            .into_iter()
-            .filter(|domain| !self.domains.contains_key(domain))
-            .map(|domain| format!("domains.{domain}: required by the api role with domains.authz"))
-            .collect();
+        let mut missing: Vec<String> = [
+            DomainId::Identity,
+            DomainId::Resources,
+            DomainId::Operations,
+        ]
+        .into_iter()
+        .filter(|domain| !self.domains.contains_key(domain))
+        .map(|domain| format!("domains.{domain}: required by the api role with domains.authz"))
+        .collect();
         if self.kms.is_none() {
             missing.push("kms: section required by the api role with domains.authz".to_owned());
         }
@@ -2172,11 +2176,11 @@ projection_lag_bound_ms = 1500",
         let authz = format!("{}\n[domains.authz]\n{url}\n", good());
         let config = Config::from_toml_str(&authz).unwrap();
         let message = config.check_profile(false).unwrap_err().to_string();
-        for missing in ["domains.resources", "cluster.id"] {
+        for missing in ["domains.resources", "domains.operations", "cluster.id"] {
             assert!(message.contains(missing), "{missing}: {message}");
         }
         let complete = format!(
-            "{authz}[domains.resources]\n{url}\n\
+            "{authz}[domains.resources]\n{url}\n[domains.operations]\n{url}\n\
              [cluster]\nid = \"0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\"\n"
         );
         let config = Config::from_toml_str(&complete).unwrap();

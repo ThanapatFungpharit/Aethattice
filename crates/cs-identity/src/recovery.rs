@@ -1187,6 +1187,57 @@ pub async fn create_email_request(
     }
 }
 
+/// Record a request for the link of hash `link`. Returns from when it can be used, in microseconds
+/// since 1970.
+pub(crate) async fn request_by_email_in(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    user: UserId,
+    wait_secs: i64,
+    user_agent: Option<String>,
+    actor: &str,
+    link: &TokenHash,
+) -> Result<i64, DbError> {
+    let request_id = cs_common::id::new_random128()?;
+    let active: Option<bool> = sqlx::query_scalar(
+        "SELECT u.status = 'active' AND t.state = 'active' FROM users u \
+         JOIN tenants t ON t.tenant_id = u.tenant_id \
+         WHERE u.tenant_id = $1 AND u.user_id = $2 FOR SHARE OF u",
+    )
+    .bind(tenant.as_uuid())
+    .bind(user.as_uuid())
+    .fetch_optional(tx.conn())
+    .await?;
+    if active != Some(true) {
+        return Err(DbError::app(not_found_user().into_inner()));
+    }
+    let available_at_us: i64 = sqlx::query_scalar(
+        "INSERT INTO recovery_requests (tenant_id, request_id, user_id, method, \
+           state, not_before, link_hash, requester_user_agent, version) \
+         VALUES ($1, $2, $3, 'email', 'pending', \
+           now() + make_interval(secs => $4::float8), $5, $6, 1) \
+         RETURNING (extract(epoch FROM not_before) * 1000000)::bigint",
+    )
+    .bind(tenant.as_uuid())
+    .bind(request_id)
+    .bind(user.as_uuid())
+    .bind(wait_secs as f64)
+    .bind(link.as_bytes().as_slice())
+    .bind(user_agent)
+    .fetch_one(tx.conn())
+    .await?;
+    recovery_event(
+        tx,
+        tenant,
+        user,
+        request_id,
+        "identity.recovery.requested",
+        if actor == "admin" { "admin" } else { "email" },
+    )
+    .await?;
+    Ok(available_at_us)
+}
+
 /// [`create_email_request`] with an idempotency record storing `reply` (plain: the `202`
 /// carries no secret; the link never leaves the node's delivery queue, rev 13).
 #[allow(clippy::too_many_arguments)]
@@ -1202,48 +1253,14 @@ pub(crate) async fn create_email_request_idem(
 ) -> AuthResult<Ran<Secret<String>>> {
     let link = token::generate(tenant).map_err(Error::internal)?;
     let lhash = link.hash;
-    let request_id = cs_common::id::new_random128().map_err(Error::internal)?;
     let ran = crate::idem::run(
         pool,
         idem,
         move |tx| {
             let ua = requester_user_agent.clone();
             Box::pin(async move {
-                let active: Option<bool> = sqlx::query_scalar(
-                    "SELECT u.status = 'active' AND t.state = 'active' FROM users u \
-                     JOIN tenants t ON t.tenant_id = u.tenant_id \
-                     WHERE u.tenant_id = $1 AND u.user_id = $2 FOR SHARE OF u",
-                )
-                .bind(tenant.as_uuid())
-                .bind(user.as_uuid())
-                .fetch_optional(tx.conn())
-                .await?;
-                if active != Some(true) {
-                    return Err(DbError::app(not_found_user().into_inner()));
-                }
-                sqlx::query(
-                    "INSERT INTO recovery_requests (tenant_id, request_id, user_id, method, \
-                       state, not_before, link_hash, requester_user_agent, version) \
-                     VALUES ($1, $2, $3, 'email', 'pending', \
-                       now() + make_interval(secs => $4::float8), $5, $6, 1)",
-                )
-                .bind(tenant.as_uuid())
-                .bind(request_id)
-                .bind(user.as_uuid())
-                .bind(wait_secs as f64)
-                .bind(lhash.as_bytes().as_slice())
-                .bind(ua)
-                .execute(tx.conn())
-                .await?;
-                recovery_event(
-                    tx,
-                    tenant,
-                    user,
-                    request_id,
-                    "identity.recovery.requested",
-                    if actor == "admin" { "admin" } else { "email" },
-                )
-                .await?;
+                let agent = ua.clone();
+                request_by_email_in(tx, tenant, user, wait_secs, agent, actor, &lhash).await?;
                 Ok(())
             })
         },

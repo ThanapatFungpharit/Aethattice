@@ -156,14 +156,14 @@ impl Valkey {
     }
 
     /// `INCR` the window counters and set their expiry; `None` when Valkey is unavailable.
-    async fn incr(&self, keys: &[String]) -> Option<Vec<i64>> {
+    async fn incr(&self, keys: &[String], window_secs: i64) -> Option<Vec<i64>> {
         let mut c = self.conn().await?;
         let mut pipe = redis::pipe();
         for k in keys {
             pipe.cmd("INCR").arg(k);
             pipe.cmd("EXPIRE")
                 .arg(k)
-                .arg(2 * WINDOW_SECS)
+                .arg(2 * window_secs)
                 .arg("NX")
                 .ignore();
         }
@@ -171,6 +171,26 @@ impl Valkey {
             .await
             .ok()?;
         r.ok()
+    }
+
+    /// A failure leaves the attempts counted.
+    async fn decr(&self, keys: &[String], window_secs: i64) {
+        let Some(mut connection) = self.conn().await else {
+            return;
+        };
+        let mut pipe = redis::pipe();
+        for key in keys {
+            pipe.cmd("DECR").arg(key).ignore();
+            pipe.cmd("EXPIRE")
+                .arg(key)
+                .arg(2 * window_secs)
+                .arg("NX")
+                .ignore();
+        }
+        let sent = pipe.query_async::<()>(&mut connection);
+        if !matches!(tokio::time::timeout(VALKEY_TIMEOUT, sent).await, Ok(Ok(()))) {
+            tracing::debug!("an attempt could not be taken back");
+        }
     }
 }
 
@@ -182,6 +202,7 @@ pub type UnixMsClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// The limiter (one per node).
 pub struct RateLimiter {
     limits: RateLimits,
+    window_secs: i64,
     valkey: Option<Valkey>,
     local: StdMutex<HashMap<String, i64>>,
     clock_unix_ms: UnixMsClock,
@@ -215,6 +236,7 @@ impl RateLimiter {
         };
         Ok(Self {
             limits,
+            window_secs: WINDOW_SECS,
             valkey,
             local: StdMutex::new(HashMap::new()),
             clock_unix_ms: Arc::new(unix_ms),
@@ -225,6 +247,7 @@ impl RateLimiter {
     pub fn local_only(limits: RateLimits) -> Self {
         Self {
             limits,
+            window_secs: WINDOW_SECS,
             valkey: None,
             local: StdMutex::new(HashMap::new()),
             clock_unix_ms: Arc::new(unix_ms),
@@ -240,6 +263,33 @@ impl RateLimiter {
         self
     }
 
+    /// Count over windows of another length (default: [`WINDOW_SECS`]).
+    pub fn with_window(mut self, window_secs: i64) -> Self {
+        self.window_secs = window_secs.max(1);
+        self
+    }
+
+    /// Take back one attempt that [`Self::check`] counted, for limits on failures only. Counting
+    /// first keeps attempts made at the same time within the limit.
+    pub async fn forgive(&self, keys: &[Key], counted_by: Backend) {
+        let window = (self.clock_unix_ms)().div_euclid(self.window_secs * 1000);
+        let keys = keys.iter().map(|key| key.redis_key(window));
+        match (counted_by, &self.valkey) {
+            (Backend::Valkey, Some(valkey)) => {
+                valkey
+                    .decr(&keys.collect::<Vec<_>>(), self.window_secs)
+                    .await;
+            }
+            _ => {
+                if let Ok(mut local) = self.local.lock() {
+                    for key in keys {
+                        local.entry(key).and_modify(|count| *count -= 1);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn limits(&self) -> RateLimits {
         self.limits
     }
@@ -252,13 +302,14 @@ impl RateLimiter {
     }
 
     async fn check_at(&self, keys: &[Key], now_ms: i64) -> AuthResult<Backend> {
-        let window = now_ms.div_euclid(WINDOW_SECS * 1000);
-        let retry = u64::try_from((window + 1) * WINDOW_SECS * 1000 - now_ms)
+        let millis = self.window_secs * 1000;
+        let window = now_ms.div_euclid(millis);
+        let retry = u64::try_from((window + 1) * millis - now_ms)
             .unwrap_or(1000)
             .max(1);
         let rkeys: Vec<String> = keys.iter().map(|k| k.redis_key(window)).collect();
         if let Some(v) = &self.valkey
-            && let Some(counts) = v.incr(&rkeys).await
+            && let Some(counts) = v.incr(&rkeys, self.window_secs).await
             && counts.len() == keys.len()
         {
             let over = keys

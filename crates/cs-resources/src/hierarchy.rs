@@ -32,6 +32,8 @@ pub struct WriteContext<'a> {
     pub tenant: TenantId,
     /// `None` for system actions.
     pub actor: Option<Uuid>,
+    /// The member behind `actor` when that is a link share of audience `tenant`.
+    pub member: Option<Uuid>,
     pub bucketing: BucketingPolicy,
     pub authority: Authority<'a>,
 }
@@ -55,6 +57,23 @@ pub struct Written {
     pub space_id: ResourceId,
     /// Committed outbox positions; empty when nothing had to change.
     pub outbox: Vec<OutboxPosition>,
+}
+
+/// Tuples that a mutation writes and deletes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TupleChange {
+    pub added: Vec<Tuple>,
+    pub removed: Vec<Tuple>,
+}
+
+impl Written {
+    pub(crate) fn new(resource: Resource, space_id: ResourceId, event: OutboxPosition) -> Self {
+        Self {
+            resource,
+            space_id,
+            outbox: vec![event],
+        }
+    }
 }
 
 /// Saga step S1: insert the resource in `creating`, with its owner tuple. No caller can see it.
@@ -145,7 +164,10 @@ pub async fn activate(
     if resource_type.container {
         folder::create_layout(tx, ctx.tenant, resource).await?;
     }
-    let tuples = load_tuples(tx, ctx.tenant, resource).await?;
+    let tuples = TupleChange {
+        added: load_tuples(tx, ctx.tenant, resource).await?,
+        removed: Vec::new(),
+    };
     let (after, event) = record(tx, ctx, Operation::Created, &before, after, tuples).await?;
     let mut outbox = vec![append_event(tx, Operation::Created, &event).await?];
     if let Some(kind) = space {
@@ -414,7 +436,7 @@ async fn report(
 
 /// Lock the resource being changed and compare it with the decision. `not_found` when no caller can
 /// see it.
-async fn lock_target(
+pub(crate) async fn lock_target(
     tx: &mut DomainTx,
     ctx: &WriteContext<'_>,
     resource: ResourceId,
@@ -431,7 +453,7 @@ async fn lock_target(
 
 /// Lock a resource for a write and return it with its space. `not_found` when no caller can see it,
 /// `resource_trashed` when an ancestor is trashed; its own state is the caller's to check.
-async fn lock_visible(
+pub(crate) async fn lock_visible(
     tx: &mut DomainTx,
     ctx: &WriteContext<'_>,
     resource: ResourceId,
@@ -465,7 +487,10 @@ async fn check_accepts(tx: &mut DomainTx, parent: &Chain, child: &str) -> Result
     Ok(())
 }
 
-fn check_version(resource: &Resource, expected: Option<i64>) -> Result<(), ResourceError> {
+pub(crate) fn check_version(
+    resource: &Resource,
+    expected: Option<i64>,
+) -> Result<(), ResourceError> {
     match expected {
         Some(version) if version != resource.version => Err(ResourceError::PreconditionFailed),
         _ => Ok(()),
@@ -476,7 +501,7 @@ fn container_height(resource: &Resource, resource_type: &ResourceType) -> Option
     resource_type.container.then_some(resource.container_height)
 }
 
-fn unchanged(resource: Resource, space_id: ResourceId) -> Written {
+pub(crate) fn unchanged(resource: Resource, space_id: ResourceId) -> Written {
     Written {
         resource,
         space_id,
@@ -513,7 +538,7 @@ async fn load_tuples(
         .collect())
 }
 
-async fn append_event(
+pub(crate) async fn append_event(
     tx: &mut DomainTx,
     operation: Operation,
     event: &ResourceEvent,
@@ -532,7 +557,8 @@ async fn finish(
     space_id: ResourceId,
     candidate: Option<ResourceId>,
 ) -> Result<Written, DbError> {
-    let (resource, event) = record(tx, ctx, operation, before, after, Vec::new()).await?;
+    let (resource, event) =
+        record(tx, ctx, operation, before, after, TupleChange::default()).await?;
     let outbox = vec![append_event(tx, operation, &event).await?];
     report(tx, ctx, candidate).await?;
     Ok(Written {
@@ -543,13 +569,13 @@ async fn finish(
 }
 
 /// Write the journal entry and the resource row. Returns the row as stored and its event.
-async fn record(
+pub(crate) async fn record(
     tx: &mut DomainTx,
     ctx: &WriteContext<'_>,
     operation: Operation,
     before: &Resource,
     mut after: Resource,
-    tuples_added: Vec<Tuple>,
+    tuples: TupleChange,
 ) -> Result<(Resource, ResourceEvent), DbError> {
     after.version = before.version + 1;
     // A resource in `creating` never existed for the journal.
@@ -565,7 +591,7 @@ async fn record(
     )
     .await?;
     update_row(tx, before.version, &mut after, position).await?;
-    let event = ResourceEvent::new(&after, ctx.actor, position, tuples_added);
+    let event = ResourceEvent::new(&after, ctx, position, tuples);
     Ok((after, event))
 }
 
@@ -579,7 +605,7 @@ async fn update_row(
         "UPDATE resources SET parent_id = $3, name = $4, sort_key = $5, state = $6, trashed_by = $7, \
          trashed_at = CASE WHEN $6 = 'trashed' THEN COALESCE(trashed_at, now()) END, \
          generation = $8, last_journal_shard = $9, last_journal_seq = $10, modified_at = now(), \
-         version = $11 \
+         version = $11, acl_version = $13, inherit = $14 \
          WHERE tenant_id = $1 AND resource_id = $2 AND version = $12 \
          RETURNING (extract(epoch FROM modified_at) * 1000000)::bigint, \
                    (extract(epoch FROM trashed_at) * 1000000)::bigint",
@@ -596,6 +622,8 @@ async fn update_row(
     .bind(position.sequence)
     .bind(after.version)
     .bind(expected_version)
+    .bind(after.acl_version)
+    .bind(after.inherit)
     .fetch_optional(tx.conn())
     .await?;
     // The row is locked FOR UPDATE, so no other writer can have changed the version.

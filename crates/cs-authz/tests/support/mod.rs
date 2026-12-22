@@ -56,6 +56,7 @@ pub fn context<'a>(tenant: TenantId, actor: UserId, authority: Authority<'a>) ->
     WriteContext {
         tenant,
         actor: Some(actor.into_uuid()),
+        member: None,
         bucketing: BucketingPolicy::from_policy(&Policy::default()),
         authority,
     }
@@ -177,6 +178,27 @@ impl Env {
         })
         .await;
         resource
+    }
+
+    /// Another user, past the first sign-in.
+    pub async fn user(&mut self, login: &str, kind: UserKind) -> UserId {
+        let user = NewUser {
+            login: login.into(),
+            kind,
+            display_name: None,
+        };
+        let user = self.admin.create_user(self.tenant, user).await.unwrap();
+        drain(&mut self.updater).await;
+        let activate = self.domains.pool(&DomainId::Authz).transaction(|tx| {
+            Box::pin(async move {
+                sqlx::query("UPDATE proj_principals SET status = 'active'")
+                    .execute(tx.conn())
+                    .await?;
+                Ok(())
+            })
+        });
+        activate.await.unwrap();
+        user.user_id
     }
 
     pub async fn trash(&self, resource: ResourceId) {
