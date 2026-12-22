@@ -284,11 +284,23 @@ async fn lock(
     ctx: &WriteContext<'_>,
     resource: ResourceId,
 ) -> Result<(Resource, ResourceId), DbError> {
-    let (found, space) = hierarchy::lock_visible(tx, ctx, resource).await?;
-    if found.type_name == types::TENANT {
+    not_tenant(hierarchy::lock_visible(tx, ctx, resource).await?)
+}
+
+/// The same for ending a share or link: it must not wait until a trashed folder is restored.
+async fn lock_to_end(
+    tx: &mut DomainTx,
+    ctx: &WriteContext<'_>,
+    resource: ResourceId,
+) -> Result<(Resource, ResourceId), DbError> {
+    not_tenant(hierarchy::lock_anywhere(tx, ctx, resource).await?)
+}
+
+fn not_tenant(found: (Resource, ResourceId)) -> Result<(Resource, ResourceId), DbError> {
+    if found.0.type_name == types::TENANT {
         return Err(ResourceError::NotFound.into());
     }
-    Ok((found, space))
+    Ok(found)
 }
 
 fn require_active(resource: &Resource) -> Result<(), ResourceError> {
@@ -456,21 +468,44 @@ pub async fn create_share(
     Ok((share, Written::new(after, space_id, position)))
 }
 
-/// Give a share another role. `may_own`: the caller's decision covers `own`, which giving or taking
-/// the owner role needs.
+/// Another role for a share, and what was found out for it before the write.
+#[derive(Debug, Clone, Copy)]
+pub struct NewRole {
+    pub role: Role,
+    /// The role the share had then. The write is refused when it has another one by now.
+    pub seen: Option<Role>,
+    /// The caller's decision covers `own`, which giving or taking the owner role needs.
+    pub may_own: bool,
+    /// The share is for a guest, or for a group with one.
+    pub to_guest: bool,
+}
+
+/// Give a share another role.
 pub async fn change_role(
     tx: &mut DomainTx,
     ctx: &WriteContext<'_>,
     resource: ResourceId,
     share_id: Uuid,
-    role: Role,
-    may_own: bool,
+    new: NewRole,
 ) -> Result<(Share, Written), DbError> {
+    let NewRole {
+        role,
+        seen,
+        may_own,
+        to_guest,
+    } = new;
     let (before, space_id) = lock(tx, ctx, resource).await?;
     let mut share = share(tx, ctx.tenant, resource, share_id)
         .await?
         .ok_or(ResourceError::NotFound)?;
+    if seen != Some(share.role) {
+        return Err(ResourceError::StaleDecision.into());
+    }
     check_own(&[share.role, role], may_own)?;
+    if to_guest && role > share.role && !tenant_policy::read(tx, ctx.tenant).await?.external_sharing
+    {
+        return Err(ResourceError::ExternalSharingDisabled.into());
+    }
     if share.role == role {
         return Ok((share, hierarchy::unchanged(before, space_id)));
     }
@@ -509,7 +544,7 @@ pub async fn end_share(
     ending: Ending,
     may_own: bool,
 ) -> Result<Written, DbError> {
-    let (before, space_id) = lock(tx, ctx, resource).await?;
+    let (before, space_id) = lock_to_end(tx, ctx, resource).await?;
     let share = share(tx, ctx.tenant, resource, share_id)
         .await?
         .ok_or(ResourceError::NotFound)?;
@@ -674,7 +709,7 @@ pub async fn end_link(
     share_id: Uuid,
     ending: Ending,
 ) -> Result<Written, DbError> {
-    let (before, space_id) = lock(tx, ctx, resource).await?;
+    let (before, space_id) = lock_to_end(tx, ctx, resource).await?;
     let sql = format!(
         "UPDATE link_shares SET state = $4, modified_at = now(), version = version + 1 \
          WHERE tenant_id = $1 AND resource_id = $2 AND share_id = $3 AND state = 'active' \
@@ -766,8 +801,11 @@ pub async fn set_tenant_role(
     if holds {
         change.added.push(tuple);
     } else {
-        let admins = holders.iter().filter(|one| one.0 == TenantRole::Admin);
-        if role == TenantRole::Admin && admins.count() == 1 {
+        // A group does not count: it can be empty.
+        let another = |one: &(TenantRole, Subject)| {
+            one.0 == TenantRole::Admin && matches!(one.1, Subject::User(_)) && one.1 != subject
+        };
+        if role == TenantRole::Admin && !holders.iter().any(another) {
             return Err(ResourceError::LastAdmin.into());
         }
         change.removed.push(tuple);

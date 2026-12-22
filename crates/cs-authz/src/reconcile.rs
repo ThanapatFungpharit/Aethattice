@@ -390,6 +390,10 @@ impl std::fmt::Debug for ProjectionReconciler {
     }
 }
 
+/// Failures in a row, the last one with a single hash code, after which that one waits for the next
+/// pass: at least a minute.
+const MAX_SLICE_FAILURES: u32 = 12;
+
 impl ProjectionReconciler {
     pub fn new(
         writer: Writer,
@@ -420,6 +424,7 @@ impl ProjectionReconciler {
     /// is lost; other errors leave their slice for later.
     pub async fn run(&self, period: Duration) -> AuthzError {
         let mut width: i32 = 256;
+        let mut failures = 0;
         loop {
             let (mut at, mut found) = match self.resume().await {
                 Ok(state) => state,
@@ -439,6 +444,7 @@ impl ProjectionReconciler {
                         let share = f64::from(end - at) / f64::from(CODES);
                         let pace = period.mul_f64(share / 2.0);
                         at = end;
+                        failures = 0;
                         if pass.compared > BATCH && width > 1 {
                             width /= 2;
                         } else if pass.compared < BATCH / 4 && width < 1_024 {
@@ -456,6 +462,14 @@ impl ProjectionReconciler {
                     Err(error) => {
                         tracing::warn!(%error, from = at, "projection reconciler: slice failed");
                         metrics::counter!("cs_authz_reconciler_failures_total").increment(1);
+                        failures += 1;
+                        if width == 1 && failures >= MAX_SLICE_FAILURES {
+                            // One bad row must not keep the others from being compared.
+                            tracing::error!(%error, from = at, "projection reconciler: slice skipped");
+                            metrics::counter!("cs_authz_reconciler_skipped_total").increment(1);
+                            at = end;
+                            failures = 0;
+                        }
                         width = (width / 2).max(1);
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }

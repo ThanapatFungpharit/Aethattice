@@ -466,6 +466,23 @@ pub(crate) async fn lock_visible(
     Ok((found, space))
 }
 
+/// The same for ending somebody's access, which is possible wherever the resource is.
+pub(crate) async fn lock_anywhere(
+    tx: &mut DomainTx,
+    ctx: &WriteContext<'_>,
+    resource: ResourceId,
+) -> Result<(Resource, ResourceId), DbError> {
+    let found = lock_target(tx, ctx, resource).await?;
+    let space = match found.parent_id {
+        Some(parent) => Chain::lock(tx, ctx.tenant, parent, ctx.authority)
+            .await?
+            .ok_or(ResourceError::NotFound)?
+            .space(),
+        None => resource,
+    };
+    Ok((found, space))
+}
+
 /// Lock a container and its ancestors; all of them have to be active.
 async fn destination(
     tx: &mut DomainTx,

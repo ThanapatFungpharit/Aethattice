@@ -18,11 +18,11 @@ const DUE: [&str; 2] = [
     "SELECT due.* FROM generate_series(0, 15) AS bucket, LATERAL ( \
        SELECT tenant_id, resource_id, share_id FROM shares \
        WHERE (yb_hash_code(tenant_id, resource_id) % 16) = bucket \
-       AND state = 'active' AND expires_at <= now() ORDER BY expires_at LIMIT $1) AS due",
+       AND state = 'active' AND expires_at <= now() ORDER BY expires_at LIMIT $1 OFFSET $2) AS due",
     "SELECT due.* FROM generate_series(0, 15) AS bucket, LATERAL ( \
        SELECT tenant_id, resource_id, share_id FROM link_shares \
        WHERE (yb_hash_code(tenant_id, token_hash) % 16) = bucket \
-       AND state = 'active' AND expires_at <= now() ORDER BY expires_at LIMIT $1) AS due",
+       AND state = 'active' AND expires_at <= now() ORDER BY expires_at LIMIT $1 OFFSET $2) AS due",
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -37,28 +37,41 @@ pub struct Expired {
 /// End what is due, one transaction each: they belong to different resources and tenants.
 pub async fn end_due(pool: &DomainPool, bucketing: BucketingPolicy) -> Result<Expired, DbError> {
     let mut pass = Expired::default();
+    let limit = BATCH / 16;
     for (statement, is_link) in DUE.into_iter().zip([false, true]) {
-        let due: Vec<(Uuid, Uuid, Uuid)> = pool
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    Ok(sqlx::query_as(statement)
-                        .bind(BATCH / 16)
-                        .fetch_all(tx.conn())
-                        .await?)
+        // What cannot be ended stays the oldest. It must not hide what comes after it.
+        let mut skip = 0;
+        loop {
+            let due: Vec<(Uuid, Uuid, Uuid)> = pool
+                .transaction(move |tx| {
+                    Box::pin(async move {
+                        Ok(sqlx::query_as(statement)
+                            .bind(limit)
+                            .bind(skip)
+                            .fetch_all(tx.conn())
+                            .await?)
+                    })
                 })
-            })
-            .await?;
-        pass.more |= due.len() >= usize::try_from(BATCH / 16).unwrap_or(usize::MAX);
-        for (tenant, resource, share) in due {
-            match end(pool, bucketing, (tenant, resource, share), is_link).await {
-                Ok(()) => pass.ended += 1,
-                // Revoked meanwhile.
-                Err(ResourceError::NotFound) => {}
-                Err(error) => {
-                    pass.failed += 1;
-                    tracing::warn!(%tenant, %resource, %share, %error, "an expired share was not ended");
+                .await?;
+            let full = i64::try_from(due.len()).unwrap_or(i64::MAX) >= limit;
+            let mut left = 0;
+            for (tenant, resource, share) in due {
+                match end(pool, bucketing, (tenant, resource, share), is_link).await {
+                    Ok(()) => pass.ended += 1,
+                    // Revoked meanwhile, or the resource is gone.
+                    Err(ResourceError::NotFound) => left += 1,
+                    Err(error) => {
+                        left += 1;
+                        pass.failed += 1;
+                        tracing::warn!(%tenant, %resource, %share, %error, "an expired share was not ended");
+                    }
                 }
             }
+            if !full || left == 0 {
+                pass.more |= full;
+                break;
+            }
+            skip += left;
         }
     }
     Ok(pass)

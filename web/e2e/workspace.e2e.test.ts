@@ -164,7 +164,8 @@ describe("spaces and folders (M2 §8.3)", () => {
   it("moves many at once and reports every item", async () => {
     const target = await folder("Archive", space);
     const items = (await admin.resources.listChildren(docs.id)).items.map((r) => r.id);
-    const missing = globalThis.crypto.randomUUID();
+    // An ID in the format of the platform (UUIDv7) that names nothing.
+    const missing = target.id.slice(0, -12) + globalThis.crypto.randomUUID().slice(-12);
     const started = await admin.resources.bulkMove([...items, missing], target.id);
     const outcome = await admin.resources.followBulkMove(started.operation_id, { timeoutMs: 40_000 });
     expect(outcome.map((o) => [o.resource_id, o.problem?.code])).toEqual([...items.map((id) => [id, undefined]), [missing, "not_found"]]);

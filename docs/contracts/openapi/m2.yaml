@@ -1255,7 +1255,7 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/Share' } } }
         default: { $ref: '#/components/responses/Problem' }
       x-cs-permission: share (the Owner role also needs own)
-      x-cs-step-up: when the subject is a guest
+      x-cs-step-up: when the subject is a guest, or a group with one
       x-cs-ctx-out: true
       x-cs-errors: [not_found, permission_denied, resource_trashed, permission_denied/external_sharing_disabled, quota_exceeded]
   /resources/{id}/shares/{share_id}:
@@ -1277,8 +1277,9 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/Share' } } }
         default: { $ref: '#/components/responses/Problem' }
       x-cs-permission: share
+      x-cs-step-up: when the role of a guest, or of a group with one, is raised
       x-cs-ctx-out: true
-      x-cs-errors: [not_found, permission_denied]
+      x-cs-errors: [not_found, permission_denied, permission_denied/external_sharing_disabled]
     delete:
       operationId: revokeShare
       parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]

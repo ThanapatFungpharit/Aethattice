@@ -140,7 +140,20 @@ async fn a_share_gives_its_role_until_the_last_one_ends() {
         {
             env.try_system(move |tx, ctx| {
                 Box::pin(async move {
-                    let changed = sharing::change_role(tx, &ctx, folder, share, role, may_own);
+                    let now = sharing::share(tx, ctx.tenant, folder, share).await?;
+                    let seen = now.map(|now| now.role);
+                    let changed = sharing::change_role(
+                        tx,
+                        &ctx,
+                        folder,
+                        share,
+                        sharing::NewRole {
+                            role,
+                            seen,
+                            may_own,
+                            to_guest: false,
+                        },
+                    );
                     Ok(changed.await?.0.role)
                 })
             })
@@ -267,6 +280,28 @@ async fn the_tenant_policy_limits_guests_and_links() {
     let disabled = create(&env, link(3, Role::Viewer)).await.unwrap_err();
     let link_disabled = Some("link_sharing_disabled".to_owned());
     assert_eq!(code(disabled), (ErrorCode::PermissionDenied, link_disabled));
+    // A guest gets no higher role either, but a lower one.
+    let given = to_guest.share_id;
+    for (role, refused) in [(Role::Editor, true), (Role::Viewer, false)] {
+        let changed = env.try_system(move |tx, ctx| {
+            Box::pin(async move {
+                let new = sharing::NewRole {
+                    role,
+                    seen: Some(Role::Viewer),
+                    may_own: false,
+                    to_guest: true,
+                };
+                sharing::change_role(tx, &ctx, folder, given, new).await?;
+                Ok(())
+            })
+        });
+        let changed = changed.await;
+        assert_eq!(changed.is_err(), refused, "{changed:?}");
+        if let Err(error) = changed {
+            let external = Some("external_sharing_disabled".to_owned());
+            assert_eq!(code(error), (ErrorCode::PermissionDenied, external));
+        }
+    }
     to_guest.share_id = id();
     let disabled = env.share(folder, &to_guest).await.unwrap_err();
     let external_disabled = Some("external_sharing_disabled".to_owned());
@@ -376,6 +411,9 @@ async fn a_tenant_keeps_an_admin() {
     set(&env, TenantRole::Auditor, Subject::User(ann), true)
         .await
         .unwrap();
+    // A group may have no members, so it does not replace the last user.
+    let group = Subject::Group(id());
+    set(&env, TenantRole::Admin, group, true).await.unwrap();
     let last = set(&env, TenantRole::Admin, Subject::User(owner), false).await;
     assert_eq!(code(last.unwrap_err()).0, ErrorCode::Conflict);
     drain(&mut env.updater).await;
@@ -390,6 +428,7 @@ async fn a_tenant_keeps_an_admin() {
     set(&env, TenantRole::Admin, Subject::User(owner), false)
         .await
         .unwrap();
+    set(&env, TenantRole::Admin, group, false).await.unwrap();
     // The tenant itself cannot be shared.
     let shared = env
         .share(root, &share(Subject::User(ann), Role::Viewer))

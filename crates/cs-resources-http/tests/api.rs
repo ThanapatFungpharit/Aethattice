@@ -650,12 +650,12 @@ async fn administrators_manage_users_groups_roles_and_policy() {
         (&json!("nia@example.com"), &json!(true))
     );
     // A read can be made to depend on the change of a user.
-    let people = |token: &str| api.call("GET", "/directory/users").by(&admin).after(token);
-    people(context(&changed)).send().await.ok(200);
+    let spaces = |token: &str| api.call("GET", "/spaces").by(&admin).after(token);
+    spaces(context(&changed)).send().await.ok(200);
     let held = api.hold_projection().await;
     let disable = change(&changed, json!({ "state": "disabled" }));
     let disabled = disable.send().await.ok(200);
-    let early = people(context(&disabled)).send().await;
+    let early = spaces(context(&disabled)).send().await;
     assert_eq!(early.problem(), "projection_behind");
     drop(held);
     assert_eq!(disabled["state"], "disabled");
@@ -712,6 +712,25 @@ async fn administrators_manage_users_groups_roles_and_policy() {
     let gone = api.call("DELETE", one).by(&admin).send().await;
     assert_eq!(gone.problem(), "not_found");
 
+    // A guest in a group of administrators is still no administrator.
+    let group_role = format!(
+        "/admin/roles/admin/members/{}",
+        made["id"].as_str().unwrap()
+    );
+    let group_role = api.call("PUT", group_role).by(&admin);
+    let group_role = group_role.body(json!({ "kind": "group" })).send().await;
+    group_role.ok(204);
+    let joined = api
+        .call("PUT", format!("{members}/{}", guest.id))
+        .by(&admin)
+        .body(json!({ "kind": "user" }))
+        .send()
+        .await;
+    let after = joined.context.clone().unwrap();
+    joined.ok(204);
+    let visit = api.call("GET", "/admin/users").by(&guest).after(&after);
+    assert_eq!(visit.send().await.problem(), "not_found");
+
     // The last direct administrator stays.
     let own = format!("/admin/roles/admin/members/{}", admin.id);
     let last = api.call("DELETE", own).by(&admin).send().await;
@@ -728,7 +747,7 @@ async fn administrators_manage_users_groups_roles_and_policy() {
         .send()
         .await
         .ok(200);
-    assert_eq!(roles["items"].as_array().unwrap().len(), 2);
+    assert_eq!(roles["items"].as_array().unwrap().len(), 3);
     let to_guest = format!("/admin/roles/admin/members/{}", guest.id);
     let to_guest = api
         .call("PUT", to_guest)
@@ -766,6 +785,8 @@ async fn administrators_manage_users_groups_roles_and_policy() {
     assert_eq!(refused.problem(), "link_sharing_disabled");
 
     api.make_stale(&admin).await;
+    // Also for seeing the token of an earlier request again.
+    assert_eq!(link().send().await.problem(), "step_up_required");
     let stale = json!({ "login": "late", "kind": "member" });
     let stale = api
         .call("POST", "/admin/users")
@@ -830,5 +851,58 @@ async fn guests_see_only_whom_they_work_with() {
         .send()
         .await;
     assert_eq!(linked.problem(), "permission_denied");
+    api.cleanup().await;
+}
+
+#[tokio::test]
+async fn giving_a_guest_more_needs_a_step_up_and_the_policy() {
+    let Some(api) = Api::new().await else { return };
+    let owner = api.user("owner", UserKind::Member).await;
+    let guest = api.user("guest", UserKind::Guest).await;
+    api.make_admin(&owner).await;
+    let space = api.space(&owner, "Team").await;
+    let folder = api.folder(&owner, &space, "Plans").await;
+    let mut group = api.call("POST", "/admin/groups").by(&owner);
+    group = group.body(json!({ "name": "Partners" }));
+    let mut made = group.send().await;
+    for _ in 0..200 {
+        if made.status.is_success() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let again = api.call("POST", "/admin/groups").by(&owner);
+        made = again.body(json!({ "name": "Partners" })).send().await;
+    }
+    let group = made.ok(201)["id"].clone();
+    let member = format!(
+        "/admin/groups/{}/members/{}",
+        group.as_str().unwrap(),
+        guest.id
+    );
+    let member = api.call("PUT", member).by(&owner);
+    let member = member.body(json!({ "kind": "user" })).send().await;
+    member.ok(204);
+
+    let shares = format!("{}/shares", path(&folder));
+    let to_group = json!({ "subject": { "kind": "group", "id": group }, "role": "viewer" });
+    let give = || {
+        api.call("POST", shares.clone())
+            .by(&owner)
+            .body(to_group.clone())
+    };
+    let share = give().send().await.ok(201);
+    let one = format!("{shares}/{}", share["id"].as_str().unwrap());
+    let set = |role: &str| {
+        api.call("PATCH", one.clone())
+            .by(&owner)
+            .body(json!({ "role": role }))
+    };
+    set("commenter").send().await.ok(200);
+
+    api.make_stale(&owner).await;
+    assert_eq!(give().send().await.problem(), "step_up_required");
+    assert_eq!(set("editor").send().await.problem(), "step_up_required");
+    // Less is always possible.
+    assert_eq!(set("viewer").send().await.ok(200)["role"], "viewer");
     api.cleanup().await;
 }

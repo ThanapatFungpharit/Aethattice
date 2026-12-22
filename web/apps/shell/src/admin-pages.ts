@@ -660,10 +660,9 @@ export class CsAdminUsersPage extends AdminPage {
         : html`<div class="actions">
             ${u.state === "disabled"
               ? html`<cs-button class="enable" ?disabled=${disabled} @click=${() => void this.save({ state: "active" }, t("admin.enabled"))}>${t("admin.enable")}</cs-button>`
-              : html`<cs-button class="setup-link" ?disabled=${disabled} @click=${() => void this.issue("setup")}>${t("admin.setup_link")}</cs-button>
-                  ${u.state === "active"
+              : html`${u.state === "active"
                     ? html`<cs-button class="recovery" ?disabled=${disabled} @click=${() => void this.issue("recovery")}>${t("admin.recovery")}</cs-button>`
-                    : nothing}
+                    : html`<cs-button class="setup-link" ?disabled=${disabled} @click=${() => void this.issue("setup")}>${t("admin.setup_link")}</cs-button>`}
                   <cs-button variant="danger" class="disable" ?disabled=${disabled} @click=${() => {
                     this.confirming = true;
                   }}>${t("admin.disable")}</cs-button>`}

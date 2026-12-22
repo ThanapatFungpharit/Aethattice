@@ -137,7 +137,9 @@ impl Services {
     where
         F: for<'c> Fn(&'c mut DomainTx, Arc<Fence>) -> TxFuture<'c, Done> + Send + Sync + 'static,
     {
-        self.limits.write(caller.tenant, caller.id()).await?;
+        self.limits
+            .write(caller.tenant, caller.accountable())
+            .await?;
         if let Some(done) = self.earlier(caller, idem.as_ref()).await? {
             return Ok(done);
         }

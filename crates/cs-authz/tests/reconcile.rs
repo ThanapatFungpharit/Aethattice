@@ -243,7 +243,8 @@ async fn shares_and_links_end_when_their_time_is_over() {
     };
     let ann = env.user("ann@example.com", UserKind::Member).await;
     let space = env.create("core.space", None).await;
-    let folder = env.create("drive.folder", Some(space)).await;
+    let above = env.create("drive.folder", Some(space)).await;
+    let folder = env.create("drive.folder", Some(above)).await;
     let user = ann.into_uuid();
     env.give(folder, share(user, false, Some(micros_from_now(2))))
         .await;
@@ -264,6 +265,8 @@ async fn shares_and_links_end_when_their_time_is_over() {
         })
     })
     .await;
+    // They end also below a folder in the trash.
+    env.trash(above).await;
     let bucketing = BucketingPolicy::from_policy(&Policy::default());
     drain(&mut env.updater).await;
     let end = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -290,7 +293,9 @@ async fn shares_and_links_end_when_their_time_is_over() {
 
 #[tokio::test]
 async fn lost_provisioning_is_requested_again_and_journal_gaps_are_reported() {
-    let Some(env) = Env::new().await else { return };
+    let Some(mut env) = Env::new().await else {
+        return;
+    };
     let bucketing = BucketingPolicy::from_policy(&Policy::default());
     let pools = [DomainId::Resources, DomainId::Operations];
     let pools = pools.map(|domain| (domain.clone(), env.domains.pool(&domain).clone()));
@@ -304,14 +309,19 @@ async fn lost_provisioning_is_requested_again_and_journal_gaps_are_reported() {
         executor.register(Arc::new(saga)).unwrap();
     }
     let executor = Arc::new(executor);
-    // The owner got their account by the link for the first administrator. All events were lost.
+    // The owner got their account by the link for the first administrator, a colleague by one of the
+    // first version, which had the same purpose for everybody. All events were lost.
+    let colleague = env.user("cy@example.com", UserKind::Member).await;
     let (tenant, owner) = (env.tenant, env.owner);
     execute(
         env.identity(),
         format!(
             "UPDATE users SET status = 'active'; INSERT INTO setup_links (tenant_id, token_hash, \
-             user_id, purpose, state, used_at, expires_at, version) VALUES ('{tenant}', \
-             decode(repeat('ab', 32), 'hex'), '{owner}', 'first_admin', 'used', now(), now(), 2)"
+             user_id, purpose, state, used_at, expires_at, version, grants_admin) VALUES \
+             ('{tenant}', decode(repeat('ab', 32), 'hex'), '{owner}', 'first_admin', 'used', now(), \
+              now(), 2, true), \
+             ('{tenant}', decode(repeat('cd', 32), 'hex'), '{colleague}', 'first_admin', 'used', \
+              now(), now(), 2, false)"
         ),
     )
     .await;
@@ -320,16 +330,22 @@ async fn lost_provisioning_is_requested_again_and_journal_gaps_are_reported() {
         identity: env.identity().clone(),
         resources: env.resources().clone(),
     };
-    assert_eq!(reconciler.pass(ALL.0, ALL.1).await.unwrap(), 3);
+    assert_eq!(reconciler.pass(ALL.0, ALL.1).await.unwrap(), 4);
     let driver = cs_ops::saga::Reconciler::new(executor);
     for _ in 0..5 {
         driver.run_once().await.unwrap();
     }
     assert_eq!(reconciler.pass(ALL.0, ALL.1).await.unwrap(), 0);
-    let admins = "SELECT count(*) FROM tuples WHERE relation = 'admin'";
-    assert_eq!(count(env.resources(), admins).await, 1);
+    // Only the owner has the role.
+    let root = cs_resources::provisioning::tenant_resource(env.resources(), tenant).await;
+    let root = root.unwrap().unwrap();
+    let roles = env.resources().transaction(move |tx| {
+        Box::pin(async move { sharing::tenant_roles(tx, tenant, root).await })
+    });
+    let owner = sharing::Subject::User(owner.into_uuid());
+    assert_eq!(roles.await.unwrap(), [(sharing::TenantRole::Admin, owner)]);
     let personal = "SELECT count(*) FROM spaces WHERE kind = 'personal'";
-    assert_eq!(count(env.resources(), personal).await, 1);
+    assert_eq!(count(env.resources(), personal).await, 2);
 
     let check = async || {
         let gaps = reconcile::check_journal(env.resources(), ALL.0, ALL.1);

@@ -190,6 +190,15 @@ impl opentelemetry::propagation::Extractor for HeaderExtractor<'_> {
     }
 }
 
+/// A path without the token of a link share, which a proxy may send here by mistake.
+fn loggable(path: &str) -> &str {
+    if path.starts_with("/s/") {
+        "/s/…"
+    } else {
+        path
+    }
+}
+
 /// Outermost middleware: request ID, trace context, metrics, problem finalization.
 async fn request_middleware(
     State(state): State<ApiState>,
@@ -216,7 +225,7 @@ async fn request_middleware(
         "http_request",
         %request_id,
         %method,
-        path = %path,
+        path = %loggable(&path),
         trace_id = tracing::field::Empty,
         span_id = tracing::field::Empty,
     );

@@ -23,9 +23,11 @@ const TENANTS: &str = "SELECT tenant_id FROM tenants \
 const MEMBERS: &str = "SELECT tenant_id, user_id FROM users \
      WHERE yb_hash_code(tenant_id, user_id) BETWEEN $1 AND $2 \
      AND status = 'active' AND kind = 'member'";
-const FIRST_ADMINS: &str = "SELECT tenant_id, user_id FROM setup_links \
-     WHERE yb_hash_code(tenant_id, token_hash) BETWEEN $1 AND $2 \
-     AND state = 'used' AND purpose = 'first_admin'";
+/// Links of the first version do not count (`grants_admin`): there every user was set up by one.
+const FIRST_ADMINS: &str = "SELECT l.tenant_id, l.user_id FROM setup_links l JOIN users u \
+     ON u.tenant_id = l.tenant_id AND u.user_id = l.user_id \
+     WHERE yb_hash_code(l.tenant_id, l.token_hash) BETWEEN $1 AND $2 \
+     AND l.state = 'used' AND l.grants_admin AND u.status = 'active' AND u.kind = 'member'";
 const WITHOUT_TENANT_RESOURCE: &str = "SELECT t FROM unnest($1::uuid[]) AS t WHERE NOT EXISTS \
      (SELECT 1 FROM resources WHERE tenant_id = t AND type_name = 'core.tenant')";
 const WITHOUT_PERSONAL_SPACE: &str = "SELECT t, u FROM unnest($1::uuid[], $2::uuid[]) AS m (t, u) \

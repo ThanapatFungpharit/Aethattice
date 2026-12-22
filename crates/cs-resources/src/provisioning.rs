@@ -93,7 +93,7 @@ pub async fn grant_admin(
         Box::pin(async move {
             let write = system_write(tenant, bucketing);
             let proposed = ResourceId::generate()?;
-            let (_, outbox) = make_admin(tx, &write, proposed, user).await?;
+            let (_, outbox) = make_admin(tx, &write, proposed, user, false).await?;
             Ok(!outbox.is_empty())
         })
     })
@@ -112,17 +112,26 @@ pub(crate) fn system_write(tenant: TenantId, bucketing: BucketingPolicy) -> Writ
 }
 
 /// Give the role on the tenant resource, which is created first if it is not there yet. Returns the
-/// tenant resource and the events.
+/// tenant resource and the events. With `first`, nothing happens when the tenant has an administrator.
 async fn make_admin(
     tx: &mut DomainTx,
     write: &WriteContext<'_>,
     proposed: ResourceId,
     user: UserId,
+    first: bool,
 ) -> Result<(ResourceId, Vec<OutboxRef>), DbError> {
     let (resource, mut outbox) = match find(tx, write.tenant, None).await? {
         Some(existing) => (existing, Vec::new()),
         None => (proposed, create(tx, write, proposed, None).await?),
     };
+    if first {
+        // Two requests at once meet here.
+        hierarchy::lock_target(tx, write, resource).await?;
+        let holders = sharing::tenant_roles(tx, write.tenant, resource).await?;
+        if holders.iter().any(|(role, _)| *role == TenantRole::Admin) {
+            return Ok((resource, outbox));
+        }
+    }
     let (role, subject) = (TenantRole::Admin, Subject::User(user.into_uuid()));
     let given = sharing::set_tenant_role(tx, write, resource, role, subject, true).await?;
     outbox.extend(given.outbox.iter().map(OutboxRef::from));
@@ -270,7 +279,7 @@ impl ProvisioningSaga {
         let write = system_write(ctx.tenant_id, self.bucketing);
         let (resource, outbox) = match input.user {
             Some(user) if self.saga_type == FIRST_ADMIN => {
-                make_admin(tx, &write, input.resource_id, user).await?
+                make_admin(tx, &write, input.resource_id, user, true).await?
             }
             user => match find(tx, ctx.tenant_id, user).await? {
                 Some(existing) => (existing, Vec::new()),

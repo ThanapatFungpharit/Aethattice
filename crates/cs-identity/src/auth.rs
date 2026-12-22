@@ -165,6 +165,8 @@ struct SetupLinkCompleted<'a> {
     tenant_id: TenantId,
     user_id: UserId,
     purpose: &'a str,
+    /// Missing in events of the first version, all of whose links have the purpose `first_admin`.
+    grants_admin: bool,
 }
 
 pub(crate) fn unauthenticated() -> AuthError {
@@ -2091,25 +2093,25 @@ async fn register_finish_in_tx(
             Purpose::FirstAdmin,
             "UPDATE setup_links SET state = 'used', used_at = now(), version = version + 1 \
              WHERE tenant_id = $1 AND token_hash = $2 AND user_id = $3 \
-               AND state = 'active' AND expires_at > now()",
+               AND state = 'active' AND expires_at > now() RETURNING grants_admin",
         ),
         (
             Purpose::Account,
             "UPDATE account_links SET state = 'used', used_at = now(), version = version + 1 \
              WHERE tenant_id = $1 AND token_hash = $2 AND user_id = $3 \
-               AND state = 'active' AND expires_at > now()",
+               AND state = 'active' AND expires_at > now() RETURNING false",
         ),
     ] {
-        let consume = sqlx::query(consume)
+        let consume = sqlx::query_scalar::<_, bool>(consume)
             .bind(tenant.as_uuid())
             .bind(&grant)
             .bind(uid);
-        if consume.execute(tx.conn()).await?.rows_affected() == 1 {
-            used = Some(purpose);
+        if let Some(grants_admin) = consume.fetch_optional(tx.conn()).await? {
+            used = Some((purpose, grants_admin));
             break;
         }
     }
-    if let Some(purpose) = used {
+    if let Some((purpose, grants_admin)) = used {
         let activated = sqlx::query(
             "UPDATE users SET status = 'active', version = version + 1, updated_at = now() \
              WHERE tenant_id = $1 AND user_id = $2 AND status = 'invited'",
@@ -2170,6 +2172,7 @@ async fn register_finish_in_tx(
                     tenant_id: tenant,
                     user_id: user,
                     purpose: purpose.as_str(),
+                    grants_admin,
                 },
             },
         )
