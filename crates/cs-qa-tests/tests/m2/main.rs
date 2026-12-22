@@ -32,9 +32,14 @@ mod existence_probes;
 
 mod fixture;
 mod fx;
+mod hierarchy;
 mod listing;
+mod load;
+mod logscan;
+mod reconcile;
 mod revocation;
 mod scn;
+mod sharing;
 mod stale;
 
 mod crash;

@@ -40,6 +40,7 @@ use cs_common::id::{OperationId, ResourceId, SessionId, TenantId, UserId, new_v7
 use cs_common::secret::Secret;
 use cs_common::vector::{ConsistencyVector, DomainId};
 use cs_db::migrate::{Migrator, common_migrations};
+use cs_db::outbox::OutboxActivity;
 use cs_db::{DomainPool, RetryPolicy};
 use cs_identity::admin::{IdentityAdmin, NewUser, UserKind};
 use cs_identity::auth::{AuthService, AuthzEpochs};
@@ -1257,6 +1258,14 @@ impl World {
         );
         let pass = reconciler.compare(0, 65_535).await.unwrap();
         (pass.divergent, pass.repaired)
+    }
+
+    /// How long the updater's poll of a source domain takes (§2.1).
+    pub async fn poll_activity(&self, domain: DomainId) -> Duration {
+        let began = Instant::now();
+        let rows = OutboxActivity::poll_all_shards(self.pool(domain)).await;
+        rows.unwrap();
+        began.elapsed()
     }
 
     /// The journal records that are missing, over all tenants.
