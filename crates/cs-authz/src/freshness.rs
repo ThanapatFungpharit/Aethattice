@@ -157,7 +157,9 @@ impl Feed {
             Some(StaleReason::HeartbeatAge)
         } else if self.trail.older_than(self.staleness, now) {
             Some(StaleReason::Behind)
-        } else if age(seen.tick_at) > self.lag_bound {
+        } else if seen.at.saturating_duration_since(seen.tick_at) > self.lag_bound {
+            // Up to the last heartbeat: without one, as during a takeover, nothing says that the
+            // updater has stopped, and the first rule holds.
             Some(StaleReason::UpdaterStopped)
         } else {
             None
@@ -501,12 +503,8 @@ mod tests {
     fn a_missing_heartbeat_makes_the_feed_stale_until_two_more_arrive() {
         let start = Instant::now();
         let mut feed = current(start);
-        // The updater counts as stopped first: L_p is shorter than S.
-        assert_eq!(feed.stale(start + ms(1_250)), None);
-        assert_eq!(
-            feed.stale(start + ms(1_251)),
-            Some(StaleReason::UpdaterStopped)
-        );
+        // Longer than L_p, as in a takeover: that alone does not mean that the updater has stopped.
+        assert_eq!(feed.stale(start + ms(2_250)), None);
         let late = start + ms(2_251);
         assert_eq!(feed.stale(late), Some(StaleReason::HeartbeatAge));
         feed.latch(StaleReason::HeartbeatAge);

@@ -192,6 +192,8 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
             }
         };
         let tenant: TenantId = tid.parse().map_err(Error::internal)?;
+        // Here for all routes, also those that decide elsewhere or not at all (§2.5).
+        services.decisions.admit(tenant).await?;
         let mut tokens = parts.headers.get_all(CONSISTENCY_HEADER).iter();
         let refused = || {
             invalid(
