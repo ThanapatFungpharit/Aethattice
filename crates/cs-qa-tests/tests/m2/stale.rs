@@ -533,3 +533,22 @@ async fn a_takeover_works_at_the_shortest_staleness() {
         .with(PolicyKey::HeartbeatPublishBudgetMs, 100);
     take_over("S=1s", opts).await;
 }
+
+/// Number 7: at the same S, the slowest heartbeat that `check-config` accepts. h + p may be 500 ms
+/// and p is at least 50 ms, so h is 450 ms, and everything else has to be as short as it can be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_works_with_the_slowest_heartbeat() {
+    let opts = Opts {
+        staleness_ms: 1_000,
+        ..Opts::timed(2)
+    };
+    let opts = opts
+        .with(PolicyKey::HeartbeatIntervalMs, 450)
+        .with(PolicyKey::HeartbeatPublishBudgetMs, 50)
+        .with(PolicyKey::ConsumerPollIntervalMs, 50)
+        .with(PolicyKey::TakeoverJitterMarginMs, 50)
+        .with(PolicyKey::TakeoverStartBudgetMs, 50)
+        // At least h + p + 3q (§2.5); the default, S/2, is less.
+        .with(PolicyKey::ProjectionLagBoundMs, 800);
+    take_over("S=1s,h=450ms", opts).await;
+}

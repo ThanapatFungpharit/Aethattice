@@ -379,7 +379,8 @@ async fn one_folder_against_many() {
     assert!(kept, "a budget was missed, see the lines above");
 }
 
-/// Number 6: a tenant takes back many shares while another one writes.
+/// Number 6: a tenant takes back many shares while another one writes. The p99 of the other one
+/// stays within the bound of row 26-3: five times its p99 alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "load measurement; command in the module documentation"]
 async fn mass_revocation_beside_another_tenant() {
@@ -423,7 +424,14 @@ async fn mass_revocation_beside_another_tenant() {
         ms(took)
     ));
     report("mass_revocation other_tenant_beside", &mut beside);
+    let [alone, beside] = [&mut alone, &mut beside].map(|times| ms(percentile(times, 0.99)));
+    let kept = judge(
+        "mass revocation: the other tenant's p99 / its p99 alone",
+        beside / alone,
+        5.0,
+    );
     w.finish().await;
+    assert!(kept, "a budget was missed, see the lines above");
 }
 
 /// §2.5 (rev 25): a stuck tenant is refused alone. Many clients ask for it once a second and wait
