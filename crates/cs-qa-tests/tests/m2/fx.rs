@@ -44,8 +44,8 @@ use cs_db::outbox::{NewEvent, Outbox, OutboxActivity};
 use cs_db::{DomainPool, RetryPolicy};
 use cs_identity::admin::{IdentityAdmin, NewUser, UserKind};
 use cs_identity::auth::{AuthService, AuthzEpochs};
-use cs_identity::jws::AccessClaims;
-use cs_identity::ratelimit::RateLimiter;
+use cs_identity::jws::{AccessClaims, Confirmation};
+use cs_identity::ratelimit::{Backend, Counted, Dimension, Key, RateLimiter, RateLimits};
 use cs_identity::session::SessionPolicy;
 use cs_kms::{Kms, LocalSoftwareKms};
 use cs_ops::saga::{Reconciler, SagaDefinition, SagaExecutor};
@@ -63,7 +63,7 @@ use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -1135,6 +1135,23 @@ impl World {
         read.await.unwrap_or_else(|error| panic!("{sql}: {error}"))
     }
 
+    /// Nobody reaches this domain any more, until the world ends.
+    pub async fn lose(&self, domain: DomainId) {
+        self.pool(domain).close().await;
+    }
+
+    /// For each of `events`: how many errors in the log of this world name it and `tenant`.
+    pub fn errors_about(&self, tenant: TenantId, events: &[String]) -> Vec<usize> {
+        let log = m1fx::log_from(self.log_start);
+        let tenant = tenant.to_string();
+        let errors = log
+            .lines()
+            .filter(|line| line.contains("\"level\":\"ERROR\""));
+        let errors: Vec<&str> = errors.filter(|line| line.contains(&tenant)).collect();
+        let named = |event: &String| errors.iter().filter(|line| line.contains(event)).count();
+        events.iter().map(named).collect()
+    }
+
     /// Every event about `resource` that §4.6 of the spec names, in order.
     pub async fn told(&self, resource: &str) -> Vec<Told> {
         fn read<T: serde::de::DeserializeOwned>(payload: &[u8]) -> T {
@@ -1291,6 +1308,22 @@ impl World {
     /// An access token of the user's session, made `ahead` seconds ahead of now, with the epochs
     /// `av`.
     pub async fn access_token(&self, user: &U, ahead: i64, av: Option<(i64, i64)>) -> String {
+        self.signed(user, ahead, av, None).await
+    }
+
+    /// An access token that only the holder of `key` may use.
+    pub async fn bound_access_token(&self, user: &U, key: &m1fx::DKey) -> String {
+        let jkt = key.jkt();
+        self.signed(user, 0, None, Some(Confirmation { jkt })).await
+    }
+
+    async fn signed(
+        &self,
+        user: &U,
+        ahead: i64,
+        av: Option<(i64, i64)>,
+        cnf: Option<Confirmation>,
+    ) -> String {
         let made = m1fx::now() + ahead;
         let claims = AccessClaims {
             iss: String::new(),
@@ -1304,7 +1337,7 @@ impl World {
             iat: made,
             exp: made + 3_600,
             jti: new_id(),
-            cnf: None,
+            cnf,
             scp: None,
             av,
         };
@@ -2083,6 +2116,57 @@ fn scan_logs_from(start: usize) -> Vec<String> {
         let _ = std::fs::write(evidence_dir().join(name), &log);
     }
     found
+}
+
+// ============================================================================ attempts
+
+/// Attempts of one caller, counted over windows of a minute as those at link passwords are counted
+/// over 15, by a node whose clock a test moves.
+pub struct Attempts {
+    limiter: RateLimiter,
+    clock_ms: Arc<AtomicI64>,
+    key: [Key; 1],
+}
+
+impl Attempts {
+    pub fn new(per_window: i64, valkey: Option<&str>) -> Self {
+        let limits = RateLimits {
+            source: i64::MAX,
+            account: per_window,
+            tenant: i64::MAX,
+            node_count: 1,
+        };
+        let clock_ms = Arc::new(AtomicI64::new(m1fx::now() * 1_000));
+        let clock = clock_ms.clone();
+        let limiter = RateLimiter::new(limits, valkey).unwrap();
+        let caller = new_id();
+        Self {
+            limiter: limiter.with_clock(Arc::new(move || clock.load(Ordering::SeqCst))),
+            clock_ms,
+            key: [Key::new(
+                Dimension::Account,
+                "qa_attempts",
+                &[caller.as_bytes()],
+            )],
+        }
+    }
+
+    /// `None`: refused.
+    pub async fn attempt(&self) -> Option<Counted> {
+        self.limiter.check(&self.key).await.ok()
+    }
+
+    pub fn is_in_valkey(attempt: Counted) -> bool {
+        attempt.by == Backend::Valkey
+    }
+
+    pub async fn take_back(&self, attempt: Counted) {
+        self.limiter.forgive(&self.key, attempt).await;
+    }
+
+    pub fn next_window(&self) {
+        self.clock_ms.fetch_add(60_000, Ordering::SeqCst);
+    }
 }
 
 // ============================================================================ measurements

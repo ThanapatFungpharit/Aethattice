@@ -5,7 +5,9 @@
 //! The nodes reach the Valkey of the development host through a proxy in this process, so that it
 //! can be taken away from them and from nobody else.
 
-use crate::fx::{self, MEMBER, Opts, U, World, delete, get, lock, ms, percentile, post, record};
+use crate::fx::{
+    self, Attempts, MEMBER, Opts, U, World, delete, get, lock, ms, percentile, post, record,
+};
 use crate::m1fx::{self, Valkey};
 use crate::scn::{self, own};
 use cs_common::config::PolicyKey;
@@ -374,12 +376,14 @@ async fn rate_limits_hold_without_valkey() {
     w.finish().await;
 }
 
-/// Losing Valkey costs performance only (§18.5): nodes that never reached it answer many callers
-/// at once about as fast as one. 2 s is QA's reading of "performance only"; one call to Valkey may
-/// take 250 ms for a limit and 20 ms for a permission.
+/// Losing Valkey costs performance only (§18.5), also for many callers at once. Those that come
+/// while a node connects wait together for that one try, at most 250 ms; after a failed one the node
+/// counts locally for 1 s (M1 §5, rev 21). With a connection that goes silent, each waits up to
+/// 250 ms for itself. One after another, 20 callers would wait 5 s; 2 s is QA's bound, with room for
+/// the work itself on a slow host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn callers_do_not_queue_for_a_silent_valkey() {
-    let proxy = Proxy::start(Way::Silent).await;
+    let proxy = Proxy::start(Way::Open).await;
     let Some(w) = World::new(two_nodes(&proxy)).await else {
         return;
     };
@@ -389,20 +393,88 @@ async fn callers_do_not_queue_for_a_silent_valkey() {
     w.by(&o.alice, post(&path, share)).await.expect(201);
     w.settle(o.tenant).await;
     let listing = get(&format!("/resources/{}/children?page_size=1", o.folder));
-    let ask = async || {
+    let ask = async |node: usize| {
         let began = Instant::now();
-        let got = w.with_token(1, &o.alice.token, listing.clone()).await;
+        let got = w.with_token(node, &o.alice.token, listing.clone()).await;
         got.expect(200);
         began.elapsed()
     };
-    let alone = ask().await;
-    let mut together = join_all((0..20).map(|_| ask())).await;
-    let slowest = percentile(&mut together, 1.0);
-    record(&format!(
-        "listings with a silent Valkey: alone {:.0} ms, slowest of 20 together {:.0} ms",
-        ms(alone),
-        ms(slowest)
-    ));
+    let counts_in_valkey = async |node: usize| {
+        w.until("this node counts in Valkey", 20, || async {
+            let before = proxy.limits();
+            ask(node).await;
+            proxy.limits() > before
+        })
+        .await;
+    };
+    // The first node has a connection when Valkey falls silent, the second one has none.
+    counts_in_valkey(0).await;
+    proxy.set(Way::Silent);
+    let mut late = Vec::new();
+    for (what, node) in [
+        ("that it had reached", 0),
+        ("that it never reached", 1),
+        ("that it tries to reach again", 1),
+    ] {
+        let mut together = join_all((0..20).map(|_| ask(node))).await;
+        let alone = ask(node).await;
+        let slowest = percentile(&mut together, 1.0);
+        record(&format!(
+            "listings with a silent Valkey {what}: slowest of 20 together {:.0} ms, then one alone \
+             {:.0} ms",
+            ms(slowest),
+            ms(alone)
+        ));
+        if slowest >= Duration::from_secs(2) {
+            late.push(format!("{what}: {slowest:?}"));
+        }
+        // Longer than a node waits before its next try.
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+    }
+    proxy.set(Way::Open);
+    for node in [0, 1] {
+        counts_in_valkey(node).await;
+    }
     w.finish().await;
-    assert!(slowest < Duration::from_secs(2), "{slowest:?}");
+    assert!(late.is_empty(), "{late:?}");
+}
+
+/// Contract §5.2, M1 rev 21: an attempt that is taken back is taken from the window that counted
+/// it. Over HTTP this would take 15 minutes, so the limiter is asked itself, with a clock of its own.
+#[tokio::test]
+async fn an_attempt_goes_back_to_its_own_window() {
+    if crate::support::db::admin_url().await.is_none() {
+        // As every world: without a database, and if the run does not demand one, nothing runs.
+        return;
+    }
+    let url = m1fx::valkey_url();
+    for (what, valkey) in [("in Valkey", Some(url.as_str())), ("locally", None)] {
+        let same = Attempts::new(2, valkey);
+        let first = same.attempt().await.expect(what);
+        assert_eq!(Attempts::is_in_valkey(first), valkey.is_some(), "{what}");
+        same.attempt().await.expect(what);
+        same.take_back(first).await;
+        assert!(same.attempt().await.is_some(), "{what}: one was taken back");
+        assert!(same.attempt().await.is_none(), "{what}: only one");
+
+        let next = Attempts::new(2, valkey);
+        let early = next.attempt().await.expect(what);
+        next.next_window();
+        for _ in 0..2 {
+            next.attempt().await.expect(what);
+        }
+        next.take_back(early).await;
+        let more = next.attempt().await;
+        assert!(more.is_none(), "{what}: one attempt more in the new window");
+        // Taken back before the first attempt of the new window, it leaves nothing there either.
+        let next = Attempts::new(2, valkey);
+        let early = next.attempt().await.expect(what);
+        next.next_window();
+        next.take_back(early).await;
+        for _ in 0..2 {
+            next.attempt().await.expect(what);
+        }
+        let more = next.attempt().await;
+        assert!(more.is_none(), "{what}: a new window began below zero");
+    }
 }
