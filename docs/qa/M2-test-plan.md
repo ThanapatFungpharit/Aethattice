@@ -3,7 +3,7 @@
 Maps every point of the M2 contract §13 and every number of §13.1 to the tests that cover it.
 Contract: `docs/contracts/M2-resources-authz.md` rev 28.
 
-**Status, 2026-12-23:** the suite compiles, clippy is clean, and every test that is not ignored has run at least once on the dev host in a debug build (§6). The timing and load runs (§5, 2 to 4) have not been made. Nothing here is evidence for the gate until the runs of §5 are recorded in `docs/qa/M2-gate.md`.
+**Status, 2026-12-23:** the suite compiles, clippy is clean, and every test that is not ignored has passed at least once on the dev host in a debug build (§6). The timing and load runs (§5, 2 to 4) have not been made. Nothing here is evidence for the gate until the runs of §5 are recorded in `docs/qa/M2-gate.md`, which also lists what has no complete test (§9.1).
 
 - **written**: a QA test exists; its last result is in §6.
 - **engineers**: covered by a test of the engineers, named here. QA read it.
@@ -40,8 +40,8 @@ QA tests are named `module::test`; run one with `cargo test -p cs-qa-tests --fea
 | 3 | `stale::a_takeover_makes_no_node_stale_and_loses_nothing`; the old writer in `::a_node_that_cannot_prove_it_is_current_refuses` | `writer.rs` `one_claim_wins_…`, `control.rs` | written |
 | 4 | `cross_tenant::tokens_work_only_where_they_were_issued_for` | `context.rs`, `cs-authz/tests/listing.rs` | written |
 | 5 | `hierarchy::crossing_moves_never_make_a_cycle`; depth over HTTP: `load::nothing_gets_deeper_than_the_limit` (ignored, takes minutes) | `cs-resources/tests/hierarchy.rs` `concurrent_moves_never_form_a_cycle`, `depth_is_limited_the_same_way_for_create_move_and_restore` | written |
-| 6 | `load::mass_revocation_beside_another_tenant` (ignored) | — | written |
-| 7 | `stale::a_takeover_works_at_the_shortest_staleness` | `cs/tests/cli.rs` `check_config_names_the_failing_timing_inequality` | written |
+| 6 | `load::mass_revocation_beside_another_tenant` (ignored) | — | written. It records the numbers and asserts no bound |
+| 7 | `stale::a_takeover_works_at_the_shortest_staleness` | `cs/tests/cli.rs` `check_config_names_the_failing_timing_inequality` | in part: it runs with the fastest heartbeat (h = 100 ms), not with the slowest allowed one (h = 450 ms with q = p = m = c = 50 ms and L_p ≥ 650 ms) |
 | 8 | `reconcile::a_wrong_projection_ends_with_the_next_pass` | `cs-authz/tests/reconcile.rs` `a_wrong_projection_is_found_repaired_and_announced`, `lost_provisioning_is_requested_again_and_journal_gaps_are_reported`; `cs-resources/tests/journal.rs` `lost_entries_and_removed_positions_are_reported` | written. That a reader is refused the range of a gap is tested by the engineers only: M2 has no endpoint that reads the journal |
 | 9 | `sharing::administration_needs_a_fresh_authentication` | `api.rs` `administrators_manage_users_groups_roles_and_policy` | written |
 | 10 | `sharing::links_open_only_for_whom_they_are`, `::opening_links_is_limited_for_each_source`; the altered tenant segment in `cross_tenant::tokens_work_only_where_they_were_issued_for` | `api.rs` `links_ask_for_what_they_were_made_with` | written |
@@ -69,7 +69,7 @@ QA tests are named `module::test`; run one with `cargo test -p cs-qa-tests --fea
 | 32 | `existence::who_sees_a_resource_learns_what_is_wrong` (some pairs) | `hierarchy.rs` `errors_are_reported_in_the_order_of_the_contract` | written |
 | 33 | `listing::a_full_folder_gets_more_buckets_by_itself` (bounds the number of reports; does not tell the two triggers apart) | `hierarchy.rs` `entries_follow_the_bucket_layout_and_full_folders_are_reported_once_per_window` | written |
 
-The M0 additions at the end of §13.1 are covered by `cs-db/tests/db.rs`: `activity_row_commits_with_its_event_or_not_at_all`, `concurrent_append_and_delete_never_leave_an_event_without_a_row`, `late_delete_with_lower_applied_position_removes_nothing_new`, `activity_poll_reads_the_shard_index_never_a_sequential_scan`.
+The M0 additions at the end of §13.1 are covered by `cs-db/tests/db.rs`: `activity_row_commits_with_its_event_or_not_at_all`, `concurrent_append_and_delete_never_leave_an_event_without_a_row`, `late_delete_with_lower_applied_position_removes_nothing_new`, `activity_poll_reads_the_shard_index_never_a_sequential_scan`. The contract asks for them in `cs-qa-tests`, which has none.
 
 ## 3. Saga fault injection
 
@@ -128,11 +128,15 @@ Passed: all but these three. The TL ruled on each in rev 24, and the tests follo
 
 Dev host, debug build, 2 test threads, load average 5 to 9. Each of the 52 tests ran on this revision, in two commands (`rules::`, `stale::` and `existence::who_sees` first): **51 passed, 1 failed**. The three tests above passed. Load and timing tests were not run.
 
-`rules::a_slice_that_keeps_failing_is_left_out` failed twice: `relation "reconciler_state" does not exist`. The migrations `0103_reconcilers` (authz) and `0103_expiry_indexes` (resources) are files that no `migrations()` names, so no database gets them. With the table created by hand (diagnosis only, not in the suite) the test passed. This is GATE-N4: fixed in 6eaad49, which is merged here; the suite has **not been run since**. The rows of `docs/traceability.md` name the tests that passed.
+`rules::a_slice_that_keeps_failing_is_left_out` failed twice: `relation "reconciler_state" does not exist`. The migrations `0103_reconcilers` (authz) and `0103_expiry_indexes` (resources) are files that no `migrations()` names, so no database gets them. With the table created by hand (diagnosis only, not in the suite) the test passed. This is GATE-N4, fixed in 6eaad49. The rows of `docs/traceability.md` name the tests that passed.
+
+### Rev 28 (1889fd4)
+
+Run by the TL on the dev host, debug build, 2 test threads: `creators::*` (8) and `rules::*` (14), **22 passed, 0 failed**, 908 s. `rules::a_slice_that_keeps_failing_is_left_out` is among them, so GATE-N4 is closed. The whole functional suite (63 tests) was started on the same commit; its result belongs in `docs/qa/M2-gate.md` §9.
 
 ## 7. Rules of rev 23, and the challenge to GATE-F2
 
-Written on 2026-12-23. Results: §6, rev 26.
+Written on 2026-12-23. Results: §6, rev 26 and rev 28.
 
 | Rule (§15.11) | QA test |
 |---|---|
@@ -153,7 +157,7 @@ S68-F8 and the referrer part of S68-F11 are rules of the shell and not covered h
 
 ## 8. Owner decisions N10 and N12 (rev 27, rev 28)
 
-Written on 2026-12-23 against `m2/slice-8` at ec58f02 and adjusted to 2422b63, which resolves what QA found by reading rev 27 (R27-1 to R27-6). **Not run yet**: they compile, nothing more is known.
+Written on 2026-12-23 against `m2/slice-8` at ec58f02 and adjusted to 2422b63, which resolves what QA found by reading rev 27 (R27-1 to R27-6). All passed on rev 28 (§6).
 
 | Rule | Tests |
 |---|---|
