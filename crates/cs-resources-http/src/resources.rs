@@ -581,7 +581,10 @@ async fn created_body(services: &Services, caller: &Caller, done: &Done) -> Resu
         let type_name = &resource.type_name;
         let found = services.decisions.capabilities_of(type_name, role).await;
         // It exists, so the answer must not fail.
-        found.unwrap_or_default()
+        found.unwrap_or_else(|error| {
+            tracing::warn!(%error, type_name, "a creation is answered without permissions");
+            Capabilities::default()
+        })
     } else {
         Capabilities::default()
     };
