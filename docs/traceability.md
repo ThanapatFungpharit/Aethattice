@@ -688,7 +688,7 @@ Populated during M0 by the QA Engineer (branch `m0/qa`); maintained by the Team 
 | 25.2-1 | §25.2, erratum C3 | Durability metrics: chunks below R (W ≡ R), redundancy states, zero-tolerance chunks, repair queue/RTO, scrub, lost chunks | M3 | deferred(M3) | — | — |
 | 25.2-2 | §25.2 | Storage metrics: fdatasync latency, group-commit sizes, capacity/headroom per domain | M3 | deferred(M3) | — | — |
 | 25.2-3 | §25.2 | Coordination metrics: partition ownership/epochs, fenced rejections, clock uncertainty, saga states | M4 | deferred(M4) | — | — |
-| 25.2-4 | §25.2 | Authorization metrics: check latency, cache hit, read-throughs, revocation lag per consumer, token rejections by reason | M2 | in-progress | crates/cs-authz/src/{decision,shared,freshness,updater,context}.rs, crates/cs-identity/src/auth.rs (names in M2 §8.10) | — |
+| 25.2-4 | §25.2 | Authorization metrics: check latency, cache hit, read-throughs, revocation lag per consumer, token rejections by reason | M2 | in-progress | crates/cs-authz/src/{decision,shared,freshness,updater,context}.rs, crates/cs-identity/src/{auth,jws}.rs (names in M2 §8.10) | — |
 | 25.2-5 | §25.2 | Collaboration metrics | M6 | deferred(M6) | — | — |
 | 25.2-6 | §25.2 | Events and search metrics: lag per consumer, dead letters, index lag, query latency | M7 | deferred(M7) | — | — |
 | 25.2-7 | §25.2 | Application metrics per tenant | M5 | deferred(M5) | — | — |
@@ -919,7 +919,7 @@ Populated during M0 by the QA Engineer (branch `m0/qa`); maintained by the Team 
 | I.2-11 | App. I.2 | Restore drill success 100% of scheduled drills | M8 | deferred(M8) | — | — |
 | I.2-12 | App. I.2 | Realtime enforcement of revocation ≤ S + 2 s (split from I.2-6 at M2 freeze) | M6 | deferred(M6) | — | — |
 | I.3-1 | App. I.3 | Exhausted availability budget: pause non-urgent rollouts, run repair/compaction at minimum | M8 | deferred(M8) | — | — |
-| I.3-2 | App. I.3 | Durability, revocation and restore objectives have no budget; every violation is an incident | M2 | deferred(M2) | — | — |
+| I.3-2 | App. I.3 | Durability, revocation and restore objectives have no budget; every violation is an incident | M2 | in-progress | crates/cs-authz/src/consumer.rs: `cs_authz_revocation_violations_total` and an error log for each revocation applied later than S (M2 §8.10, rev 29); durability and restore objectives come with M3 and M8 | — |
 | J.1-1 | App. J.1 | Linux kernel ≥ 6.1, x86_64 or aarch64 | M3 | deferred(M3) | — | — |
 | J.1-2 | App. J.1 | Data volumes XFS or ext4, one filesystem per disk; write caches without PLP must be disabled | M3 | deferred(M3) | — | — |
 | J.1-3 | App. J.1 | chrony/NTP/PTP on every node; unsynchronized node does not join | M8 | deferred(M8) | — | — |

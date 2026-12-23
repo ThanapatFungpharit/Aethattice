@@ -103,11 +103,27 @@ fn revocation_stale(reason: StaleReason) -> Box<Error> {
     Box::new(error)
 }
 
-/// The time from the source event of a record to a stage of its way here.
-fn lag(stage: &'static str, record: &RevocationRecord) {
-    if let Some(seconds) = seconds_since(record.source.event_id) {
-        metrics::histogram!("cs_authz_revocation_lag_seconds", "stage" => stage).record(seconds);
-    }
+/// The time from the source event of a record to a stage of its way here, in seconds.
+fn lag(stage: &'static str, record: &RevocationRecord) -> Option<f64> {
+    let seconds = seconds_since(record.source.event_id)?;
+    metrics::histogram!("cs_authz_revocation_lag_seconds", "stage" => stage).record(seconds);
+    Some(seconds)
+}
+
+/// Revocations have no error budget (spec I.3): each one applied later than S is an incident. This
+/// process may have refused its requests meanwhile, which `cs_authz_consumer_stale` tells.
+fn check_bound(record: &RevocationRecord, seconds: Option<f64>, bound: Duration) {
+    let Some(seconds) = seconds.filter(|seconds| *seconds > bound.as_secs_f64()) else {
+        return;
+    };
+    metrics::counter!("cs_authz_revocation_violations_total").increment(1);
+    tracing::error!(
+        tenant = %record.tenant_id,
+        event = %record.source.event_id,
+        seconds,
+        bound = bound.as_secs_f64(),
+        "a revocation was applied later than the staleness bound"
+    );
 }
 
 impl Consumer {
@@ -307,7 +323,7 @@ impl Consumer {
                 }
                 return Ok(Err(reason));
             }
-            lag("applied", &record);
+            check_bound(&record, lag("applied", &record), self.times.staleness);
         }
         // Every record up to the heads had committed before the heartbeat was signed.
         let left = lock(&self.feed).missing();
