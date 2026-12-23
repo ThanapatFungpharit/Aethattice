@@ -1,7 +1,7 @@
 # M2 gate: test plan
 
 Maps every point of the M2 contract §13 and every number of §13.1 to the tests that cover it.
-Contract: `docs/contracts/M2-resources-authz.md` rev 28.
+Contract: `docs/contracts/M2-resources-authz.md` rev 30.
 
 **Status, 2026-12-23:** the suite compiles, clippy is clean, and every test that is not ignored has passed at least once on the dev host in a debug build (§6). The timing and load runs (§5, 2 to 4) have not been made. Nothing here is evidence for the gate until the runs of §5 are recorded in `docs/qa/M2-gate.md`, which also lists what has no complete test (§9.1).
 
@@ -27,8 +27,8 @@ QA tests are named `module::test`; run one with `cargo test -p cs-qa-tests --fea
 | Outbox activity churn | `load::sampling_and_activity_stay_within_their_budgets` (ignored) | — | written. Budget: poll p99 ≤ 100 ms under sustained writes, next to the sampling load |
 | Provisional policy values (`N8`) | the measurements above, `load::latencies`, and `load::folders::*` (ignored) for the bucketing threshold, the scan budget and the reconciler pass | — | open: proposals in `docs/qa/M2-gate.md` §5; the owner decides each with the numbers |
 | Consistency tokens and decisions, row 26-6 (§3.1) | `load::decisions::size_and_cost_of_consistency_tokens`, `::cache_hits_with_and_without_revocations`, `::checks_through_large_nested_groups`, `::a_cached_check_alone` (ignored) | — | written, not run. No budget: M2 records numbers for the dev host |
-| Metrics (§8.10) | `metering::every_metric_of_the_contract_is_emitted` | — | written, not run. Waits for the counter of late revocations and the further refusal reasons |
-| Loss of Valkey (§4.4, §8.10; rows 8.2-2, 18.5-1) | `valkey::decisions_stay_right_while_valkey_goes_and_comes_back`, `::rate_limits_hold_without_valkey`, `::callers_do_not_queue_for_a_silent_valkey` | `consumer.rs` `cached_permission_data_counts_only_at_its_version_and_only_when_genuine` | written, not run |
+| Metrics (§8.10) | `metering::every_metric_of_the_contract_is_emitted`, `::a_refused_access_token_counts_once_under_its_reason`, `::each_revocation_after_the_bound_is_an_incident` (row I.3-2) | — | written, not run |
+| Loss of Valkey (§4.4, §8.10; rows 8.2-2, 18.5-1) | `valkey::decisions_stay_right_while_valkey_goes_and_comes_back`, `::rate_limits_hold_without_valkey`, `::callers_do_not_queue_for_a_silent_valkey`, `::an_attempt_goes_back_to_its_own_window` (M1 rev 21) | `ratelimit.rs`, `consumer.rs` `cached_permission_data_counts_only_at_its_version_and_only_when_genuine` | written, not run |
 | Bounded clock uncertainty at the api (row L.6-4) | `clocks::a_node_whose_clock_is_behind_refuses_in_time`, `::a_node_whose_clock_is_ahead_refuses_in_time` (the `cs` binary with a wall clock 20 s off) | — | written, not run |
 | Events of every change (row 4.6-1) | `events::every_change_of_access_tells_its_event`, `::every_change_of_a_resource_tells_its_event` | — | written, not run |
 | Hot spot, row 26-3 | `load::one_folder_against_many` (ignored) | — | written. Budget: p99 of one folder ≤ 5 × that of many folders; no wait for a single row (from `pg_locks`, every 50 ms) above half of the p99 |
@@ -46,7 +46,7 @@ QA tests are named `module::test`; run one with `cargo test -p cs-qa-tests --fea
 | 4 | `cross_tenant::tokens_work_only_where_they_were_issued_for` | `context.rs`, `cs-authz/tests/listing.rs` | written |
 | 5 | `hierarchy::crossing_moves_never_make_a_cycle`; depth over HTTP: `load::nothing_gets_deeper_than_the_limit` (ignored, takes minutes) | `cs-resources/tests/hierarchy.rs` `concurrent_moves_never_form_a_cycle`, `depth_is_limited_the_same_way_for_create_move_and_restore` | written |
 | 6 | `load::mass_revocation_beside_another_tenant` (ignored) | — | written. Budget (TL, G-4): p99 of the other tenant ≤ 5 × its p99 alone; the assertion is new and has not run |
-| 7 | `stale::a_takeover_works_at_the_shortest_staleness` (h = 100 ms), `::a_takeover_works_with_the_slowest_heartbeat` (h = 450 ms, q = p = m = c = 50 ms, L_p = 800 ms) | `cs/tests/cli.rs` `check_config_names_the_failing_timing_inequality` | written; the second one not run |
+| 7 | `stale::a_takeover_works_at_the_shortest_staleness` (h = 100 ms), `::a_takeover_works_with_the_slowest_heartbeat` (h = 450 ms, q = p = m = c = 50 ms, L_p = 800 ms) | `cs/tests/cli.rs` `check_config_names_the_failing_timing_inequality` | written; not run in their present form |
 | 8 | `reconcile::a_wrong_projection_ends_with_the_next_pass`, `::a_range_of_the_journal_with_a_loss_is_not_served` | `cs-authz/tests/reconcile.rs` `a_wrong_projection_is_found_repaired_and_announced`, `lost_provisioning_is_requested_again_and_journal_gaps_are_reported`; `cs-resources/tests/journal.rs` `lost_entries_and_removed_positions_are_reported` | written; `::a_range_of_the_journal_with_a_loss_is_not_served` not run. It reads the journal through the crate, because M2 has no endpoint that does |
 | 9 | `sharing::administration_needs_a_fresh_authentication` | `api.rs` `administrators_manage_users_groups_roles_and_policy` | written |
 | 10 | `sharing::links_open_only_for_whom_they_are`, `::opening_links_is_limited_for_each_source`; the altered tenant segment in `cross_tenant::tokens_work_only_where_they_were_issued_for` | `api.rs` `links_ask_for_what_they_were_made_with` | written |
@@ -140,7 +140,12 @@ Dev host, debug build, 2 test threads, load average 5 to 9. Each of the 52 tests
 
 ### Rev 28 (1889fd4)
 
-Run by the TL on the dev host, debug build, 2 test threads: `creators::*` (8) and `rules::*` (14), **22 passed, 0 failed**, 908 s. `rules::a_slice_that_keeps_failing_is_left_out` is among them, so GATE-N4 is closed. The whole functional suite (63 tests) was started on the same commit; its result belongs in `docs/qa/M2-gate.md` §9.
+Run by the TL on the dev host, debug build, 2 test threads: `creators::*` (8) and `rules::*` (14), **22 passed, 0 failed**, 908 s. `rules::a_slice_that_keeps_failing_is_left_out` is among them, so GATE-N4 is closed. The whole functional suite followed on the same commit, with 2 threads: **61 passed, 2 failed**, 7 ignored, 2,861 s.
+
+| Failed | Why | Now |
+|---|---|---|
+| `stale::a_read_waits_for_the_disabling_it_names` | It expected 503 for the link token of a disabled member. Since rev 28 that token ends with the session (§5.2), so 401 is right | corrected, not run |
+| `stale::a_takeover_works_at_the_shortest_staleness` | It accepted no refusal at all. A tenant with a waiting change may be stale after H + L_p (§2.5 (e), rev 24) | accepts that, later than L_p after the kill, and records it; not run |
 
 ## 7. Rules of rev 23, and the challenge to GATE-F2
 

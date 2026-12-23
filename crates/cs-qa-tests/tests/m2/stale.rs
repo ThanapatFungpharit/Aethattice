@@ -2,13 +2,14 @@
 //! and 7. The deployments run with the default times: S = 2 s.
 
 use crate::fx::{
-    self, ControlSide, Opts, R, S, U, World, delete, get, ms, percentile, post, record,
+    self, ControlSide, Opts, R, S, U, World, delete, get, lock, ms, percentile, post, record,
 };
 use crate::m1fx::Req;
 use crate::scn::{self, Ids, Org, every_request, own};
 use cs_common::config::PolicyKey;
 use cs_common::vector::DomainId;
 use serde_json::json;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -356,7 +357,8 @@ async fn a_read_waits_for_the_disabling_it_names() {
     let o = scn::org(&w).await;
     let bob = &o.bob;
     w.share(&o.alice, &o.file, bob, "viewer").await;
-    // A link that Bob opened depends on his account, but its token is no session of his.
+    // The token of a link that Bob opened ends with his session (§5.2, rev 28), and disabling him
+    // ends all his sessions.
     let body = json!({ "role": "viewer", "audience": "tenant" });
     let (_, link) = w.link(&o.alice, &o.file, body).await;
     w.settle(o.tenant).await;
@@ -392,7 +394,8 @@ async fn a_read_waits_for_the_disabling_it_names() {
             assert_eq!(with.s("consistency_token"), token, "{who}");
         } else {
             // Refused by the identity domain itself, before any permission is read.
-            assert_eq!((who, with.status), ("bob", 401), "{}", with.text());
+            assert_eq!(with.status, 401, "{who}: {}", with.text());
+            assert_ne!(who, "alice", "her session goes on");
         }
     }
 
@@ -411,7 +414,9 @@ async fn a_read_waits_for_the_disabling_it_names() {
     w.finish().await;
 }
 
-/// Kill the writer again and again while shares are revoked and both nodes serve requests.
+/// Kill the writer again and again while shares are revoked and both nodes serve requests. No node
+/// becomes stale (§2.3). A tenant may: nobody projects its changes meanwhile, and one that has waited
+/// for longer than L_p makes it stale until the next writer has applied it (§2.5 (e), rev 24).
 async fn take_over(what: &str, opts: Opts) {
     let opts = Opts {
         control: ControlSide::Real(2),
@@ -428,6 +433,9 @@ async fn take_over(what: &str, opts: Opts) {
         until_answered(&w, node, &alice, &o.file, Instant::now()).await;
     }
 
+    let lag_bound = u64::try_from(w.policy.get(PolicyKey::ProjectionLagBoundMs)).unwrap();
+    let lag_bound = Duration::from_millis(lag_bound);
+    let refusals = Mutex::new(Vec::new());
     let mut gaps = Vec::new();
     for round in 0..3 {
         let over = AtomicBool::new(false);
@@ -439,14 +447,17 @@ async fn take_over(what: &str, opts: Opts) {
                 let request: Req = get(&format!("/resources/{}", o.file));
                 let got = world.with_token(node, &alice.token, request).await;
                 let stale = world.nodes[node].stale();
-                assert_eq!(
-                    got.status,
-                    200,
-                    "{what}, round {round}, node {node}, {} ms after the kill, stale={stale:?}: {}",
-                    killed.elapsed().as_millis(),
-                    got.text()
+                let after = killed.elapsed();
+                let at = format!(
+                    "{what}, round {round}, node {node}, {} ms after the kill",
+                    after.as_millis()
                 );
-                assert_eq!(stale, None, "{what}, round {round}");
+                assert_eq!(stale, None, "{at}: {}", got.text());
+                if is_stale(&got) && after > lag_bound {
+                    lock(&refusals).push(after);
+                } else {
+                    assert_eq!(got.status, 200, "{at}: {}", got.text());
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
@@ -475,6 +486,10 @@ async fn take_over(what: &str, opts: Opts) {
         };
         let (gap, (), (), ()) = tokio::join!(taking_over, revoking, serving(0), serving(1));
         gaps.push(gap);
+        // Everything is applied, so the tenant is served again.
+        for node in 0..2 {
+            until_answered(&w, node, &alice, &o.file, Instant::now()).await;
+        }
         w.add_control();
         // The new one has to see the writer alive before it can replace it.
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -483,6 +498,14 @@ async fn take_over(what: &str, opts: Opts) {
         "takeover config={what} n={} max_ms={:.0} (kill to the first heartbeat of the next writer)",
         gaps.len(),
         ms(percentile(&mut gaps, 1.0))
+    ));
+    let refusals = std::mem::take(&mut *lock(&refusals));
+    record(&format!(
+        "takeover config={what}: the tenant with waiting changes was refused {} times, from {:.0} to \
+         {:.0} ms after a kill",
+        refusals.len(),
+        refusals.iter().min().map_or(0.0, |at| ms(*at)),
+        refusals.iter().max().map_or(0.0, |at| ms(*at)),
     ));
 
     // Nothing is missing, nothing is there twice, and no older writer wrote after a newer one.
