@@ -1,4 +1,4 @@
-# M1 Contracts: Identity (FROZEN rev 20)
+# M1 Contracts: Identity (FROZEN rev 21)
 
 - Status: **frozen for M1**, revision 3 (owner approval 2026-11-24, after the M0 gate passed and QA reviewed rev 1). Changes require Team Leader approval and a changelog entry at the bottom of this file.
 - Spec: §5 (all), §3.5, §6.8, §15.4, §21.3, App. A, D, E, J.4. Errata: C8, C11, C13 (spec v2.4.3).
