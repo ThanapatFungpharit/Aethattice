@@ -367,6 +367,9 @@ async fn each_revocation_after_the_bound_is_an_incident() {
         applied(node, first.len()).await;
     }
     assert_eq!(violations(), 0.0, "nothing was late yet");
+    // The counter exists before the first violation, or an alert on its increase would miss that one.
+    let text = metrics.render();
+    assert!(text.contains("\ncs_authz_revocation_violations_total 0\n"));
 
     // One node does not read the feed; the other one is in time with the same records.
     w.nodes[1].stop_polling().await;

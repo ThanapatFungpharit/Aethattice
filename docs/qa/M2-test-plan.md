@@ -1,7 +1,7 @@
 # M2 gate: test plan
 
 Maps every point of the M2 contract §13 and every number of §13.1 to the tests that cover it.
-Contract: `docs/contracts/M2-resources-authz.md` rev 30.
+Contract: `docs/contracts/M2-resources-authz.md` rev 31.
 
 **Status, 2026-12-23:** the suite compiles, clippy is clean, and every test that is not ignored has passed at least once on the dev host in a debug build (§6). The timing and load runs (§5, 2 to 4) have not been made. Nothing here is evidence for the gate until the runs of §5 are recorded in `docs/qa/M2-gate.md`, which also lists what has no complete test (§9.1).
 
