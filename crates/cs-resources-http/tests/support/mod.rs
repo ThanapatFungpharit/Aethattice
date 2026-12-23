@@ -446,17 +446,27 @@ impl Api {
 
     /// The last strong authentication of `user` was long ago.
     pub async fn make_stale(&self, user: &User) {
+        let sql = "UPDATE sessions SET last_strong_auth_at = now() - interval '1 day' \
+                   WHERE session_id = $1";
+        self.change_session(user, sql).await;
+    }
+
+    /// Without its event: only what reads the session itself can notice.
+    pub async fn end_session(&self, user: &User) {
+        let sql = "UPDATE sessions SET state = 'revoked' WHERE session_id = $1";
+        self.change_session(user, sql).await;
+    }
+
+    async fn change_session(&self, user: &User, sql: &'static str) {
         let session = user.session;
         let identity = self.domains.pool(&DomainId::Identity);
-        let stale = identity.transaction(move |tx| {
+        let changed = identity.transaction(move |tx| {
             Box::pin(async move {
-                let sql = "UPDATE sessions SET last_strong_auth_at = now() - interval '1 day' \
-                           WHERE session_id = $1";
                 sqlx::query(sql).bind(session).execute(tx.conn()).await?;
                 Ok(())
             })
         });
-        stale.await.unwrap();
+        changed.await.unwrap();
     }
 
     pub async fn make_admin(&self, user: &User) {

@@ -637,21 +637,23 @@ impl AuthService {
             })?;
         let claims = self.tokens.verify(token, unix_now()).await?;
         self.require_current_epochs(&claims)?;
-        self.require_active_session(&claims).await?;
+        let (tenant, user, session) = Self::subject(&claims)?;
+        self.require_active_session(tenant, user, session, Some(claims.sgen))
+            .await?;
         // rev 11: an enrolment-only session may call only the enrolment routes.
         if claims.scp.as_deref() == Some(session::SCOPE_MFA_ENROLMENT)
             && !enrolment_allowed(ctx.method, ctx.path)
         {
             return Err(mfa_required_error());
         }
-        let (tenant, _, _) = Self::subject(&claims)?;
         self.require_binding(scheme, token, tenant, claims.cnf.as_ref(), ctx)
             .await?;
         Ok(claims)
     }
 
-    /// Authenticate a request by a link-share access token (M2 contract §5.2). Whether the link and
-    /// the session it was opened in still count is for the authorization decision.
+    /// Authenticate a request by a link-share access token (M2 contract §5.2). The session it was
+    /// opened in must be active, as for a token of the member themselves. Whether the link still counts
+    /// is for the authorization decision.
     pub async fn authorize_link(
         &self,
         authorization: &str,
@@ -661,16 +663,27 @@ impl AuthService {
         let token = token.trim();
         let claims = self.tokens.verify_link(token, unix_now()).await?;
         let tenant = claims.tid.parse().map_err(|_| unauthenticated())?;
+        if let Some(member) = &claims.member {
+            let user = member.sub.parse().map_err(|_| unauthenticated())?;
+            let session = member.sid.parse().map_err(|_| unauthenticated())?;
+            self.require_active_session(tenant, user, session, None)
+                .await?;
+        }
         self.require_binding(scheme, token, tenant, claims.cnf.as_ref(), ctx)
             .await?;
         Ok(claims)
     }
 
     /// Rev 14: the token's session must exist, be `active` and be at generation `sgen`
-    /// (revocation and refresh rotation take effect before the token expires).
-    async fn require_active_session(&self, claims: &AccessClaims) -> AuthResult<()> {
-        let (tenant, user, session) = Self::subject(claims)?;
-        let sgen = claims.sgen;
+    /// (revocation and refresh rotation take effect before the token expires). The token of a link
+    /// names no generation: it outlives a refresh, but not the session.
+    async fn require_active_session(
+        &self,
+        tenant: TenantId,
+        user: UserId,
+        session: SessionId,
+        sgen: Option<i64>,
+    ) -> AuthResult<()> {
         let found: Option<i32> = self
             .pool
             .read_snapshot(move |tx| {
@@ -678,7 +691,7 @@ impl AuthService {
                     Ok(sqlx::query_scalar(
                         "SELECT 1 FROM sessions \
                          WHERE tenant_id = $1 AND session_id = $2 AND user_id = $3 \
-                           AND state = 'active' AND generation = $4",
+                           AND state = 'active' AND generation = coalesce($4, generation)",
                     )
                     .bind(tenant.as_uuid())
                     .bind(session.as_uuid())

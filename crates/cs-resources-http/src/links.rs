@@ -480,8 +480,12 @@ async fn open(
         share: link.share_id,
         member,
     };
-    // The link may be newer than the projection.
-    let context = services.writes.resources_head(tenant).await?;
+    // The link may be newer than the projection, and so may the account of the member.
+    let writes = &services.writes;
+    let context = match member {
+        Some(_) => writes.source_heads(tenant).await?,
+        None => writes.resources_head(tenant).await?,
+    };
     let id = link.resource_id;
     let decision = services
         .decisions

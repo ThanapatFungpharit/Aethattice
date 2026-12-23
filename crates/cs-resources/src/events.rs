@@ -56,7 +56,7 @@ pub struct ResourceEvent {
     pub resource_id: ResourceId,
     /// `None` for system actions.
     pub actor: Option<Uuid>,
-    /// The member behind `actor` when that is a link share of audience `tenant`.
+    /// The member who opened the link share that `actor` is, if they were signed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<Uuid>,
     pub type_name: String,

@@ -114,6 +114,15 @@ impl Writes {
         Ok(deadline)
     }
 
+    /// Everything committed in both source domains so far.
+    pub async fn source_heads(&self, tenant: TenantId) -> Result<ConsistencyVector, Box<Error>> {
+        let (identity, resources) = tokio::try_join!(
+            heads(&self.identity, tenant),
+            heads(&self.resources, tenant)
+        )?;
+        merge(&identity, &resources)
+    }
+
     /// Everything committed in the resources domain so far.
     pub async fn resources_head(&self, tenant: TenantId) -> Result<ConsistencyVector, Box<Error>> {
         heads(&self.resources, tenant).await

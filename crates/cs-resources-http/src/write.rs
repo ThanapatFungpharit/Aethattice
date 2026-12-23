@@ -115,7 +115,7 @@ impl Services {
         idem: Option<&IdemRequest>,
     ) -> Result<Option<Done>, ApiError> {
         let Some(idem) = idem else { return Ok(None) };
-        let claim = Arc::new((caller.scope(idem)?, idem.digest));
+        let claim = Arc::new(caller.claim(idem)?);
         let find = self.resources.pool.transaction(move |tx| {
             let claim = claim.clone();
             Box::pin(async move { IdempotencyRecords::find(tx, &claim.0, &claim.1).await })
@@ -145,7 +145,7 @@ impl Services {
         }
         let retention = self.idempotency_retention_hours;
         let claim = match &idem {
-            Some(idem) => Some(Arc::new((caller.scope(idem)?, idem.digest))),
+            Some(idem) => Some(Arc::new(caller.claim(idem)?)),
             None => None,
         };
         let effect = Arc::new(effect);

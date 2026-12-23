@@ -9,7 +9,7 @@ use crate::directory::{Account, account_in};
 use crate::idem::{Entry, Idem, Opened, Ran, Reply, run};
 use crate::recovery;
 use crate::token;
-use cs_common::error::{Error, ErrorCode};
+use cs_common::error::{Error, ErrorCode, FieldError};
 use cs_common::id::{GroupId, TenantId, UserId};
 use cs_db::outbox::OutboxPosition;
 use cs_db::{DbError, DomainTx};
@@ -39,6 +39,9 @@ pub enum Change {
     Recovery(UserId),
     CreateGroup(String),
     AddMember(GroupId, Member),
+    /// For a member with a guest, while the tenant forbids external sharing: changes nothing, and
+    /// refuses whoever is not in the group yet.
+    KeepMember(GroupId, Member),
     /// Whichever kind the member has.
     RemoveMember(GroupId, Uuid),
 }
@@ -219,6 +222,18 @@ async fn apply(
                 Some(change) => Changed::Membership(position(change.event)),
                 None => Changed::Membership(None),
             }
+        }
+        Change::KeepMember(group, member) => {
+            if !admin::is_member_in(tx, tenant, *group, *member).await? {
+                let refused =
+                    Error::new(ErrorCode::PermissionDenied).with_field_error(FieldError {
+                        pointer: String::new(),
+                        code: "external_sharing_disabled".to_owned(),
+                        detail: "The tenant does not allow guests in groups.".to_owned(),
+                    });
+                return Err(DbError::app(refused));
+            }
+            Changed::Membership(None)
         }
         Change::RemoveMember(group, id) => {
             let kind: Option<String> = sqlx::query_scalar(

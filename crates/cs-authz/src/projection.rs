@@ -141,18 +141,23 @@ pub async fn plan(
     }
 }
 
+/// The version of a type's schema that new projected rows get.
+pub(crate) async fn schema_version(
+    tx: &mut DomainTx,
+    type_name: &str,
+) -> Result<Option<i32>, DbError> {
+    let sql = "SELECT max(schema_version) FROM schemas WHERE type_name = $1";
+    let found = sqlx::query_scalar(sql).bind(type_name);
+    Ok(found.fetch_one(tx.conn()).await?)
+}
+
 async fn plan_resource(
     tx: &mut DomainTx,
     position: Position,
     after: &ResourceChange,
 ) -> Result<Plan, AuthzError> {
-    let schema_version: Option<i32> =
-        sqlx::query_scalar("SELECT max(schema_version) FROM schemas WHERE type_name = $1")
-            .bind(&after.type_name)
-            .fetch_one(tx.conn())
-            .await
-            .map_err(DbError::from)?;
-    let schema_version = schema_version
+    let schema_version = schema_version(tx, &after.type_name)
+        .await?
         .ok_or_else(|| inapplicable(format!("type {} has no schema", after.type_name)))?;
     let before: Option<(i64, i64, i64)> = sqlx::query_as(
         "SELECT source_version, generation, acl_version FROM proj_resources \
