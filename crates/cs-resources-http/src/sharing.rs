@@ -195,7 +195,11 @@ impl Services {
     }
 
     /// Whether `subject` is a guest or a group with one, whatever has become of them.
-    async fn holds_guest(&self, tenant: TenantId, subject: Subject) -> Result<bool, ApiError> {
+    pub(crate) async fn holds_guest(
+        &self,
+        tenant: TenantId,
+        subject: Subject,
+    ) -> Result<bool, ApiError> {
         let invalid = |error| ApiError::from(Error::internal(error));
         Ok(match subject {
             Subject::User(id) => {

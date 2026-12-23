@@ -22,6 +22,7 @@ Approved by the project owner on 2026-11-19. Applied to `Cloud_System_Workspace_
 | C16 | §19.3 says a listing whose caller loses view permission on the folder returns `permission_denied`, but App. D.3 (existence hiding) says a caller without view permission gets `not_found` (M2 contract `OQ-M2-15`) | `not_found` wins, as App. D.3 says. Cross-tenant cursors and contexts were already `not_found` | §19.3 |
 | C17 | App. E says the only counters are the journal shard counters (and, by C15, the revocation and folder-size counters), but App. E's own outbox and §18.4 need a contiguous sequence per outbox partition, which M0 allocates from a counter row per (tenant, partition) under a row lock (`outbox_counters`); database sequences are forbidden and not gap-free (M2 TL freeze check) | The outbox partition sequence counters are on App. E's list of allowed counters. They are hashed on (tenant, partition), so not keyed by tenant alone, and §18.3 is unaffected | App. E |
 | C18 | App. F.1 lets any resource be trashed when the caller is authorized and no lock applies. Every user has exactly one personal space (§4.3), so a trashed one leaves the user without it and could later be purged with all its content; application-private spaces are no user's to remove (M2 contract D5, QA finding S2-F2) | Users, applications and policies cannot trash a personal or application-private space; its contents can be trashed. The sagas that remove an application (§7.5) or a tenant (§8.6) take these spaces, and the tenant resource, to `purged` by a system path that their milestone contracts specify | App. F.1 |
+| C19 | §18.4 asks every saga step for one transaction with a receipt and an outbox write, but a bulk move or a rebucket works through up to thousands of items, which cannot be one transaction, and a receipt and event per batch add writes that nobody reads (M2 contract N11, QA finding S45-F9) | A step may work in batches before it completes. Each batch is one local transaction that advances a locked progress row, so a repeated batch does nothing twice and needs no receipt. It writes events for everything visible that it changes, and none otherwise. The step itself keeps its receipt and outbox write | §18.4 |
 
 ## C11–C13 approval
 
@@ -61,6 +62,8 @@ Approved by the project owner on 2026-12-16 (C14 `N1`, C15 `N2`, C16 `OQ-M2-15`)
 C17 was approved by the project owner on 2026-12-17, from the TL's check of the M2 freeze commit, and is applied to the spec in v2.4.3 before that version reaches `main`, so the version number does not change.
 
 C18 and the C13 row for the space move policy were approved by the project owner on 2026-12-20, from the QA review of PR #13. C18 is applied to the spec, which is now v2.4.4.
+
+C19 was approved by the project owner on 2026-12-23 (owner form, M2 contract N11). C19 is applied to the spec, which is now v2.4.5.
 
 ### C13 policy rows added at the M2 freeze (provisional)
 

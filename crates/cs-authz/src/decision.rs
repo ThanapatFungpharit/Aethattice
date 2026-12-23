@@ -161,6 +161,9 @@ impl Capabilities {
     /// What the owner of a space, a folder or a file has (§8.7): all but the last three.
     pub const OWNER: Self = Self((1 << 10) - 1);
 
+    /// What an editor has there.
+    pub const EDITOR: Self = Self((1 << 5) - 1);
+
     pub fn names(self) -> impl Iterator<Item = &'static str> {
         let has = move |(place, _): &(usize, &str)| self.0 & (1 << place) != 0;
         let names = PERMISSIONS.into_iter().enumerate().filter(has);

@@ -54,6 +54,8 @@ pub struct CreateRequest {
     /// The caller, who becomes creator and owner.
     pub principal: PrincipalId,
     pub session: Option<Uuid>,
+    /// The link share through which the caller creates it (§5.3). Not for a space.
+    pub link: Option<Uuid>,
     /// The positions the request depends on (§3.4).
     pub context: ConsistencyVector,
     pub key: IdempotencyKey,
@@ -89,6 +91,8 @@ struct Input {
     parent_id: Option<ResourceId>,
     name: String,
     session: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<Uuid>,
     context: ConsistencyVector,
 }
 
@@ -122,6 +126,7 @@ pub async fn create(
         parent_id,
         name: request.name.as_str().to_owned(),
         session: request.session,
+        link: request.link,
         context: request.context,
     };
     let operation_id = executor
@@ -152,6 +157,12 @@ pub async fn create(
         .await
         .map_err(from_ops)?;
     outcome(record)
+}
+
+/// The link share through which an operation of [`SAGA_TYPE`] was started.
+pub fn link_of(record: &SagaRecord) -> Result<Option<Uuid>, ResourceError> {
+    let input: Input = decode(&record.doc.input).map_err(ResourceError::from_db)?;
+    Ok(input.link)
 }
 
 /// What an operation record of [`SAGA_TYPE`] says about the creation.
@@ -224,8 +235,9 @@ impl CreationSaga {
         let actor = ctx.actor.into_uuid();
         let write = WriteContext {
             tenant: ctx.tenant_id,
-            actor: Some(actor),
-            member: None,
+            // As for every write through a link: the share, and the member behind it.
+            actor: Some(input.link.unwrap_or(actor)),
+            member: input.link.map(|_| actor),
             bucketing: self.bucketing,
             authority: Authority::Decided(fence_of(ctx)?),
         };
@@ -284,6 +296,7 @@ impl SagaDefinition for CreationSaga {
                 tenant: ctx.tenant_id,
                 user: ctx.actor.into_uuid(),
                 session: input.session,
+                link: input.link,
                 needs: vec![match input.parent_id {
                     Some(_) => (input.parent_id, "create_child"),
                     None => (None, "create_space"),

@@ -108,7 +108,8 @@ pub async fn reserve(
     .bind(new.name.as_str())
     .bind(new.name.sort_key())
     .bind(new.owner)
-    .bind(ctx.actor)
+    // A person, also when they act through a link.
+    .bind(ctx.member.or(ctx.actor))
     .execute(tx.conn())
     .await?;
     let Some(owner) = new.owner else {

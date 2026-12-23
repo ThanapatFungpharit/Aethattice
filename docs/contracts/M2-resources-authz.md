@@ -1,8 +1,8 @@
 # M2 Contracts: Resources and authorization (FROZEN, see the revision below)
 
-- Status: **frozen**, revision 26 (2026-12-23). Changes now go through the TL as a new revision (CLAUDE.md). Rev 7 is the freeze commit: it carries the errata, the M0 and M1 revisions, the OpenAPI document and the traceability rows listed in §15.4, and changes no design. Rev 8 applies the TL's check of the freeze commit: the `outbox_activity` key leads with `tenant_id` (§1.1, §2.1), erratum C17 (§1.1), and two wording fixes (§8.3, §12). Rev 9 says how the seeding step fills `activity_shard` (§2.1, QA finding M2-R47). Rev 10 applies the TL's rulings on the first slice PRs and the owner's decisions D1 and D2 (2026-12-17, §15.5): the two `outbox_activity` migration files and the shard input bytes (§2.1), configurable H, L_p and T_t with C13 ranges (§2.3, §2.5, §11), the retention floor checked from M8 (§2.5, §11), a power-of-two bucket cap (§6, §11), how the cursor key bytes are made (§6), `disable_user` ending sessions (§8.6), and the OpenAPI pending list (§8.8). Rev 11 corrects two transcription errors in `openapi/m2.yaml` found by the drift check (TL ruling on PR #11, §8.8): the passkey `label` is required, and an unbound first-party token without a proof is allowed. Rev 12 records the owner's decision D3: the reconcilers read the source domains as their own restricted user (§0.4, §2.7, §15.5). Rev 13 settles what building the hierarchy writes showed to be open (D4–D8, §15.6): the space move policy, personal spaces that cannot be trashed, and the rules of §7.5. Rev 14 adds what the M2 sagas need from the framework (D9, §7.6, §15.6). Rev 15 answers the QA review of revs 13 and 14 (S2-F1 … S2-F9, §16). Rev 2 resolved the eight blocking findings of the QA review on PR #1 (M2-R1 … M2-R8); each resolution is tagged `[R<n>]`, as are the important and minor findings resolved along the way. The rest are listed in §16. Rev 3 records the owner's decisions on all 26 open points (§15). Rev 4 adds the two findings of the N1 placement check (§1.3). Rev 5 answers the QA re-review of revs 2–4 (M2-R29 … M2-R36, tagged the same way), writes up the open findings M2-R10, R11, R14, R15, R21, R23, R24 and R25, records owner points N6–N8 (2026-12-17), and applies the TL's wording note on the N1 check. Rev 6 answers the QA and TL check of rev 5 (M2-R37 … M2-R46) and records owner point N9 (2026-12-17).
+- Status: **frozen**, revision 27 (2026-12-23). Changes now go through the TL as a new revision (CLAUDE.md). Rev 7 is the freeze commit: it carries the errata, the M0 and M1 revisions, the OpenAPI document and the traceability rows listed in §15.4, and changes no design. Rev 8 applies the TL's check of the freeze commit: the `outbox_activity` key leads with `tenant_id` (§1.1, §2.1), erratum C17 (§1.1), and two wording fixes (§8.3, §12). Rev 9 says how the seeding step fills `activity_shard` (§2.1, QA finding M2-R47). Rev 10 applies the TL's rulings on the first slice PRs and the owner's decisions D1 and D2 (2026-12-17, §15.5): the two `outbox_activity` migration files and the shard input bytes (§2.1), configurable H, L_p and T_t with C13 ranges (§2.3, §2.5, §11), the retention floor checked from M8 (§2.5, §11), a power-of-two bucket cap (§6, §11), how the cursor key bytes are made (§6), `disable_user` ending sessions (§8.6), and the OpenAPI pending list (§8.8). Rev 11 corrects two transcription errors in `openapi/m2.yaml` found by the drift check (TL ruling on PR #11, §8.8): the passkey `label` is required, and an unbound first-party token without a proof is allowed. Rev 12 records the owner's decision D3: the reconcilers read the source domains as their own restricted user (§0.4, §2.7, §15.5). Rev 13 settles what building the hierarchy writes showed to be open (D4–D8, §15.6): the space move policy, personal spaces that cannot be trashed, and the rules of §7.5. Rev 14 adds what the M2 sagas need from the framework (D9, §7.6, §15.6). Rev 15 answers the QA review of revs 13 and 14 (S2-F1 … S2-F9, §16). Rev 2 resolved the eight blocking findings of the QA review on PR #1 (M2-R1 … M2-R8); each resolution is tagged `[R<n>]`, as are the important and minor findings resolved along the way. The rest are listed in §16. Rev 3 records the owner's decisions on all 26 open points (§15). Rev 4 adds the two findings of the N1 placement check (§1.3). Rev 5 answers the QA re-review of revs 2–4 (M2-R29 … M2-R36, tagged the same way), writes up the open findings M2-R10, R11, R14, R15, R21, R23, R24 and R25, records owner points N6–N8 (2026-12-17), and applies the TL's wording note on the N1 check. Rev 6 answers the QA and TL check of rev 5 (M2-R37 … M2-R46) and records owner point N9 (2026-12-17).
 - Owner points are marked `OQ-M2-n` (from rev 1) and `N1`–`N5` (new from the QA review). On 2026-12-16 the owner accepted the recommended option for all 26, and on 2026-12-17 the QA suggestion for N6–N8 and N9 (§15). The N1 placement check is done and the TL signed it off (§1.3); the OQ-M2-20 method is approved (§9.1). A value still marked "proposed" is a design proposal for TL and QA review, not an owner point.
-- Spec: §4 (all), §5.1, §5.5, §5.7, §6 (all), §14.1, §14.3, §15.2, §18.3, §18.4, §18.5, §19.1, §19.3, §26 R2 and R7, App. C (C.1–C.3), D, E, F.1, H.5, I.2–I.3, L.5, L.6. Errata: C8, C13, C14–C18 (spec v2.4.4).
+- Spec: §4 (all), §5.1, §5.5, §5.7, §6 (all), §14.1, §14.3, §15.2, §18.3, §18.4, §18.5, §19.1, §19.3, §26 R2 and R7, App. C (C.1–C.3), D, E, F.1, H.5, I.2–I.3, L.5, L.6. Errata: C8, C13, C14–C19 (spec v2.4.5).
 - Builds on `M0-foundations.md` (rev 16) and `M1-identity.md` (rev 20). HTTP surface: `openapi/m2.yaml` (§8.8).
 - Picks up the rows moved to M2 by the M1 gate review: guests 5.1-1, directory 5.7-1, OpenAPI 3.4-1, the `av` claim 5.5-2, closure-generation invalidation 6.4-11, and the HTTP admin API (M1 §0).
 - Contains no single-node assumption (CLAUDE.md). Where a guarantee can only be measured on several machines, §12 says so and names the milestone that closes it.
@@ -373,17 +373,19 @@ Shares:
 - Several active shares may give the same role to the same subject. The tuple exists as long as one of them does, and it expires with the last one. Each change bumps `acl_version` and writes one event, which names the tuples that were added and removed.
 - A resource has at most 1,000 active shares and 100 active link shares; one more is `quota_exceeded`. A share message has at most 4,096 bytes.
 - Giving or taking the Owner role needs `own` besides `share`. Removing a share or a link, and their expiry, also work while the resource or a folder above it is in the trash (rev 23); granting and changing inheritance do not.
-- Guests cannot create link shares (`permission_denied`). A share with a guest needs step-up and `external_sharing = allow`. The same holds for a share with a group that has a guest among its members, also through other groups, and for raising the role of such a share (rev 23). Lowering a role and revoking do not need them. The group is looked at before the transaction, since its members are in another domain. A guest who joins a group later is let in by an administrator with step-up (§8.6); whether `external_sharing = deny` should prevent that too is open (`N12`).
-- Whoever uses a `tenant` link counts as the member who opened it for idempotency keys and rate limits. Users of an `anyone` link have no identity, so they share both per link (rev 23).
+- Guests cannot create link shares (`permission_denied`). A share with a guest needs step-up and `external_sharing = allow`. The same holds for a share with a group that has a guest among its members, also through other groups, and for raising the role of such a share (rev 23). Lowering a role and revoking do not need them. The group is looked at before the transaction, since its members are in another domain. A guest who joins a group later is let in by an administrator with step-up, and only while `external_sharing = allow` (§8.6, rev 27).
+- Whoever uses a link that names a member counts as that member for idempotency keys and rate limits. Those who opened an `anyone` link without signing in have no identity, so they share both per link (rev 23, rev 27).
 
 Link shares:
 - A repeated creation (`Idempotency-Key`) returns the same token, but only to a caller who still has `share`: the token gives access by itself, unlike other stored answers (§8.1). For that, the token is kept sealed under identity's idempotency key for as long as the idempotency record. If the key version is gone, the answer is `outcome_unknown`, which says that the link exists and its token can no longer be shown.
 - Passwords are NFC-normalized, 1–1,024 bytes, and stored as Argon2id (19 MiB, t = 2, p = 1). At most four are computed at once per process. The digest of the request holds the password only as a slow hash, so the idempotency record is no fast way to guess it.
 - Wrong passwords count within 15 minutes, in one counter for the link and one for the source; right ones do not count. So someone who has the link can use up its attempts and keep others from opening it for up to 15 minutes. That is accepted: without a counter for the link alone, many sources could guess together. Whoever manages the link can replace it.
 - The access token of a link is a JWT with `typ: cs-link+jwt`, `sub: link:<share_id>` and, for a `tenant` link, `member: {sub, sid}`. It lives 15 minutes, or until the link expires. It is bound to the DPoP key of the member's token, or to that of a proof sent with an anonymous open.
-- Opening writes nothing, so an `Idempotency-Key` is accepted and has no effect. An `anyone` link ignores an access token. Opening a link to a resource in the trash is `not_found`.
+- Opening writes nothing, so an `Idempotency-Key` is accepted and has no effect. An `anyone` link opens with or without an access token. That of a member of the tenant makes it name them, as for a `tenant` link and with the same binding to their session (rev 27); any other token is ignored. Opening a link to a resource in the trash is `not_found`.
 - Events of a write through a link have the share ID as `actor` and the member, if there is one, as `member`.
-- A link principal cannot create resources or start a bulk move (`permission_denied`): §1.1 requires an owner for every resource, and nothing says who owns what is created through a link. This is an **open owner question** (§15.9, `N10`); §8.7 still gives `create_child` to the editor role.
+- **Who creates something owns it** (owner decision `N10`, 2026-12-23, rev 27), in their own folder, in somebody else's, and through an editor link. Through a link the creator is the member who opened it: they become `owner_id` and `creator_id` and get the `owner` tuple, while the decision is taken for the link (`create_child` on the parent). So what they created stays theirs when the link ends. The answer lists the permissions of the link, not of the owner. Events have the share ID as `actor` and the member as `member`, as for every write through a link.
+- Where no member is known, nobody could be the owner, so creating is `permission_denied`: for an `anyone` link that was opened without signing in, by a guest, or by a user of another tenant. No link creates spaces or starts a bulk move.
+- `GET /operations/{id}` shows the user of a link only what they started through that link; the member themselves sees it too.
 
 ## 6. Listings and cursors (§19.3)
 
@@ -677,7 +679,7 @@ All admin endpoints are authorized by tuples on the tenant's `core.tenant` resou
 | `GET /admin/groups` | `?q&cursor&page_size` | `200 Page<DirectoryGroup>` | — |
 | `POST /admin/groups` | `{name}` | `201 DirectoryGroup` | `conflict` (name exists) |
 | `GET /admin/groups/{id}/members` | `?cursor&page_size` | `200 Page<Subject>` | `not_found` |
-| `PUT /admin/groups/{id}/members/{member_id}` | `{kind: user \| group}` | `204`; ctx out | `not_found`, `group_cycle`, `group_complexity_limit` |
+| `PUT /admin/groups/{id}/members/{member_id}` | `{kind: user \| group}` | `204`; ctx out | `not_found`, `group_cycle`, `group_complexity_limit`, `external_sharing_disabled` (rev 27) |
 | `DELETE /admin/groups/{id}/members/{member_id}` | — | `200 {consistency_token}` | `not_found` |
 | `GET /admin/roles` | — | `200 {items: [{role: admin \| auditor, subject}]}` | — |
 | `PUT /admin/roles/{role}/members/{subject_id}` | `{kind: user \| group}` | `204`; ctx out | `not_found` |
@@ -691,6 +693,7 @@ Rules from building it (rev 20):
 - `state: active` on a disabled user who never set up credentials returns them to `invited`; on an invited user it is `invalid_transition`.
 - Group names are unique without regard to case, for groups made through this API. Adding someone who is a member already is a `204` that changes nothing.
 - Guests cannot hold a tenant role (`not_found`). A guest in a group that holds one gets nothing from it: on `core.tenant` the ADS gives permissions only to members (rev 23).
+- A guest, or a group with a guest in it, joins no group while `external_sharing = deny`: `external_sharing_disabled` (owner decision `N12`, rev 27). Whoever is a member already stays, and repeating the request for them is still a `204`. The policy is read before the identity transaction, since it is in another domain, so a change of the policy at the same moment can let one request through; the bound is D_w. `cs admin` is not affected: it reads only the identity domain (M1 §0).
 - The last direct administrator is the last user with the `admin` relation. A group with it does not count, since it can be empty (rev 23).
 - A repeated request returns the token of a setup link or a recovery only to someone who has `admin_write` and a fresh step-up now (rev 23).
 - Disabling a user revokes their active setup links (rev 23).
@@ -1047,7 +1050,7 @@ Decided by the TL under the owner's instruction of 2026-12-19 (§15.6), not yet 
   - "Shared with me" is not in the spec and has no operation. It would need a listing by subject; it is a proposal for a later milestone, not a part of M2.
 - **D18**: the payload of a listing cursor is encrypted (§6).
 - **D17**: `m2.yaml` gains `version` on `AdminUser` and `TenantPolicy`. Without it no client could send the `If-Match` that §8.6 requires.
-- **N10** (open, for the owner): who owns a resource created through an editor link. Recommended: the owner of the parent folder, with the link recorded as the creator. Until it is decided, such a creation is refused (§5.3).
+- **N10** (decided by the owner on 2026-12-23): the creator owns what they create, also through an editor link. The recommendation had been the owner of the parent folder. Rules in §5.3 (rev 27).
 
 ### 15.10 QA review of slices 4 and 5 (2026-12-22, rev 20)
 
@@ -1063,13 +1066,13 @@ QA reviewed M2 revs 18 to 20, M0 revs 13 and 14, M1 rev 19 and the code of slice
 | S45-F6 `quota_exceeded` missing | Added to §8.4 and `m2.yaml` |
 | S45-F7 no specification of the first-admin saga | §7.6.3a |
 | S45-F8 tokens without `av` | `[1, 1]` instead (§8.9) |
-| S45-F9 batches without receipts differ from spec §18.4 | Needs an erratum: open owner question `N11` |
+| S45-F9 batches without receipts differ from spec §18.4 | Erratum C19 (`N11`) |
 | S45-F10 keys and domains missing in M0 | M0 rev 15 |
 | S45-F11 missing negative tests | Slice 6 adds them (§13.1) |
 
 Notes: replaying a link token needs `share` again (§5.3); the password counter of a link is explained there. An entry whose projection is late is left out of a page (§4.3): App. C rule C8 wants that rather than an unchecked entry, and a reader who must see it sends the context of the write.
 
-- **N11** (open, for the owner): an erratum to spec §18.4 that allows the batches before the finish step of a saga (§7.6.4, §7.6.5) to have no receipts and, where nothing visible changes, no outbox event; a locked progress row makes a repeated batch harmless. Recommended.
+- **N11** (approved by the owner on 2026-12-23): erratum C19 to spec §18.4 (spec v2.4.5). The batches before the finish step of a saga (§7.6.4, §7.6.5) have no receipts and, where nothing visible changes, no outbox event; a locked progress row makes a repeated batch harmless.
 
 ### 15.11 QA review of slices 6 to 8 (2026-12-23, rev 23)
 
@@ -1079,7 +1082,7 @@ QA reviewed the code of slices 6 to 8 by reading: changes needed. All findings a
 |---|---|
 | S68-F1 (blocker) every user set up in M1 would have become an administrator | `grants_admin` on links and events; only for a tenant without one, under its lock (§7.6.3a, M1 rev 20) |
 | S68-F2 a guest in a group of administrators got the administration | The ADS gives permissions on `core.tenant` only to members (§8.6) |
-| S68-F3 raising a guest's role and sharing with a guest's group needed neither policy nor step-up | They do now (§5.3); open point `N12` |
+| S68-F3 raising a guest's role and sharing with a guest's group needed neither policy nor step-up | They do now (§5.3); `N12` closes the rest (rev 27) |
 | S68-F4 shares below a trashed folder could not end and held up others | They end anywhere, and a pass reads past failures (§2.7, §5.3) |
 | S68-F5 `PATCH /admin/policy` could refuse after its commit | The answer no longer depends on a decision |
 | S68-F6 a setup link outlived the disabling of its user | Revoked with it (§8.6) |
@@ -1102,7 +1105,7 @@ The run of the QA suite on rev 23 found more:
 | GATE-N2 the expiry pass skipped rows it had not read | The position is kept per bucket (§2.7) |
 | Q2 a guest who makes a link on a hidden resource gets `permission_denied`, not `not_found` | Confirmed: the answer is the same for a missing resource (§5.3) |
 
-- **N12** (open, for the owner): whether an administrator may add a guest to a group while `external_sharing = deny`. Now it is possible, with step-up. Recommended: refuse it with `external_sharing_disabled`, since the group's shares would reach the guest.
+- **N12** (decided by the owner on 2026-12-23): a guest joins no group while `external_sharing = deny` (§8.6, rev 27).
 
 ## 16. QA findings not yet resolved
 
@@ -1185,3 +1188,4 @@ Review items for the TL and QA:
 - 2026-12-23: **frozen rev 24** (TL), from the first run of the QA suite (GATE-F1 … GATE-F3, §15.11): what a protected request is and how the age of `updater_tick` counts (§2.5); `drive.file` has no `create_child` (§8.7).
 - 2026-12-23: **frozen rev 25** (TL), from QA's check of rev 24 (GATE-N1, GATE-N2, §15.11): the first sample of a tenant proves nothing until its heads are applied (§2.5).
 - 2026-12-23: **frozen rev 26** (TL), from QA's check of rev 25 (GATE-N3, §15.11): requests of an unproven tenant wait together (§2.5).
+- 2026-12-23: **frozen rev 27** (TL), owner decisions N10 to N12: the creator owns what is created, also through an editor link; an `anyone` link names the member who opens it, and without one nothing can be created (§5.3); erratum C19 for the batches of a saga step; no guest joins a group while external sharing is forbidden (§8.6). Not yet reviewed by QA.
