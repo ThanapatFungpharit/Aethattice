@@ -1,4 +1,6 @@
 //! Configuration (J.4, §1.4, §6.6, contract §6) and role refusal (§2.2, J.2, contract §6).
+//! M2 contract §13.1 numbers 16 and 22: `revocation_staleness_s_range_enforced` and
+//! `timings_that_cannot_keep_the_bound_are_refused_by_name`.
 //! Traceability: 1.4-1, 1.4-2, 6.6-6, J.4-4, J.4-5, 2.2-1, J.2-1, CT.M0-24, CT.M0-25.
 #![cfg(any(feature = "m0-contract", feature = "qa-selfcheck"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -106,6 +108,43 @@ fn revocation_staleness_s_range_enforced() {
             c::config_validate(&c::config_set_revocation_s(&b, bad)).is_err(),
             "S = {bad}s accepted (§6.6 max 30 s; OQ-6 min)"
         );
+    }
+}
+
+/// M2 contract §13.1 number 22 (§2.3, §4.5). At S = 2 s every other inequality holds, so each
+/// refusal has one reason, and one millisecond less is accepted.
+#[test]
+fn timings_that_cannot_keep_the_bound_are_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = base(free_port(), &["api"], dir.path());
+    let with = |lines: &str| {
+        let config = b.replacen("[policy]\n", &format!("[policy]\n{lines}\n"), 1);
+        c::config_validate(&config)
+    };
+    let cases = [
+        // h + p, with q = m = c = 50 so that a takeover still fits.
+        (
+            "h + p <= 500 ms",
+            "heartbeat_publish_budget_ms = 200\nconsumer_poll_interval_ms = 50\n\
+             takeover_jitter_margin_ms = 50\ntakeover_start_budget_ms = 50\n\
+             heartbeat_interval_ms",
+            300,
+            301,
+        ),
+        ("D_w < S", "write_deadline_ms", 1_999, 2_000),
+        // 3 × 100 + T_t + 100 + 200 is below 2,000 up to T_t = 1,399.
+        ("3q + T_t + c + p < S", "takeover_delay_ms", 1_399, 1_400),
+    ];
+    for (rule, lines, last_good, first_bad) in cases {
+        with(&format!("{lines} = {last_good}")).unwrap_or_else(|e| panic!("{rule}: {e}"));
+        let refusal = with(&format!("{lines} = {first_bad}"));
+        let refusal = refusal.expect_err(rule);
+        assert!(refusal.contains(&format!("{rule} fails")), "{refusal}");
+        assert_eq!(refusal.matches(" fails").count(), 1, "{refusal}");
+    }
+    // More than S as well.
+    for more in ["write_deadline_ms = 2500", "takeover_delay_ms = 2000"] {
+        assert!(with(more).is_err(), "{more}");
     }
 }
 

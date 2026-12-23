@@ -185,6 +185,16 @@ pub async fn outbox_read(
     stub()
 }
 
+pub const ACTIVITY_POLL: &str = "SELECT 1 FROM outbox_activity WHERE activity_shard = ANY($1)";
+pub async fn outbox_taken(
+    _d: &Domain,
+    _tenant: Uuid,
+    _partition: i32,
+    _applied: i64,
+) -> Result<bool, String> {
+    stub()
+}
+
 // ---------------------------------------------------------------- idempotency
 pub fn idem_digest(_r: &IdemRequest) -> Vec<u8> {
     stub()

@@ -1,4 +1,5 @@
 //! Transactional outbox (App. C rule C2, App. E, §11.1, §18.4, contract §5.2).
+//! Activity rows (M0 rev 7; M2 contract §2.1 and the end of §13.1): the last four tests.
 //! Traceability: 2.4-4, 11.1-2, 18.4-10, C.2-2, C.3-7, E-8, E-10, CT.M0-18, CT.M0-19.
 #![cfg(any(feature = "m0-contract", feature = "qa-selfcheck"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -335,6 +336,135 @@ async fn event_ids_are_uuidv7() {
             assert_ne!(p, a.event_id);
         }
         prev = Some(a.event_id);
+    }
+    db.drop_now().await;
+}
+
+/// One event for `key`, committed. Returns its partition and sequence.
+async fn event(dom: &c::Domain, tenant: Uuid, key: Uuid) -> (i32, i64) {
+    let made = c::outbox_append(dom, tenant, key, "qa.event", vec![1], true).await;
+    let made = made.unwrap().unwrap();
+    (made.partition, made.sequence)
+}
+
+/// Partitions with an event after `applied` whose activity row is missing or names another head.
+async fn unannounced(db: &TestDb, applied: i64) -> i64 {
+    db.scalar_i64(&format!(
+        "SELECT count(*) FROM outbox_counters c \
+         LEFT JOIN outbox_activity a ON a.tenant_id = c.tenant_id AND a.partition = c.partition \
+         WHERE c.next_sequence - 1 > {applied} \
+         AND a.last_sequence IS DISTINCT FROM c.next_sequence - 1"
+    ))
+    .await
+}
+
+const ACTIVITY_ROWS: &str = "SELECT count(*) FROM outbox_activity";
+
+#[tokio::test]
+async fn an_activity_row_commits_with_its_event_or_not_at_all() {
+    let admin = require_db!();
+    let (db, dom) = fx(&admin, "act_tx").await;
+    let (tenant, key) = (Uuid::now_v7(), Uuid::now_v7());
+    let undone = c::outbox_append(&dom, tenant, key, "qa.event", vec![1], false).await;
+    assert!(undone.unwrap().is_none());
+    assert_eq!(db.scalar_i64(ACTIVITY_ROWS).await, 0, "a row without event");
+    let (partition, first) = event(&dom, tenant, key).await;
+    assert_eq!(db.scalar_i64(ACTIVITY_ROWS).await, 1);
+    assert_eq!(unannounced(&db, 0).await, 0);
+    // An append that is rolled back does not raise the row, either.
+    let undone = c::outbox_append(&dom, tenant, key, "qa.event", vec![1], false).await;
+    assert!(undone.unwrap().is_none());
+    let last = "SELECT max(last_sequence) FROM outbox_activity";
+    assert_eq!(db.scalar_i64(last).await, first);
+    let second = event(&dom, tenant, key).await;
+    assert_eq!(second, (partition, first + 1));
+    assert_eq!(db.scalar_i64(last).await, first + 1);
+    assert_eq!(db.scalar_i64(ACTIVITY_ROWS).await, 1, "one row a partition");
+    db.drop_now().await;
+}
+
+/// The consumer deletes the row of what it has applied while others append.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_beside_a_delete_never_leaves_an_event_without_a_row() {
+    let admin = require_db!();
+    let (db, dom) = fx(&admin, "act_race").await;
+    let (tenant, key) = (Uuid::now_v7(), Uuid::now_v7());
+    let (partition, mut applied) = event(&dom, tenant, key).await;
+    for round in 0..40 {
+        // Every other round begins without a row.
+        if round % 2 == 0 {
+            let gone = c::outbox_taken(&dom, tenant, partition, applied).await;
+            assert!(gone.unwrap(), "round {round}: there was nothing to delete");
+        }
+        let taken = || c::outbox_taken(&dom, tenant, partition, applied);
+        let (one, two, deleted, again) = tokio::join!(
+            event(&dom, tenant, key),
+            event(&dom, tenant, key),
+            taken(),
+            taken()
+        );
+        let mut both = [one.1, two.1];
+        both.sort();
+        assert_eq!(both, [applied + 1, applied + 2]);
+        deleted.unwrap();
+        again.unwrap();
+        assert_eq!(unannounced(&db, applied).await, 0, "round {round}");
+        applied += 2;
+    }
+    db.drop_now().await;
+}
+
+#[tokio::test]
+async fn a_late_delete_removes_nothing_new() {
+    let admin = require_db!();
+    let (db, dom) = fx(&admin, "act_late").await;
+    let (tenant, key) = (Uuid::now_v7(), Uuid::now_v7());
+    let (partition, old) = event(&dom, tenant, key).await;
+    let (_, new) = event(&dom, tenant, key).await;
+    // For the older position, for one in another partition and for another tenant.
+    for (tenant, partition, applied) in [
+        (tenant, partition, old),
+        (tenant, partition, 0),
+        (tenant, (partition + 1) % 16, new),
+        (Uuid::now_v7(), partition, new),
+    ] {
+        let gone = c::outbox_taken(&dom, tenant, partition, applied).await;
+        assert!(!gone.unwrap());
+        assert_eq!(unannounced(&db, 0).await, 0);
+    }
+    assert!(c::outbox_taken(&dom, tenant, partition, new).await.unwrap());
+    assert_eq!(db.scalar_i64(ACTIVITY_ROWS).await, 0);
+    db.drop_now().await;
+}
+
+/// Rev 8, also with statistics, which make a sequential scan look cheap.
+#[tokio::test]
+async fn the_activity_poll_reads_its_index() {
+    let admin = require_db!();
+    let (db, _dom) = fx(&admin, "act_plan").await;
+    db.exec(
+        "INSERT INTO outbox_activity (tenant_id, partition, activity_shard, last_sequence) \
+         SELECT gen_random_uuid(), n % 16, n % 64, 1 FROM generate_series(1, 2000) n",
+    )
+    .await;
+    let shards: Vec<String> = (0..64).map(|shard| shard.to_string()).collect();
+    let shards = format!("'{{{}}}'::int[]", shards.join(","));
+    let explain = format!("EXPLAIN {}", c::ACTIVITY_POLL.replace("$1", &shards));
+    for statistics in [false, true] {
+        if statistics {
+            let _one_at_a_time = support::db::ddl_guard().await;
+            db.exec("ANALYZE outbox_activity").await;
+        }
+        let mut conn = db.connect().await;
+        let plan = sqlx::query(sqlx::AssertSqlSafe(explain.clone()));
+        let plan = plan.fetch_all(&mut conn).await.unwrap();
+        let plan: Vec<String> = plan.iter().map(|row| row.get(0)).collect();
+        let plan = plan.join("\n");
+        assert!(
+            plan.contains("outbox_activity_activity_shard_idx"),
+            "{plan}"
+        );
+        assert!(!plan.contains("Seq Scan"), "{plan}");
     }
     db.drop_now().await;
 }

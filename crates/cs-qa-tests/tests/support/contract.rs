@@ -23,7 +23,7 @@ use cs_common::{ApplicationId, Secret};
 use cs_crypto::sig::{self, Context, KeyId, LocalSigner, StaticKeyResolver};
 use cs_db::idempotency::{IdempotencyRecords, IdempotencyScope, RequestBody, StoredResponse};
 use cs_db::migrate::{MigrationSet, Migrator, common_migrations};
-use cs_db::outbox::{NewEvent, Outbox};
+use cs_db::outbox::{NewEvent, Outbox, OutboxActivity};
 use cs_db::{DbError, DomainPool, DomainTx, RetryPolicy};
 use cs_ops::saga::{
     CrashPoint, OpsError, ReconcileContext, ReconcileVerdict, Reconciler, SagaDefinition,
@@ -572,6 +572,21 @@ pub async fn outbox_read(
         .await
         .map(|v| v.into_iter().map(|r| (r.sequence, r.event_id)).collect())
         .map_err(|e| e.to_string())
+}
+
+/// The statement with which the consumer finds the partitions that hold something new. `$1` is the
+/// list of all activity shards.
+pub const ACTIVITY_POLL: &str = OutboxActivity::POLL_ALL_SHARDS;
+
+/// The consumer has applied the partition up to `applied`. Whether its activity row is gone.
+pub async fn outbox_taken(
+    d: &Domain,
+    tenant: Uuid,
+    partition: i32,
+    applied: i64,
+) -> Result<bool, String> {
+    let deleted = OutboxActivity::delete_taken(&d.pool, tenant, partition, applied).await;
+    deleted.map_err(|e| e.to_string())
 }
 
 // ======================================================================= idempotency
