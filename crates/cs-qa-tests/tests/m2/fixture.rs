@@ -92,7 +92,7 @@ pub async fn bind() -> Option<Box<dyn ExistenceApi>> {
     let space = world.personal_space(&caller).await;
     let mine = id(&world.folder(&caller, &space, "mine").await).to_owned();
     let destination = id(&world.folder(&caller, &space, "destination").await).to_owned();
-    let server = world.join_binary(POLICY).await;
+    let server = world.join_binary(POLICY, &[]).await;
     let client = reqwest::Client::builder()
         .pool_max_idle_per_host(1)
         .build()

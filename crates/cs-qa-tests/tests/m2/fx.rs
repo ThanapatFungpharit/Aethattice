@@ -1065,8 +1065,13 @@ impl World {
         );
     }
 
-    /// Start the `cs` binary as one more API node of this deployment, with `policy` lines.
-    pub async fn join_binary(&self, policy: &str) -> crate::support::server::Server {
+    /// Start the `cs` binary as one more API node of this deployment, with `policy` lines and more
+    /// variables in its environment.
+    pub async fn join_binary(
+        &self,
+        policy: &str,
+        env: &[(&str, String)],
+    ) -> crate::support::server::Server {
         let port = crate::support::server::free_port();
         let ours = |name: &str| DOMAINS.iter().position(|one| one.to_string() == name);
         let url = |name: &str| ours(name).map_or(String::new(), |at| self.dbs[at].url.clone());
@@ -1086,7 +1091,7 @@ impl World {
             .replacen("[policy]\n", &format!("[policy]\n{policy}\n"), 1);
         let valkey = m1fx::valkey_url();
         let config = format!("{config}\n\n[valkey]\nurl = \"{valkey}\"\n");
-        crate::support::server::Server::join(&config, port).await
+        crate::support::server::Server::join(&config, port, env).await
     }
 
     // ------------------------------------------------------------------ databases

@@ -51,7 +51,12 @@ fn write_config(dir: &tempfile::TempDir, toml: &str) -> PathBuf {
 }
 
 /// Output goes to a file (not a pipe) so a chatty server can never block on a full pipe.
-fn spawn(config_path: &std::path::Path, dir: &tempfile::TempDir, extra: &[&str]) -> Child {
+fn spawn(
+    config_path: &std::path::Path,
+    dir: &tempfile::TempDir,
+    extra: &[&str],
+    env: &[(&str, String)],
+) -> Child {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -62,6 +67,7 @@ fn spawn(config_path: &std::path::Path, dir: &tempfile::TempDir, extra: &[&str])
         .args(extra)
         .current_dir(dir.path())
         .env("RUST_BACKTRACE", "1")
+        .envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone().expect("log clone")))
         .stderr(Stdio::from(log))
@@ -94,28 +100,35 @@ fn read_log(dir: &tempfile::TempDir) -> String {
 impl Server {
     /// Start the binary with `config` (built with the listen port `port`) and wait for /healthz.
     pub async fn start(config: &str, port: u16) -> Server {
-        Self::start_with(config, port, &[], true).await
+        Self::start_with(config, port, &[], &[], true).await
     }
 
-    /// Beside other processes of a deployment that exists already, KMS included.
+    /// Beside other processes of a deployment that exists already, KMS included. `env` is added to
+    /// the environment.
     #[allow(dead_code)]
-    pub async fn join(config: &str, port: u16) -> Server {
-        Self::start_with(config, port, &[], false).await
+    pub async fn join(config: &str, port: u16, env: &[(&str, String)]) -> Server {
+        Self::start_with(config, port, &[], env, false).await
     }
 
     /// With `--dev`, which runs the control role beside the api role (M2 contract §2.8).
     #[allow(dead_code)]
     pub async fn start_dev(config: &str, port: u16) -> Server {
-        Self::start_with(config, port, &["--dev"], true).await
+        Self::start_with(config, port, &["--dev"], &[], true).await
     }
 
-    async fn start_with(config: &str, port: u16, extra: &[&str], first: bool) -> Server {
+    async fn start_with(
+        config: &str,
+        port: u16,
+        extra: &[&str],
+        env: &[(&str, String)],
+        first: bool,
+    ) -> Server {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_config(&dir, config);
         if first {
             prepare(&path, &dir).await;
         }
-        let mut child = spawn(&path, &dir, extra);
+        let mut child = spawn(&path, &dir, extra, env);
         let base = format!("http://127.0.0.1:{port}");
         let client = http();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -165,7 +178,7 @@ pub async fn run_expect_exit(config: &str, timeout: Duration) -> (ExitStatus, St
             .output()
             .await;
     }
-    let mut child = spawn(&path, &dir, &[]);
+    let mut child = spawn(&path, &dir, &[], &[]);
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(s) => s.expect("wait cs"),
         Err(_) => {
