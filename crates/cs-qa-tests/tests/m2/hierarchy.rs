@@ -234,6 +234,12 @@ async fn what_the_trash_refuses() {
         w.exec(DomainId::Resources, &sql).await;
         w.trash(alice, &file, version).await.expect(200);
     }
+    // A retention that has ended holds nothing.
+    let file = own(&w.file(alice, &o.folder, "held once").await);
+    let over = "retention_until = now() - interval '1 second'";
+    let sql = format!("UPDATE resources SET {over} WHERE resource_id = '{file}'");
+    assert_eq!(w.exec(DomainId::Resources, &sql).await, 1);
+    w.trash_now(alice, &file).await;
 
     // 25. By its owner, and by a manager.
     let personal = w.personal_space(alice).await;

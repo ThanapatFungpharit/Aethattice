@@ -38,6 +38,7 @@ mod hierarchy;
 mod listing;
 mod load;
 mod logscan;
+mod metering;
 mod order;
 mod reconcile;
 mod revocation;
@@ -45,6 +46,7 @@ mod rules;
 mod scn;
 mod sharing;
 mod stale;
+mod valkey;
 
 mod crash;
 mod creators;

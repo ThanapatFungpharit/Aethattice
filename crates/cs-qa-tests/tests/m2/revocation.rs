@@ -517,6 +517,58 @@ async fn no_write_commits_after_the_revocation() {
     w.finish().await;
 }
 
+/// Number 19, the part that no request shows: a request with the token of a link also looks at the
+/// session of its opener in the identity domain, and is refused by that. The decision itself has to
+/// refuse as well, on a node that only follows the feed.
+#[tokio::test]
+async fn a_link_ends_with_the_session_that_opened_it() {
+    let Some(w) = World::new(Opts::timed(2)).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    for round in 0..samples() {
+        let user = w.user(o.tenant, &fx::uniq("opener"), MEMBER).await;
+        let other = w.session(o.tenant, user.id).await;
+        let body = json!({ "role": "viewer", "audience": "tenant" });
+        let (link, token) = w.link(&o.alice, &o.file, body).await;
+        for opener in [&user, &other] {
+            w.open(1, Some(opener), &token, None).await.expect(200);
+        }
+        w.settle(o.tenant).await;
+        let node = &w.nodes[1];
+        let may = async |opener: &U| node.link_may_view(&link, opener, &o.file).await;
+        for opener in [&user, &other] {
+            // Twice, so that the second answer may come from the cache.
+            for _ in 0..2 {
+                w.until("access through the link", 20, || async {
+                    may(opener).await == Ok(true)
+                })
+                .await;
+            }
+        }
+        let end = delete(&format!("/me/sessions/{}", user.session));
+        let ended = w.on(0, &other, end).await;
+        assert!(ended.is_ok(), "{}", ended.text());
+        let t0 = Instant::now();
+        while may(&user).await == Ok(true) {
+            assert!(t0.elapsed() <= S, "round {round}: still allowed after S");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        record(&format!(
+            "link decision after the opener's session ended: refused after {:.0} ms",
+            ms(t0.elapsed())
+        ));
+        // It stays so, and the other session of the same person is not touched.
+        w.settle(o.tenant).await;
+        w.until("a current node", 20, || async {
+            may(&other).await == Ok(true)
+        })
+        .await;
+        assert_eq!(may(&user).await, Ok(false));
+    }
+    w.finish().await;
+}
+
 /// §4.5 and §3.4, numbers 1 and 23, step by step: the projection does not know the revocation.
 #[tokio::test]
 async fn an_old_projection_lets_no_write_through() {
