@@ -80,3 +80,69 @@ async fn a_wrong_projection_ends_with_the_next_pass() {
     }
     w.finish().await;
 }
+
+/// Number 8, the other half (§2.7, App. C.3-7): a consumer of the journal gets nothing from a
+/// range in which an entry is missing, and what is after the loss as before. Row 19.1-6: M2 has a
+/// low watermark, and removes nothing.
+#[tokio::test]
+async fn a_range_of_the_journal_with_a_loss_is_not_served() {
+    let Some(w) = World::new(Opts::default()).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    // What is still being made for them would add entries.
+    for user in [&o.admin, &o.alice, &o.bob] {
+        w.personal_space(user).await;
+    }
+    let mut version = w.current(&o.alice, &o.file).await;
+    for n in 0..5 {
+        let name = format!("name {n}");
+        let renamed = w.rename(&o.alice, &o.file, version, &name).await;
+        version = renamed.expect(200).version();
+    }
+    w.trash(&o.alice, &o.file, version).await.expect(200);
+    let removed = format!(
+        "SELECT count(*) FROM journal_shard_counters c WHERE tenant_id = '{}' \
+         AND (low_watermark <> 1 OR next_sequence - 1 <> (SELECT count(*) FROM journal_entries e \
+         WHERE e.tenant_id = c.tenant_id AND e.shard = c.shard))",
+        o.tenant
+    );
+    assert_eq!(w.count(DomainId::Resources, &removed).await, 0);
+
+    let of_file = format!("tenant_id = '{}' AND resource_id = '{}'", o.tenant, o.file);
+    let shard = format!("SELECT min(shard)::bigint FROM journal_entries WHERE {of_file}");
+    let shard = w.count(DomainId::Resources, &shard).await;
+    let shard = i32::try_from(shard).unwrap();
+    let all = w.read_journal(o.tenant, shard, 0).await.unwrap();
+    let of_the_file = all.iter().filter(|(_, resource)| *resource == o.file);
+    let of_the_file: Vec<i64> = of_the_file.map(|(sequence, _)| *sequence).collect();
+    assert_eq!(of_the_file.len(), 7, "created, 5 × renamed, trashed");
+    let lost = of_the_file[3];
+    let lose = format!(
+        "DELETE FROM journal_entries WHERE tenant_id = '{}' AND shard = {shard} \
+         AND sequence = {lost}",
+        o.tenant
+    );
+    assert_eq!(w.exec(DomainId::Resources, &lose).await, 1);
+    for after in [0, lost - 1] {
+        let refused = w.read_journal(o.tenant, shard, after).await;
+        let refused = refused.expect_err("the range with the loss is served");
+        assert!(refused.contains(&format!("sequence {lost} ")), "{refused}");
+    }
+    let rest = w.read_journal(o.tenant, shard, lost).await.unwrap();
+    assert_eq!(rest, all[usize::try_from(lost).unwrap()..]);
+    assert_eq!(w.journal_gaps().await, 1);
+
+    // Below the low watermark there may be nothing left, so a reader must not go on there.
+    let raise = format!(
+        "UPDATE journal_shard_counters SET low_watermark = {lost} + 2 \
+         WHERE tenant_id = '{}' AND shard = {shard}",
+        o.tenant
+    );
+    assert_eq!(w.exec(DomainId::Resources, &raise).await, 1);
+    let below = w.read_journal(o.tenant, shard, lost).await;
+    assert!(below.unwrap_err().contains("low watermark"));
+    let above = w.read_journal(o.tenant, shard, lost + 1).await.unwrap();
+    assert_eq!(above, rest[1..]);
+    w.finish().await;
+}

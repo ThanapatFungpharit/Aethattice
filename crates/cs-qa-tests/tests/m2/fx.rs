@@ -25,7 +25,7 @@ use cs_api::ReadinessBarrier;
 use cs_authz::consumer::{Consumer, Freshness};
 use cs_authz::context::{Affected, Contexts};
 use cs_authz::control::{Control, Timing, WhileActive};
-use cs_authz::decision::{Currency, Decisions};
+use cs_authz::decision::{Currency, Decisions, LinkMember, Principal};
 use cs_authz::feed::Sequencer;
 use cs_authz::heartbeat::Publisher;
 use cs_authz::keys::{self, AUTHZ_CACHE, Keyring, LISTING_CURSOR};
@@ -51,11 +51,11 @@ use cs_kms::{Kms, LocalSoftwareKms};
 use cs_ops::saga::{Reconciler, SagaDefinition, SagaExecutor};
 use cs_resources::bulk_move::BulkMoveSaga;
 use cs_resources::creation::CreationSaga;
-use cs_resources::events::ResourceEvent;
+use cs_resources::events::{LinkShareEvent, ResourceEvent, ShareEvent};
 use cs_resources::folder::BucketingPolicy;
 use cs_resources::provisioning::{self, ProvisioningSaga};
 use cs_resources::rebucket::{self, RebucketSaga};
-use cs_resources::{expiry, reconcile};
+use cs_resources::{expiry, journal, reconcile};
 use cs_resources_http::Services;
 use cs_resources_http::services::Limits;
 use futures::future::BoxFuture;
@@ -280,6 +280,44 @@ impl Node {
         self.call(Req::get("/readyz")).await
     }
 
+    /// One decision without HTTP, and how long it took. `Err`: the code of the refusal.
+    async fn decide(
+        &self,
+        tenant: TenantId,
+        who: Principal,
+        id: &str,
+    ) -> (Result<bool, String>, Duration) {
+        let nothing = ConsistencyVector::new();
+        let began = Instant::now();
+        let decided = self.decisions.check(tenant, who, rid(id), "view", &nothing);
+        let decided = decided.await;
+        let took = began.elapsed();
+        let decided = decided.map(|decision| decision.allowed && !decision.trashed);
+        (decided.map_err(|error| error.code().to_string()), took)
+    }
+
+    /// Whether `user` may view the resource.
+    pub async fn may_view(&self, user: &U, id: &str) -> (Result<bool, String>, Duration) {
+        let who = Principal::User {
+            id: user.id.into_uuid(),
+            session: Some(user.session),
+        };
+        self.decide(user.tenant, who, id).await
+    }
+
+    /// Whether the link that `opener` has opened gives the right to view the resource. Unlike a
+    /// request, this does not look at the session in the identity domain.
+    pub async fn link_may_view(&self, link: &str, opener: &U, id: &str) -> Result<bool, String> {
+        let who = Principal::Link {
+            share: link.parse().unwrap(),
+            member: Some(LinkMember {
+                user: opener.id.into_uuid(),
+                session: opener.session,
+            }),
+        };
+        self.decide(opener.tenant, who, id).await.0
+    }
+
     /// Whether `/readyz` fails for `revocation_current`.
     pub async fn unready_for_revocations(&self) -> bool {
         let answer = self.ready().await;
@@ -433,6 +471,8 @@ impl Provisioner for Sagas {
 pub struct Opts {
     /// The Valkey of each API node.
     pub nodes: Vec<m1fx::Valkey>,
+    /// Where `Valkey::Real` is, instead of the one of the development host.
+    pub valkey: Option<String>,
     pub control: ControlSide,
     /// S. Everything that is derived from it follows.
     pub staleness_ms: i64,
@@ -447,6 +487,7 @@ impl Default for Opts {
     fn default() -> Self {
         Self {
             nodes: vec![m1fx::Valkey::None],
+            valkey: None,
             control: ControlSide::Split,
             staleness_ms: LENIENT_S_MS,
             policy: vec![
@@ -587,14 +628,6 @@ async fn database(admin_url: &str, domain: DomainId) -> (TestDb, DomainPool) {
     (db, pool)
 }
 
-fn valkey_url(valkey: &m1fx::Valkey) -> Option<String> {
-    match valkey {
-        m1fx::Valkey::None => None,
-        m1fx::Valkey::Real => Some(m1fx::valkey_url()),
-        m1fx::Valkey::Down => Some(m1fx::VALKEY_DOWN.to_owned()),
-    }
-}
-
 /// What the parts of a deployment share while it is put together.
 struct Builder<'a> {
     pools: &'a Pools,
@@ -661,7 +694,7 @@ impl Builder<'_> {
         Arc::new(executor)
     }
 
-    fn node(&self, valkey: &m1fx::Valkey, node_count: i64) -> Node {
+    fn node(&self, valkey: Option<String>, node_count: i64) -> Node {
         let (authz, identity) = (&self.pools.authz, &self.pools.identity);
         let sources = vec![
             self.source(DomainId::Identity),
@@ -676,7 +709,6 @@ impl Builder<'_> {
             sources,
             self.kms.clone(),
         ));
-        let valkey = valkey_url(valkey);
         let keyring = |name| Keyring::new(authz.clone(), self.kms.clone(), name);
         let shared = Shared::new(valkey.as_deref(), keyring(AUTHZ_CACHE)).unwrap();
         let wait = self.millis(PolicyKey::ProjectionWaitBudgetMs);
@@ -851,7 +883,15 @@ impl World {
             }
         }
         let node_count = i64::try_from(opts.nodes.len()).unwrap();
-        let nodes = opts.nodes.iter().map(|v| builder.node(v, node_count));
+        let real = opts.valkey.clone().unwrap_or_else(m1fx::valkey_url);
+        let nodes = opts.nodes.iter().map(|valkey| {
+            let url = match valkey {
+                m1fx::Valkey::None => None,
+                m1fx::Valkey::Real => Some(real.clone()),
+                m1fx::Valkey::Down => Some(m1fx::VALKEY_DOWN.to_owned()),
+            };
+            builder.node(url, node_count)
+        });
         let nodes = nodes.collect();
         let provisioner = builder.provisioner(&executor);
         let admin = IdentityAdmin::with_policy(pools.identity.clone(), &policy).unwrap();
@@ -1090,24 +1130,49 @@ impl World {
         read.await.unwrap_or_else(|error| panic!("{sql}: {error}"))
     }
 
+    /// Every event about `resource` that §4.6 of the spec names, in order.
+    pub async fn told(&self, resource: &str) -> Vec<Told> {
+        fn read<T: serde::de::DeserializeOwned>(payload: &[u8]) -> T {
+            cs_crypto::cbor::from_canonical(payload, payload.len()).unwrap()
+        }
+        let sql = format!(
+            "SELECT event_type || ' ' || encode(payload, 'hex') FROM outbox \
+             WHERE event_type ~ '^resources[.](resource|share|link_share)[.]' \
+             AND partition_key = '{resource}' ORDER BY sequence"
+        );
+        let rows = self.texts(DomainId::Resources, &sql).await;
+        let told = rows.iter().map(|row| {
+            let (kind, payload) = row.split_once(' ').unwrap();
+            let payload = hex::decode(payload).unwrap();
+            let (about, ending) = if kind.starts_with("resources.share.") {
+                let event: ShareEvent = read(&payload);
+                (event.resource, event.reason)
+            } else if kind.starts_with("resources.link_share.") {
+                let event: LinkShareEvent = read(&payload);
+                (event.resource, event.reason)
+            } else {
+                (read(&payload), None)
+            };
+            Told {
+                kind: kind.to_owned(),
+                about,
+                ending: ending.map(|ending| ending.as_str()),
+            }
+        });
+        told.collect()
+    }
+
     /// Who the last event of this type about `resource` names: (actor, member).
     pub async fn actor_of(
         &self,
         resource: &str,
         event_type: &str,
     ) -> (Option<String>, Option<String>) {
-        let sql = format!(
-            "SELECT encode(payload, 'hex') FROM outbox WHERE event_type = '{event_type}' \
-             AND partition_key = '{resource}' ORDER BY sequence DESC LIMIT 1"
-        );
-        let hex = self.texts(DomainId::Resources, &sql).await.remove(0);
-        let bytes: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
-            .collect();
-        let event: ResourceEvent = cs_crypto::cbor::from_canonical(&bytes, bytes.len()).unwrap();
+        let mut told = self.told(resource).await;
+        told.retain(|event| event.kind == event_type);
+        let about = told.pop().expect("such an event").about;
         let text = |id: Option<Uuid>| id.map(|id| id.to_string());
-        (text(event.actor), text(event.member))
+        (text(about.actor), text(about.member))
     }
 
     /// [`Self::texts`] in the resources domain, after the statement `setting` in its transaction.
@@ -1207,33 +1272,41 @@ impl World {
              now() + interval '2 hours', now() + interval '2 hours', 1, 1)"
         );
         self.exec(DomainId::Identity, &sql).await;
-        let now = m1fx::now();
+        let mut user = U {
+            tenant,
+            id,
+            session,
+            token: String::new(),
+            seen: Arc::default(),
+        };
+        user.token = self.access_token(&user, 0, None).await;
+        user
+    }
+
+    /// An access token of the user's session, made `ahead` seconds ahead of now, with the epochs
+    /// `av`.
+    pub async fn access_token(&self, user: &U, ahead: i64, av: Option<(i64, i64)>) -> String {
+        let made = m1fx::now() + ahead;
         let claims = AccessClaims {
             iss: String::new(),
             aud: String::new(),
-            sub: id.to_string(),
-            tid: tenant.to_string(),
-            sid: session.to_string(),
+            sub: user.id.to_string(),
+            tid: user.tenant.to_string(),
+            sid: user.session.to_string(),
             sgen: 1,
             amr: vec!["opaque".into()],
-            auth_time: now,
-            iat: now,
-            exp: now + 3_600,
+            auth_time: made,
+            iat: made,
+            exp: made + 3_600,
             jti: new_id(),
             cnf: None,
             scp: None,
-            av: None,
+            av,
         };
         let token = self.nodes[0].auth.access_tokens().sign(claims).await;
         let token = token.unwrap();
         m1fx::secret("access token", &token);
-        U {
-            tenant,
-            id,
-            session,
-            token,
-            seen: Arc::default(),
-        }
+        token
     }
 
     /// The last strong authentication of the session was yesterday.
@@ -1420,12 +1493,36 @@ impl World {
         written.await.unwrap();
     }
 
+    /// A consumer that has applied `partition` up to `applied` deletes its activity row now.
+    /// Whether it did.
+    pub async fn take_activity(&self, tenant: TenantId, partition: i32, applied: i64) -> bool {
+        let (pool, tenant) = (&self.pools.resources, tenant.into_uuid());
+        let gone = OutboxActivity::delete_taken(pool, tenant, partition, applied).await;
+        gone.unwrap()
+    }
+
     /// How long the updater's poll of a source domain takes (§2.1).
     pub async fn poll_activity(&self, domain: DomainId) -> Duration {
         let began = Instant::now();
         let rows = OutboxActivity::poll_all_shards(self.pool(domain)).await;
         rows.unwrap();
         began.elapsed()
+    }
+
+    /// What a consumer of the journal reads from one shard after `after`: (sequence, resource).
+    /// `Err`: why it is not served.
+    pub async fn read_journal(
+        &self,
+        tenant: TenantId,
+        shard: i32,
+        after: i64,
+    ) -> Result<Vec<(i64, String)>, String> {
+        let read = journal::read(&self.pools.resources, tenant, shard, after, 1_000).await;
+        let entry = |one: journal::JournalEntry| (one.position.sequence, one.resource_id);
+        let entries = read.map(|all| all.into_iter().map(entry).collect::<Vec<_>>());
+        let entries = entries.map_err(|error| error.to_string())?;
+        let text = entries.into_iter().map(|(at, id)| (at, id.to_string()));
+        Ok(text.collect())
     }
 
     /// The journal records that are missing, over all tenants.
@@ -1507,6 +1604,15 @@ impl Drop for World {
     fn drop(&mut self) {
         world_ended(self.log_start);
     }
+}
+
+/// An event about a resource, as its consumers read it (§1.1).
+#[derive(Debug)]
+pub struct Told {
+    pub kind: String,
+    pub about: ResourceEvent,
+    /// Why a share or a link ended.
+    pub ending: Option<&'static str>,
 }
 
 pub fn rid(id: &str) -> ResourceId {

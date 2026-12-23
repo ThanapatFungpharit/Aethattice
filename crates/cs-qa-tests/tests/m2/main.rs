@@ -30,6 +30,8 @@ mod timing;
 #[path = "../support/existence_probes.rs"]
 mod existence_probes;
 
+mod activity;
+mod events;
 mod fixture;
 mod fx;
 mod hierarchy;
