@@ -1773,8 +1773,8 @@ async fn rate_limits_thresholds_identical_for_unknown_accounts() {
         let a = pinned(RateLimiter::new(lim, Some(&url)).unwrap());
         let b = pinned(RateLimiter::new(lim, Some(&url)).unwrap());
         let k = key("x");
-        assert_eq!(a.check(&k).await.unwrap(), Backend::Valkey);
-        assert_eq!(b.check(&k).await.unwrap(), Backend::Valkey);
+        assert_eq!(a.check(&k).await.unwrap().by, Backend::Valkey);
+        assert_eq!(b.check(&k).await.unwrap().by, Backend::Valkey);
         a.check(&k).await.unwrap();
         b.check(&k).await.unwrap();
         assert!(
@@ -1784,8 +1784,8 @@ async fn rate_limits_thresholds_identical_for_unknown_accounts() {
     }
     let down = pinned(RateLimiter::new(lim, Some("redis://127.0.0.1:1")).unwrap());
     let k = key("y");
-    assert_eq!(down.check(&k).await.unwrap(), Backend::Local);
-    assert_eq!(down.check(&k).await.unwrap(), Backend::Local);
+    assert_eq!(down.check(&k).await.unwrap().by, Backend::Local);
+    assert_eq!(down.check(&k).await.unwrap().by, Backend::Local);
     assert!(down.check(&k).await.is_err(), "fallback allows limit/N = 2");
     e.t.cleanup().await;
 }

@@ -21,7 +21,7 @@
 use crate::admin::{AdminError as AuthError, AdminResult as AuthResult, Purpose};
 use crate::dpop::{self, ReplayStore, VerifiedProof};
 use crate::idem::{Entry, Idem, IdemRequest, Out, Ran, Reply};
-use crate::jws::{AccessClaims, AccessTokens, Confirmation, LinkClaims};
+use crate::jws::{AccessClaims, AccessTokens, Confirmation, LinkClaims, refused};
 use crate::keys::{OpaqueKeys, ServerKeyVersion};
 use crate::login::normalize_login;
 use crate::notify::Notifier;
@@ -571,9 +571,7 @@ impl AuthService {
         let (tenant, _, _) = Self::subject(claims)?;
         match epochs.current(tenant) {
             Some(current) if global < current.0 || own < current.1 => {
-                metrics::counter!("cs_access_token_refusals_total", "reason" => "epoch")
-                    .increment(1);
-                Err(unauthenticated())
+                refused("epoch", Err(unauthenticated()))
             }
             _ => Ok(()),
         }
@@ -638,16 +636,16 @@ impl AuthService {
         let claims = self.tokens.verify(token, unix_now()).await?;
         self.require_current_epochs(&claims)?;
         let (tenant, user, session) = Self::subject(&claims)?;
-        self.require_active_session(tenant, user, session, Some(claims.sgen))
-            .await?;
+        let active = self.require_active_session(tenant, user, session, Some(claims.sgen));
+        refused("session", active.await)?;
         // rev 11: an enrolment-only session may call only the enrolment routes.
         if claims.scp.as_deref() == Some(session::SCOPE_MFA_ENROLMENT)
             && !enrolment_allowed(ctx.method, ctx.path)
         {
             return Err(mfa_required_error());
         }
-        self.require_binding(scheme, token, tenant, claims.cnf.as_ref(), ctx)
-            .await?;
+        let bound = self.require_binding(scheme, token, tenant, claims.cnf.as_ref(), ctx);
+        refused("binding", bound.await)?;
         Ok(claims)
     }
 
@@ -666,11 +664,11 @@ impl AuthService {
         if let Some(member) = &claims.member {
             let user = member.sub.parse().map_err(|_| unauthenticated())?;
             let session = member.sid.parse().map_err(|_| unauthenticated())?;
-            self.require_active_session(tenant, user, session, None)
-                .await?;
+            let active = self.require_active_session(tenant, user, session, None);
+            refused("session", active.await)?;
         }
-        self.require_binding(scheme, token, tenant, claims.cnf.as_ref(), ctx)
-            .await?;
+        let bound = self.require_binding(scheme, token, tenant, claims.cnf.as_ref(), ctx);
+        refused("binding", bound.await)?;
         Ok(claims)
     }
 
@@ -1643,8 +1641,8 @@ impl AuthService {
             .ok_or_else(unauthenticated)?;
         let claims = self.tokens.verify(token, unix_now()).await?;
         let (tenant, user, session) = Self::subject(&claims)?;
-        self.require_binding(scheme, token, tenant, claims.cnf.as_ref(), ctx)
-            .await?;
+        let bound = self.require_binding(scheme, token, tenant, claims.cnf.as_ref(), ctx);
+        refused("binding", bound.await)?;
         // `DELETE /me/sessions/{sid}`: only the caller's own session (rev 16 P4).
         if own_sid.is_some_and(|s| Uuid::parse_str(s).ok() != Some(session.into_uuid())) {
             return Err(unauthenticated());

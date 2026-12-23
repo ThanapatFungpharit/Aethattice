@@ -112,6 +112,17 @@ impl std::fmt::Debug for AccessTokens {
     }
 }
 
+/// Counts an access token that `checked` refuses, by reason. Other errors, such as an unreachable
+/// database, say nothing about the token.
+pub(crate) fn refused<T>(reason: &'static str, checked: AuthResult<T>) -> AuthResult<T> {
+    if let Err(error) = &checked
+        && *error.code() == ErrorCode::Unauthenticated.into()
+    {
+        metrics::counter!("cs_access_token_refusals_total", "reason" => reason).increment(1);
+    }
+    checked
+}
+
 fn unauthenticated() -> AuthError {
     Error::new(ErrorCode::Unauthenticated)
         .with_detail("Invalid or expired access token.")
@@ -238,14 +249,16 @@ impl AccessTokens {
     /// Verify a token at `now` (unix seconds). Every failure is `unauthenticated`, except an
     /// unavailable KMS (`unavailable`).
     pub async fn verify(&self, token: &str, now: i64) -> AuthResult<AccessClaims> {
-        let claims: AccessClaims = self.verify_as(ACCESS_TYP, token).await?;
+        let claims = self.verify_as(ACCESS_TYP, token).await;
+        let claims: AccessClaims = refused("invalid", claims)?;
         self.check_claims(&claims.iss, &claims.aud, claims.iat, claims.exp, now)?;
         Ok(claims)
     }
 
     /// Like [`Self::verify`], for a link-share access token.
     pub async fn verify_link(&self, token: &str, now: i64) -> AuthResult<LinkClaims> {
-        let claims: LinkClaims = self.verify_as(LINK_TYP, token).await?;
+        let claims = self.verify_as(LINK_TYP, token).await;
+        let claims: LinkClaims = refused("invalid", claims)?;
         self.check_claims(&claims.iss, &claims.aud, claims.iat, claims.exp, now)?;
         Ok(claims)
     }
@@ -262,8 +275,11 @@ impl AccessTokens {
     }
 
     fn check_claims(&self, iss: &str, aud: &str, iat: i64, exp: i64, now: i64) -> AuthResult<()> {
-        if iss != self.iss || aud != self.aud || now >= exp || iat > now + MAX_IAT_SKEW_SECS {
-            return Err(unauthenticated());
+        if iss != self.iss || aud != self.aud || iat > now + MAX_IAT_SKEW_SECS {
+            return refused("invalid", Err(unauthenticated()));
+        }
+        if now >= exp {
+            return refused("expired", Err(unauthenticated()));
         }
         Ok(())
     }

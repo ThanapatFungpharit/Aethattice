@@ -15,7 +15,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 - **Spec:** v2.4.5 (errata C1–C19; C14–C17 and the provisional C13 rows came with the M2 freeze, C18 with the hierarchy writes, C19 for the batches of saga steps). C13 is the table of policy safe ranges. Add to it whenever a new policy without a spec range appears, and get owner approval for each addition.
 - **Contracts:**
   - `docs/contracts/M0-foundations.md` is at rev 15 (M2 amendments: saga steps `prepare` and `advance`, partial `control` role, authz and listing-cursor keys, `outbox_activity`, saga rules, `[cluster].id`, `[control.sources]`).
-  - `docs/contracts/M1-identity.md` is at rev 20 (`av` is the epoch pair, `disable_user`, `identity.setup_link.completed`, links for accounts without a role).
+  - `docs/contracts/M1-identity.md` is at rev 21 (`av` is the epoch pair, `disable_user`, `identity.setup_link.completed`, links for accounts without a role).
   - `docs/contracts/M2-resources-authz.md` is at rev 27, frozen; QA reviewed the code up to rev 22, and revs 23 to 26 hold the resolutions (§15.11), which are not reviewed yet. Its HTTP surface, with M1's, is `docs/contracts/openapi/m2.yaml`.
   - Every ruling made during the milestone is in the contract's changelog and inline as "(rev N)".
 - **Traceability:** `docs/traceability.md`. No M1 row is open. Rows outside the M1 scope were moved to the milestone that delivers them (commit 326e08b). The M2 freeze added 26-6 … 26-8 and split the rows that have an M2 portion and a later one (M2 contract §12, §15.4).
@@ -84,7 +84,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 **State (2026-12-20).** The slices and what each takes from the older local code are in `docs/design/M2-local-code-gap.md`.
 
 - Left: the run of the QA suite, the measurements of M2 §13, the QA review of slices 6 to 8, and the gate. The shell has not been tried in a real browser against the server.
-- **Open owner questions:** none. `N10` to `N12` were decided on 2026-12-23 (M2 §15, rev 27; QA's findings on it are fixed in rev 28).
+- **Open owner question:** `N13`, subjects of the form `folder#viewer` (M2 §15.11). `N10` to `N12` were decided on 2026-12-23 (rev 27; QA's findings on it are fixed in rev 28).
 - The web page of an opened link only shows the resource. Creating through an editor link works in the API, but has no button there yet.
 - A migration of the class `expand` cannot loosen a constraint: the migrator refuses it. Links for accounts have their own table for that reason.
 - API routes call the resources code only through `Writes::run` or a saga with an `Authorizer` (§4.5); `Authority::System` is for the system's own work.
