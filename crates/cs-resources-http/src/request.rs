@@ -61,6 +61,14 @@ pub struct Member<'a> {
     pub claims: &'a AccessClaims,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Creator {
+    pub user: PrincipalId,
+    pub session: Uuid,
+    /// The link share through which they act.
+    pub link: Option<Uuid>,
+}
+
 impl Caller {
     pub fn principal(&self) -> Principal {
         self.principal
@@ -83,6 +91,27 @@ impl Caller {
             } => member.user,
             _ => self.id(),
         }
+    }
+
+    /// Who becomes creator and owner of something new (owner decision N10): the user, also when they
+    /// act through a link. Nobody without an account can.
+    pub fn creator(&self) -> Result<Creator, ApiError> {
+        let denied = || failed(ErrorCode::PermissionDenied);
+        Ok(match self.principal {
+            Principal::User { id, session } => Creator {
+                user: PrincipalId::from_uuid(id).map_err(Error::internal)?,
+                session: session.ok_or_else(denied)?,
+                link: None,
+            },
+            Principal::Link { share, member } => {
+                let member = member.ok_or_else(denied)?;
+                Creator {
+                    user: PrincipalId::from_uuid(member.user).map_err(Error::internal)?,
+                    session: member.session,
+                    link: Some(share),
+                }
+            }
+        })
     }
 
     /// For what no link share allows, whatever its role.

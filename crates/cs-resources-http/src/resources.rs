@@ -490,8 +490,10 @@ async fn create(
     target: Target,
     name: ResourceName,
 ) -> Result<Response, ApiError> {
-    // Who would own what is created through a link is not decided, so nobody creates through one.
-    let member = caller.member()?;
+    let creator = caller.creator()?;
+    if creator.link.is_some() && target == Target::SharedSpace {
+        return Err(failed(ErrorCode::PermissionDenied));
+    }
     let idem = require_key(idem)?;
     services
         .limits
@@ -499,8 +501,9 @@ async fn create(
         .await?;
     let request = CreateRequest {
         tenant: caller.tenant,
-        principal: caller.principal_id()?,
-        session: Some(member.session),
+        principal: creator.user,
+        session: Some(creator.session),
+        link: creator.link,
         context: caller.context.clone(),
         key: idem.key,
         digest: idem.digest,
@@ -569,11 +572,13 @@ async fn created_body(caller: &Caller, done: &Done) -> Result<Made, ApiError> {
     let Outcome::Resource { resource, space_id } = &done.result else {
         return Err(failed(ErrorCode::Internal));
     };
-    let owner = resource.owner_id == Some(caller.id());
-    let capabilities = if owner {
-        Capabilities::OWNER
-    } else {
-        Capabilities::default()
+    let creator = caller.creator()?;
+    let owner = resource.owner_id == Some(creator.user.into_uuid());
+    let capabilities = match creator.link {
+        _ if !owner => Capabilities::default(),
+        None => Capabilities::OWNER,
+        // The link has its role on the new item, and only an editor could create it.
+        Some(_) => Capabilities::EDITOR,
     };
     if resource.type_name != types::SPACE {
         let body = ResourceBody::new(resource, *space_id, capabilities, None)?;
@@ -958,7 +963,13 @@ async fn get_operation(
     let operation = OperationId::from_uuid(id).map_err(|_| missing())?;
     let record = services.executor.load(caller.tenant, operation).await?;
     // Another user's operation, or one of the system's, does not exist for the caller.
-    if record.actor != caller.principal_id()? {
+    // A link shows its user only what they started through it.
+    let link = match record.saga_type.as_str() {
+        creation::SAGA_TYPE => creation::link_of(&record)?,
+        _ => None,
+    };
+    let creator = caller.creator().map_err(|_| missing())?;
+    if record.actor != creator.user || (creator.link.is_some() && creator.link != link) {
         return Err(missing());
     }
     let problem = |error: &Error| {

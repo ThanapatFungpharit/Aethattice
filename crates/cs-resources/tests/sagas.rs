@@ -276,6 +276,7 @@ fn request(tenant: TenantId, principal: PrincipalId, target: Target, key: &str) 
         tenant,
         principal,
         session: None,
+        link: None,
         context: ConsistencyVector::new(),
         key: IdempotencyKey::parse(key).unwrap(),
         digest: *blake3::hash(format!("{target:?}").as_bytes()).as_bytes(),

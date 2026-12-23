@@ -1619,7 +1619,7 @@ paths:
       x-cs-permission: admin_write on core.tenant
       x-cs-step-up: true
       x-cs-ctx-out: true
-      x-cs-errors: [permission_denied, not_found, invalid_request/group_cycle, invalid_request/group_complexity_limit]
+      x-cs-errors: [permission_denied, not_found, invalid_request/group_cycle, invalid_request/group_complexity_limit, permission_denied/external_sharing_disabled]
     delete:
       operationId: adminRemoveGroupMember
       parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]

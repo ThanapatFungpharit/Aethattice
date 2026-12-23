@@ -462,8 +462,13 @@ async fn open(
                 .ok_or_else(missing)?;
             (Some(member), cnf)
         }
-        // Whoever holds the link, signed in or not.
-        Audience::Anyone if headers.contains_key(header::AUTHORIZATION) => (None, None),
+        // Whoever holds the link, signed in or not. A member stays known, since they own what they
+        // create.
+        Audience::Anyone if headers.contains_key(header::AUTHORIZATION) => {
+            let request = (&method, &uri, &headers);
+            let opened = opened_by(&services, tenant, request).await?;
+            opened.map_or((None, None), |(member, cnf)| (Some(member), cnf))
+        }
         Audience::Anyone => {
             let key = key_of(&services.auth, tenant, &method, &uri, &headers).await?;
             (None, key.map(|jkt| Confirmation { jkt }))

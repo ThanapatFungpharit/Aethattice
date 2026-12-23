@@ -900,6 +900,29 @@ impl IdentityAdmin {
         Ok(r)
     }
 
+    /// Whether `member` is in the group itself, not through another group.
+    pub async fn is_direct_member(
+        &self,
+        tenant: TenantId,
+        group: GroupId,
+        member: uuid::Uuid,
+    ) -> AdminResult<bool> {
+        let found = self.pool.transaction(move |tx| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM group_members \
+                     WHERE tenant_id = $1 AND group_id = $2 AND member_id = $3)",
+                )
+                .bind(tenant.as_uuid())
+                .bind(group.as_uuid())
+                .bind(member)
+                .fetch_one(tx.conn())
+                .await?)
+            })
+        });
+        Ok(found.await?)
+    }
+
     /// Whether a group has a guest among its members, also through other groups.
     pub async fn has_guest(&self, tenant: TenantId, group: GroupId) -> AdminResult<bool> {
         let found = self.pool.transaction(move |tx| {

@@ -4,9 +4,9 @@
 //! then becomes a [`Fence`] that the transaction compares with the rows it locks. An outdated
 //! decision is taken again once.
 
-use crate::decision::{Decision, Decisions, Principal, projection_behind};
+use crate::decision::{Decision, Decisions, LinkMember, Principal, projection_behind};
 use crate::updater::SourceDomain;
-use cs_common::error::Error;
+use cs_common::error::{Error, ErrorCode};
 use cs_common::id::{ResourceId, TenantId};
 use cs_common::vector::{ConsistencyVector, VectorComponent};
 use cs_db::outbox::Outbox;
@@ -192,11 +192,21 @@ impl Authorizer for Writes {
             if all {
                 context = merge(&context, &heads(&self.resources, tenant).await?)?;
             }
-            let user = Principal::User {
-                id: request.user,
-                session: request.session,
+            let principal = match (request.link, request.session) {
+                (None, session) => Principal::User {
+                    id: request.user,
+                    session,
+                },
+                (Some(share), Some(session)) => Principal::Link {
+                    share,
+                    member: Some(LinkMember {
+                        user: request.user,
+                        session,
+                    }),
+                },
+                (Some(_), None) => return Err(Error::new(ErrorCode::PermissionDenied).into()),
             };
-            Writes::authorize(self, tenant, user, &needs, &context).await
+            Writes::authorize(self, tenant, principal, &needs, &context).await
         })
     }
 }

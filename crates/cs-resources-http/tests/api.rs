@@ -594,6 +594,14 @@ async fn administrators_manage_users_groups_roles_and_policy() {
             .collect()
     };
     assert_eq!(logins(&first.ok(200)), ["admin", "guest", "member"]);
+    // An account that the projection does not have yet is told as little as a guest.
+    for _ in 0..200 {
+        let known = api.call("GET", "/admin/users").by(&member).send().await;
+        if known.problem() != "not_found" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     for (user, code) in [(&member, "permission_denied"), (&guest, "not_found")] {
         for path in [
             "/admin/users",
@@ -883,6 +891,46 @@ async fn giving_a_guest_more_needs_a_step_up_and_the_policy() {
     let member = member.body(json!({ "kind": "user" })).send().await;
     member.ok(204);
 
+    // While the policy forbids external sharing, no other guest gets in, also not with a group.
+    let put = |group: &Value, kind: &str, id: String| {
+        let one = format!("/admin/groups/{}/members/{id}", group.as_str().unwrap());
+        let call = api.call("PUT", one).by(&owner);
+        call.body(json!({ "kind": kind }))
+    };
+    let late = api.user("late", UserKind::Guest).await;
+    let colleague = api.user("colleague", UserKind::Member).await;
+    let outer = api.call("POST", "/admin/groups").by(&owner);
+    let outer = outer.body(json!({ "name": "All" })).send().await.ok(201)["id"].clone();
+    let set_policy = async |value: &str| {
+        let now = api.call("GET", "/admin/policy").by(&owner).send().await;
+        let change = api.call("PATCH", "/admin/policy").by(&owner);
+        let change = change.version(&now.ok(200));
+        let change = change.body(json!({ "external_sharing": value }));
+        change.send().await.ok(200);
+    };
+    set_policy("deny").await;
+    let inner = group.as_str().unwrap().to_owned();
+    for refused in [
+        put(&group, "user", late.id.to_string()),
+        put(&outer, "group", inner.clone()),
+    ] {
+        let refused = refused.send().await;
+        assert_eq!(refused.problem(), "external_sharing_disabled");
+    }
+    // Members get in, and nothing changes for the guest who is there already.
+    for allowed in [
+        put(&group, "user", colleague.id.to_string()),
+        put(&group, "user", guest.id.to_string()),
+    ] {
+        allowed.send().await.ok(204);
+    }
+    set_policy("allow").await;
+    put(&outer, "group", inner).send().await.ok(204);
+    put(&group, "user", late.id.to_string())
+        .send()
+        .await
+        .ok(204);
+
     let shares = format!("{}/shares", path(&folder));
     let to_group = json!({ "subject": { "kind": "group", "id": group }, "role": "viewer" });
     let give = || {
@@ -904,5 +952,76 @@ async fn giving_a_guest_more_needs_a_step_up_and_the_policy() {
     assert_eq!(set("editor").send().await.problem(), "step_up_required");
     // Less is always possible.
     assert_eq!(set("viewer").send().await.ok(200)["role"], "viewer");
+    api.cleanup().await;
+}
+
+#[tokio::test]
+async fn whoever_creates_something_through_a_link_owns_it() {
+    let Some(api) = Api::new().await else { return };
+    let owner = api.user("owner", UserKind::Member).await;
+    let member = api.user("member", UserKind::Member).await;
+    let guest = api.user("guest", UserKind::Guest).await;
+    let space = api.space(&owner, "Team").await;
+    let folder = api.folder(&owner, &space, "Plans").await;
+    let create = |token: &str, name: &str| {
+        let new = json!({ "parent_id": folder["id"], "type": "drive.folder", "name": name });
+        api.call("POST", "/resources")
+            .with_token(token)
+            .key(name)
+            .body(new)
+    };
+    for audience in ["tenant", "anyone"] {
+        let editor = json!({ "role": "editor", "audience": audience });
+        let (made, token) = link(&api, &owner, &folder, editor).await;
+        let open = || {
+            let body = json!({ "token": token });
+            api.call("POST", "/link-shares/open").body(body)
+        };
+        let opened = open().by(&member).send().await.ok(200);
+        let visitor = opened["access_token"].as_str().unwrap();
+        assert_eq!(sees_now(&api, visitor, &folder).await, "ok");
+        let new = create(visitor, audience).send().await.ok(201);
+        assert_eq!(new["owner_id"], json!(member.id), "{audience}");
+        assert_eq!(new["parent_id"], folder["id"]);
+        // The link still gives no more than its role.
+        assert!(can(&new, "edit") && !can(&new, "share"), "{new}");
+        let space = api.call("POST", "/spaces").with_token(visitor).key("space");
+        let space = space.body(json!({ "name": "Mine" })).send().await;
+        assert_eq!(space.problem(), "permission_denied");
+
+        // What they own stays theirs when the link ends; the folder does not.
+        let id = made["link_share"]["id"].as_str().unwrap();
+        let revoke = format!("{}/link-shares/{id}", path(&folder));
+        api.call("DELETE", revoke).by(&owner).send().await.ok(200);
+        let late = create(visitor, "late").send().await;
+        assert_eq!(late.problem(), "not_found");
+        // Their own session has no context of it, so it may take a moment to appear.
+        let mut seen = String::new();
+        for _ in 0..200 {
+            seen = sees_now(&api, &member.token, &new).await;
+            if seen == "ok" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(seen, "ok");
+        let own = api.call("GET", path(&new)).by(&member).send().await.ok(200);
+        assert!(can(&own, "share") && can(&own, "own"), "{own}");
+        assert_eq!(sees_now(&api, &member.token, &folder).await, "not_found");
+    }
+
+    // Without an account there is nobody who could own it, and a guest is not named by a link.
+    let editor = json!({ "role": "editor", "audience": "anyone" });
+    let (_, token) = link(&api, &owner, &folder, editor).await;
+    let open = api.call("POST", "/link-shares/open");
+    let unknown = open.body(json!({ "token": token })).send().await.ok(200);
+    let open = api.call("POST", "/link-shares/open").by(&guest);
+    let guest = open.body(json!({ "token": token })).send().await.ok(200);
+    for opened in [unknown, guest] {
+        let visitor = opened["access_token"].as_str().unwrap();
+        assert_eq!(sees_now(&api, visitor, &folder).await, "ok");
+        let refused = create(visitor, "nobody").send().await;
+        assert_eq!(refused.problem(), "permission_denied");
+    }
     api.cleanup().await;
 }

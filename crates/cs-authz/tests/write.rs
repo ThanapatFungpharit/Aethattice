@@ -375,6 +375,7 @@ async fn a_revocation_between_the_steps_of_a_creation_stops_it() {
         tenant: env.tenant,
         principal: PrincipalId::from_uuid(env.owner.into_uuid()).unwrap(),
         session: None,
+        link: None,
         context: ConsistencyVector::new(),
         key: IdempotencyKey::parse("one").unwrap(),
         digest: [1; 32],

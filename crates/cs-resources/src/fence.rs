@@ -77,6 +77,8 @@ pub struct StepRequest {
     pub tenant: TenantId,
     pub user: Uuid,
     pub session: Option<Uuid>,
+    /// The link share through which the user acts, with its rights and not their own.
+    pub link: Option<Uuid>,
     /// Resource and permission. `None` is the tenant resource, which holds the permission to create
     /// spaces.
     pub needs: Vec<(Option<ResourceId>, &'static str)>,
