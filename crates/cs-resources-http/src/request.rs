@@ -11,7 +11,7 @@ use cs_authz::listing::PageRequest;
 use cs_common::error::{Error, ErrorCode, FieldError};
 use cs_common::id::{PrincipalId, ResourceId, TenantId, UserId};
 use cs_common::vector::ConsistencyVector;
-use cs_db::idempotency::IdempotencyScope;
+use cs_db::idempotency::{IdempotencyScope, RequestDigest};
 pub use cs_identity::http::Bearer;
 use cs_identity::http::{IdemParts, bearer_of};
 use cs_identity::idem::IdemRequest;
@@ -131,7 +131,29 @@ impl Caller {
         Ok(PrincipalId::from_uuid(self.id()).map_err(Error::internal)?)
     }
 
-    pub fn scope(&self, idem: &IdemRequest) -> Result<IdempotencyScope, ApiError> {
+    /// What a repeated request must have in common with the first. A key counts for the member, but
+    /// what they did themselves is not a repeat of the same request through a link, which has other
+    /// rights, nor through another link (§5.3).
+    pub fn digest(&self, idem: &IdemRequest) -> RequestDigest {
+        let Principal::Link {
+            share,
+            member: Some(_),
+        } = self.principal
+        else {
+            return idem.digest;
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"cs/request-through-link/v1");
+        hasher.update(share.as_bytes());
+        hasher.update(&idem.digest);
+        *hasher.finalize().as_bytes()
+    }
+
+    pub fn claim(&self, idem: &IdemRequest) -> Result<(IdempotencyScope, RequestDigest), ApiError> {
+        Ok((self.scope(idem)?, self.digest(idem)))
+    }
+
+    fn scope(&self, idem: &IdemRequest) -> Result<IdempotencyScope, ApiError> {
         Ok(IdempotencyScope {
             tenant_id: self.tenant,
             principal_id: PrincipalId::from_uuid(self.accountable()).map_err(Error::internal)?,

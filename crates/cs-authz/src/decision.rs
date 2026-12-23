@@ -7,7 +7,8 @@
 use crate::cache::{Cache, Key, unix_micros};
 use crate::consumer::Consumer;
 use crate::error::AuthzError;
-use crate::schema::{COMPUTED_MEMBER, CORE_TENANT, Schema, Term};
+use crate::projection;
+use crate::schema::{self, COMPUTED_MEMBER, CORE_TENANT, Role, Schema, Term};
 use crate::shared::{Found, Scope, Shared};
 use cs_common::error::{Error, ErrorCode, FieldError};
 use cs_common::id::{ResourceId, TenantId, new_v7};
@@ -97,8 +98,8 @@ pub enum Principal {
     /// A link share (§5.2). It holds only its own tuples.
     Link {
         share: Uuid,
-        /// Who opened a link of audience `tenant`. The link serves them only while they are an
-        /// active member and the session lives.
+        /// The member who opened the link signed in, which a link of audience `tenant` needs. It
+        /// serves them only while they are an active member and the session lives.
         member: Option<LinkMember>,
     },
 }
@@ -158,11 +159,11 @@ pub const PERMISSIONS: [&str; 13] = [
 pub struct Capabilities(u16);
 
 impl Capabilities {
-    /// What the owner of a space, a folder or a file has (§8.7): all but the last three.
-    pub const OWNER: Self = Self((1 << 10) - 1);
-
-    /// What an editor has there.
-    pub const EDITOR: Self = Self((1 << 5) - 1);
+    fn new(has: impl Fn(&str) -> bool) -> Self {
+        let held = PERMISSIONS.into_iter().enumerate();
+        let held = held.filter(|(_, name)| has(name));
+        Self(held.fold(0, |all, (place, _)| all | 1 << place))
+    }
 
     pub fn names(self) -> impl Iterator<Item = &'static str> {
         let has = move |(place, _): &(usize, &str)| self.0 & (1 << place) != 0;
@@ -570,6 +571,28 @@ impl Decisions {
             global: epoch(Uuid::nil()),
             tenant: epoch(tenant),
         })
+    }
+
+    /// What `role` gives on a resource of `type_name`. For the answer about one that is too new to be
+    /// in the projection.
+    pub async fn capabilities_of(
+        &self,
+        type_name: &str,
+        role: Role,
+    ) -> Result<Capabilities, Box<Error>> {
+        let (decisions, name) = (self.clone(), type_name.to_owned());
+        let read = self.authz.read_snapshot(move |tx| {
+            let (decisions, name) = (decisions.clone(), name.clone());
+            Box::pin(async move {
+                let version = projection::schema_version(tx, &name).await?;
+                let missing = || DbError::Invalid(format!("type {name} has no schema"));
+                let version = version.ok_or_else(missing)?;
+                decisions.schema(tx, &name, version).await
+            })
+        });
+        let schema = read.await.map_err(|error| Box::new(error.into()))?;
+        let granted = schema::role_permissions(&schema, role);
+        Ok(Capabilities::new(|name| granted.contains(name)))
     }
 
     /// Wait until the projection has `context`, with a proof that it is recent.

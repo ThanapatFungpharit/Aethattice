@@ -19,6 +19,7 @@ use cs_api::openapi::{
 use cs_api::{ApiError, ApiState, RequestContext};
 use cs_authz::decision::{Capabilities, Decision};
 use cs_authz::listing::space_of;
+use cs_authz::schema::Role;
 use cs_authz::write::Need;
 use cs_common::error::{Error, ErrorCode};
 use cs_common::id::{OperationId, ResourceId, TenantId};
@@ -505,8 +506,8 @@ async fn create(
         session: Some(creator.session),
         link: creator.link,
         context: caller.context.clone(),
+        digest: caller.digest(&idem),
         key: idem.key,
-        digest: idem.digest,
         target,
         name,
     };
@@ -542,7 +543,7 @@ fn accepted(operation: OperationId, committed: bool) -> Result<Response, ApiErro
 async fn created(services: &Services, caller: &Caller, done: &Done) -> Result<Response, ApiError> {
     let token = services.token(caller, done).await?;
     let consistency_token = Some(token.clone());
-    let response = match created_body(caller, done).await? {
+    let response = match created_body(services, caller, done).await? {
         Made::Space(body) => json(
             StatusCode::CREATED,
             &WithContext {
@@ -568,17 +569,21 @@ enum Made {
 
 /// A creation answers with what its creator, who owns the new resource, may do with it: the
 /// projection does not know the resource yet.
-async fn created_body(caller: &Caller, done: &Done) -> Result<Made, ApiError> {
+async fn created_body(services: &Services, caller: &Caller, done: &Done) -> Result<Made, ApiError> {
     let Outcome::Resource { resource, space_id } = &done.result else {
         return Err(failed(ErrorCode::Internal));
     };
     let creator = caller.creator()?;
     let owner = resource.owner_id == Some(creator.user.into_uuid());
-    let capabilities = match creator.link {
-        _ if !owner => Capabilities::default(),
-        None => Capabilities::OWNER,
-        // The link has its role on the new item, and only an editor could create it.
-        Some(_) => Capabilities::EDITOR,
+    // A link has its role on the new item too, and only an editor could create it.
+    let role = creator.link.map_or(Role::Owner, |_| Role::Editor);
+    let capabilities = if owner {
+        let type_name = &resource.type_name;
+        let found = services.decisions.capabilities_of(type_name, role).await;
+        // It exists, so the answer must not fail.
+        found.unwrap_or_default()
+    } else {
+        Capabilities::default()
     };
     if resource.type_name != types::SPACE {
         let body = ResourceBody::new(resource, *space_id, capabilities, None)?;
@@ -1004,7 +1009,7 @@ async fn get_operation(
             } = creation::outcome(record)?
             {
                 let done = Done::created(*resource, space_id, &outbox);
-                let made = match created_body(&caller, &done).await? {
+                let made = match created_body(&services, &caller, &done).await? {
                     Made::Space(space) => serde_json::to_value(space),
                     Made::Resource(resource) => serde_json::to_value(resource),
                 };

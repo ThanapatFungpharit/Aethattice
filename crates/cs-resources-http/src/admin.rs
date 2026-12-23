@@ -34,7 +34,6 @@ use cs_identity::administration::{Administrator, Change, Changed, UserUpdate};
 use cs_identity::directory::{Account, UserFilter};
 use cs_identity::http::{IdemJson, IdemParts};
 use cs_identity::idem::{Idem, IdemRequest, user_principal};
-use cs_resources::error::ResourceError;
 use cs_resources::provisioning;
 use cs_resources::sharing::{self, Subject, TenantRole};
 use cs_resources::tenant_policy::{self, TenantPolicy};
@@ -535,29 +534,28 @@ impl Services {
     }
 
     /// A guest joins no group while the tenant forbids external sharing, since they would get what is
-    /// shared with it (owner decision N12). The policy is in another domain than the group, so it is
-    /// read before the change, like the members of a group before a share.
-    async fn may_join(
+    /// shared with it (owner decision N12). Whoever is in it already stays. The policy is in another
+    /// domain than the group, so it is read before the change, like the members of a group before a
+    /// share.
+    async fn joining(
         &self,
         tenant: TenantId,
         group: GroupId,
         member: Member,
-    ) -> Result<(), ApiError> {
-        let (subject, id) = match member {
-            Member::User(id) => (Subject::User(id.into_uuid()), id.into_uuid()),
-            Member::Group(id) => (Subject::Group(id.into_uuid()), id.into_uuid()),
+    ) -> Result<Change, ApiError> {
+        let subject = match member {
+            Member::User(id) => Subject::User(id.into_uuid()),
+            Member::Group(id) => Subject::Group(id.into_uuid()),
         };
-        if !self.holds_guest(tenant, subject).await? {
-            return Ok(());
+        if self.holds_guest(tenant, subject).await? {
+            let read = self.resources.pool.transaction(move |tx| {
+                Box::pin(async move { tenant_policy::read(tx, tenant).await })
+            });
+            if !read.await?.external_sharing {
+                return Ok(Change::KeepMember(group, member));
+            }
         }
-        let read = self
-            .resources
-            .pool
-            .transaction(move |tx| Box::pin(async move { tenant_policy::read(tx, tenant).await }));
-        if read.await?.external_sharing || self.admin.is_direct_member(tenant, group, id).await? {
-            return Ok(());
-        }
-        Err(ResourceError::ExternalSharingDisabled.into())
+        Ok(Change::AddMember(group, member))
     }
 
     /// A change of a user or group.
@@ -588,15 +586,17 @@ impl Services {
             return Ok(changed);
         }
         let resource = self.administer_now(caller).await?;
-        if let Change::AddMember(group, member) = &change {
-            self.may_join(caller.tenant, *group, *member).await?;
-        }
         let need = Need::new(resource, "admin_write");
         let (tenant, principal) = (caller.tenant, caller.principal());
         let deadline = self
             .writes
             .authorize_elsewhere(tenant, principal, need, &caller.context)
             .await?;
+        // After that moment, so that a change of the policy counts within the same time.
+        let change = match change {
+            Change::AddMember(group, member) => self.joining(tenant, group, member).await?,
+            other => other,
+        };
         let by = Administrator {
             user,
             session,

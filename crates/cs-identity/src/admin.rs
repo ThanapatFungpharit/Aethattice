@@ -900,29 +900,6 @@ impl IdentityAdmin {
         Ok(r)
     }
 
-    /// Whether `member` is in the group itself, not through another group.
-    pub async fn is_direct_member(
-        &self,
-        tenant: TenantId,
-        group: GroupId,
-        member: uuid::Uuid,
-    ) -> AdminResult<bool> {
-        let found = self.pool.transaction(move |tx| {
-            Box::pin(async move {
-                Ok(sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM group_members \
-                     WHERE tenant_id = $1 AND group_id = $2 AND member_id = $3)",
-                )
-                .bind(tenant.as_uuid())
-                .bind(group.as_uuid())
-                .bind(member)
-                .fetch_one(tx.conn())
-                .await?)
-            })
-        });
-        Ok(found.await?)
-    }
-
     /// Whether a group has a guest among its members, also through other groups.
     pub async fn has_guest(&self, tenant: TenantId, group: GroupId) -> AdminResult<bool> {
         let found = self.pool.transaction(move |tx| {
@@ -1332,6 +1309,29 @@ pub(crate) async fn create_group_in(
         name: name.to_owned(),
         membership_version: 1,
     })
+}
+
+/// Whether `member` is in the group itself, not through another group. Its removal then waits for
+/// this transaction.
+pub(crate) async fn is_member_in(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    group: GroupId,
+    member: Member,
+) -> Result<bool, DbError> {
+    if group_version(tx, tenant, group).await?.is_none() {
+        return Err(app(ErrorCode::NotFound, "group not found"));
+    }
+    let found: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM group_members \
+         WHERE tenant_id = $1 AND group_id = $2 AND member_id = $3 FOR SHARE",
+    )
+    .bind(tenant.as_uuid())
+    .bind(group.as_uuid())
+    .bind(member.id())
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(found.is_some())
 }
 
 /// [`IdentityAdmin::add_member`] in a transaction of the caller; `None` when it is one already.

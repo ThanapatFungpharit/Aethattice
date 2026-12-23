@@ -970,6 +970,7 @@ async fn whoever_creates_something_through_a_link_owns_it() {
             .key(name)
             .body(new)
     };
+    let private = api.space(&member, "Private").await;
     for audience in ["tenant", "anyone"] {
         let editor = json!({ "role": "editor", "audience": audience });
         let (made, token) = link(&api, &owner, &folder, editor).await;
@@ -985,6 +986,22 @@ async fn whoever_creates_something_through_a_link_owns_it() {
         assert_eq!(new["parent_id"], folder["id"]);
         // The link still gives no more than its role.
         assert!(can(&new, "edit") && !can(&new, "share"), "{new}");
+        // A repeat is the same request only in the same way.
+        let again = create(visitor, audience).send().await.ok(201);
+        assert_eq!(again["id"], new["id"]);
+        let direct = create(&member.token, audience).send().await;
+        assert_eq!(direct.problem(), "idempotency_mismatch");
+        let secret = |token: &str| {
+            let new = json!({ "parent_id": private["id"], "type": "drive.file", "name": audience });
+            let call = api.call("POST", "/resources").with_token(token);
+            call.key(&format!("secret {audience}")).body(new)
+        };
+        let file = secret(&member.token).send().await.ok(201);
+        assert!(can(&file, "own") && !can(&file, "create_child"), "{file}");
+        assert_eq!(
+            secret(visitor).send().await.problem(),
+            "idempotency_mismatch"
+        );
         let space = api.call("POST", "/spaces").with_token(visitor).key("space");
         let space = space.body(json!({ "name": "Mine" })).send().await;
         assert_eq!(space.problem(), "permission_denied");
@@ -1009,6 +1026,18 @@ async fn whoever_creates_something_through_a_link_owns_it() {
         assert!(can(&own, "share") && can(&own, "own"), "{own}");
         assert_eq!(sees_now(&api, &member.token, &folder).await, "not_found");
     }
+
+    // Nothing is answered any more once the session is over in which the link was opened.
+    let editor = json!({ "role": "editor", "audience": "anyone" });
+    let (_, token) = link(&api, &owner, &folder, editor).await;
+    let open = api.call("POST", "/link-shares/open").by(&member);
+    let opened = open.body(json!({ "token": token })).send().await.ok(200);
+    let visitor = opened["access_token"].as_str().unwrap();
+    create(visitor, "before").send().await.ok(201);
+    api.end_session(&member).await;
+    let after = create(visitor, "before").send().await;
+    assert_eq!(after.problem(), "unauthenticated");
+    assert_eq!(sees_now(&api, visitor, &folder).await, "unauthenticated");
 
     // Without an account there is nobody who could own it, and a guest is not named by a link.
     let editor = json!({ "role": "editor", "audience": "anyone" });
