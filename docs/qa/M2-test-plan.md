@@ -76,7 +76,7 @@ QA tests are named `module::test`; run one with `cargo test -p cs-qa-tests --fea
 
 The M0 additions at the end of §13.1 are in `crates/cs-qa-tests/tests/outbox.rs`: `an_activity_row_commits_with_its_event_or_not_at_all`, `an_append_beside_a_delete_never_leaves_an_event_without_a_row`, `a_late_delete_removes_nothing_new`, `the_activity_poll_reads_its_index`. They are written and have not been run. The engineers' tests for the same points are in `cs-db/tests/db.rs`.
 
-"Not run" in this table: written on 2026-12-24 while the functional suite was running on 1889fd4, and only compiled and linted (clippy) since. One pair of errors has no test, because §7.5 can be read both ways: moving a space with a wrong version (`precondition_failed`, or `invalid_request` because a space has no parent).
+"Not run" in this table: written on 2026-12-24 while the functional suite was running on 1889fd4, and since then only checked by clippy, never built or run. One pair of errors has no test, because §7.5 can be read both ways: moving a space with a wrong version (`precondition_failed`, or `invalid_request` because a space has no parent).
 
 ## 3. Saga fault injection
 
