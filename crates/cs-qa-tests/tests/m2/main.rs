@@ -38,6 +38,7 @@ mod hierarchy;
 mod listing;
 mod load;
 mod logscan;
+mod order;
 mod reconcile;
 mod revocation;
 mod rules;

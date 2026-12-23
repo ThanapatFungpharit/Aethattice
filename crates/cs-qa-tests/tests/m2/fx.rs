@@ -1341,6 +1341,76 @@ impl World {
         self.texts(DomainId::Resources, &sql).await.remove(0)
     }
 
+    /// `count` copies of the resource `original`, written with SQL into both domains as creations
+    /// leave them, because a request for each would take too long. All of them are beside the
+    /// original or, as a `chain`, each one is in the one before and the first one in the original.
+    /// They have no owner tuple, no journal entry and no event: who sees them does so from above.
+    pub async fn copies(
+        &self,
+        tenant: TenantId,
+        original: &str,
+        count: usize,
+        chain: bool,
+    ) -> Vec<String> {
+        let prefix = uniq("c").to_lowercase();
+        let ids: Vec<String> = (0..count).map(|_| new_id()).collect();
+        for (batch, some) in ids.chunks(2_000).enumerate() {
+            let first = batch * 2_000;
+            let numbers = first..first + some.len();
+            let names: Vec<String> = numbers.clone().map(|n| format!("{prefix}{n:07}")).collect();
+            let parents: Vec<&str> = numbers
+                .map(|n| match n {
+                    _ if !chain => "NULL",
+                    0 => original,
+                    n => &ids[n - 1],
+                })
+                .collect();
+            let made = format!(
+                "unnest('{{{}}}'::uuid[], '{{{}}}'::uuid[], '{{{}}}'::text[]) AS n (id, parent, name)",
+                some.join(","),
+                parents.join(","),
+                names.join(",")
+            );
+            // The names are lower-case ASCII, so they are their own sort keys.
+            let key = "convert_to(n.name, 'UTF8')";
+            let row = |table: &str, more: &str| {
+                format!(
+                    "INSERT INTO {table} SELECT c.* FROM {table} r CROSS JOIN {made} \
+                     CROSS JOIN LATERAL jsonb_populate_record(NULL::{table}, to_jsonb(r) || \
+                     jsonb_build_object('resource_id', n.id, \
+                     'parent_id', coalesce(n.parent, r.parent_id){more})) AS c \
+                     WHERE r.tenant_id = '{tenant}' AND r.resource_id = '{original}'"
+                )
+            };
+            let named = format!(", 'name', n.name, 'sort_key', '\\x' || encode({key}, 'hex')");
+            let entries = format!(
+                "INSERT INTO folder_entries (tenant_id, parent_id, bucket, sort_key, entry_id, \
+                 name, type_name, container, state, modified_at) \
+                 SELECT e.tenant_id, coalesce(n.parent, e.parent_id), 0, {key}, n.id, n.name, \
+                 e.type_name, e.container, e.state, e.modified_at \
+                 FROM folder_entries e CROSS JOIN {made} WHERE e.tenant_id = '{tenant}' \
+                 AND e.parent_id = (SELECT parent_id FROM resources WHERE tenant_id = '{tenant}' \
+                 AND resource_id = '{original}') AND e.bucket = 0 AND e.entry_id = '{original}'"
+            );
+            let layouts = format!(
+                "INSERT INTO folder_layout (tenant_id, parent_id, bucket_count) \
+                 SELECT l.tenant_id, n.id, 1 FROM folder_layout l CROSS JOIN {made} \
+                 WHERE l.tenant_id = '{tenant}' AND l.parent_id = '{original}'"
+            );
+            let all = u64::try_from(some.len()).unwrap();
+            for (domain, sql) in [
+                (DomainId::Resources, row("resources", &named)),
+                (DomainId::Resources, entries),
+                (DomainId::Authz, row("proj_resources", "")),
+            ] {
+                assert_eq!(self.exec(domain, &sql).await, all);
+            }
+            // Only containers have one.
+            self.exec(DomainId::Resources, &layouts).await;
+        }
+        ids
+    }
+
     // ------------------------------------------------------------------ the product without HTTP
 
     /// Drive an operation as a process that dies at the points of [`Self::crash`]. Returns whether

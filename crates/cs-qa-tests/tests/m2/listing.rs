@@ -402,3 +402,69 @@ async fn a_full_folder_gets_more_buckets_by_itself() {
     assert!((2..=6).contains(&events), "{events} reports");
     w.finish().await;
 }
+
+/// Number 33: the two triggers are reported apart, each once in a window, and the size again in the
+/// next one. One counter instead of 16, 6 entries for the size and 3 inserts in 10 s for the rate.
+#[tokio::test]
+async fn each_trigger_is_reported_once_in_a_window() {
+    let opts = Opts {
+        bucketing: Some((6, 3)),
+        ..Opts::default()
+    };
+    let Some(w) = World::new(opts).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    // The counter after an insert, the reports so far, and the window.
+    let insert = async |folder: &str, n: usize| {
+        w.file(&o.alice, folder, &format!("f{n}")).await;
+        let of_folder = format!("tenant_id = '{}' AND parent_id = '{folder}'", o.tenant);
+        let counter = format!(
+            "SELECT concat_ws(' ', window_start, '|', entry_count, window_inserts, \
+             CASE WHEN size_reported_window = window_start THEN 'size' END, \
+             CASE WHEN rate_reported_window = window_start THEN 'rate' END) \
+             FROM folder_size_counters WHERE {of_folder}"
+        );
+        let events = format!(
+            "SELECT count(*) FROM outbox WHERE partition_key = '{folder}' \
+             AND event_type = 'resources.folder.bucketing_candidate'"
+        );
+        let counter = w.texts(DomainId::Resources, &counter).await.remove(0);
+        let (window, counter) = counter.split_once(" | ").unwrap();
+        let events = w.count(DomainId::Resources, &events).await;
+        (format!("{counter} reports={events}"), window.to_owned())
+    };
+    let mut attempt = 0;
+    let (folder, window) = loop {
+        let name = format!("Filling {attempt}");
+        let folder = own(&w.folder(&o.alice, &o.space, &name).await);
+        let mut seen = Vec::new();
+        for n in 0..7 {
+            seen.push(insert(&folder, n).await);
+        }
+        let window = seen[0].1.clone();
+        if seen.iter().any(|(_, other)| *other != window) {
+            attempt += 1;
+            assert!(attempt < 5, "seven files take longer than a window");
+            continue;
+        }
+        let states: Vec<&str> = seen.iter().map(|(state, _)| state.as_str()).collect();
+        let expected = [
+            "1 1 reports=0",
+            "2 2 reports=0",
+            "3 3 rate reports=1",
+            "4 4 rate reports=1",
+            "5 5 rate reports=1",
+            "6 6 size rate reports=2",
+            "7 7 size rate reports=2",
+        ];
+        assert_eq!(states, expected);
+        break (folder, window);
+    };
+    // Still above the size, so the next window reports it with its first insert.
+    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+    let (state, next) = insert(&folder, 7).await;
+    assert_ne!(next, window);
+    assert_eq!(state, "8 1 size reports=3");
+    w.finish().await;
+}
