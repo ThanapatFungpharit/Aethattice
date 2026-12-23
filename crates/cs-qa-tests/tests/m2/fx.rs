@@ -51,6 +51,7 @@ use cs_kms::{Kms, LocalSoftwareKms};
 use cs_ops::saga::{Reconciler, SagaDefinition, SagaExecutor};
 use cs_resources::bulk_move::BulkMoveSaga;
 use cs_resources::creation::CreationSaga;
+use cs_resources::events::ResourceEvent;
 use cs_resources::folder::BucketingPolicy;
 use cs_resources::provisioning::{self, ProvisioningSaga};
 use cs_resources::rebucket::{self, RebucketSaga};
@@ -1087,6 +1088,26 @@ impl World {
             Box::pin(async move { Ok(query.fetch_all(tx.conn()).await?) })
         });
         read.await.unwrap_or_else(|error| panic!("{sql}: {error}"))
+    }
+
+    /// Who the last event of this type about `resource` names: (actor, member).
+    pub async fn actor_of(
+        &self,
+        resource: &str,
+        event_type: &str,
+    ) -> (Option<String>, Option<String>) {
+        let sql = format!(
+            "SELECT encode(payload, 'hex') FROM outbox WHERE event_type = '{event_type}' \
+             AND partition_key = '{resource}' ORDER BY sequence DESC LIMIT 1"
+        );
+        let hex = self.texts(DomainId::Resources, &sql).await.remove(0);
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect();
+        let event: ResourceEvent = cs_crypto::cbor::from_canonical(&bytes, bytes.len()).unwrap();
+        let text = |id: Option<Uuid>| id.map(|id| id.to_string());
+        (text(event.actor), text(event.member))
     }
 
     /// [`Self::texts`] in the resources domain, after the statement `setting` in its transaction.

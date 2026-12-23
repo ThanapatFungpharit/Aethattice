@@ -1,5 +1,6 @@
 //! Rules of rev 23, from the review of slices 6 to 8 (§15.11): who becomes an administrator, what a
-//! guest gets through a group, what gives a guest more, and what still ends below the trash.
+//! guest gets through a group, what gives a guest more, and what still ends below the trash. And
+//! owner decision N12 (rev 27, §8.6): which guests join a group.
 
 use crate::fx::{
     self, GUEST, MEMBER, Opts, R, U, World, delete, get, if_match, new_id, patch, post, put,
@@ -640,4 +641,253 @@ async fn a_policy_change_that_happened_is_never_refused() {
     ));
     assert!(last.is_some(), "no change was fast enough");
     w.finish().await;
+}
+
+fn member_path(group: &str, member: &str) -> String {
+    format!("/admin/groups/{group}/members/{member}")
+}
+
+fn joining(group: &str, kind: &str, member: &str) -> Req {
+    put(&member_path(group, member), json!({ "kind": kind })).idem(&new_id())
+}
+
+/// Whether `member` is in the group itself.
+async fn is_in(w: &World, group: &str, member: &str) -> bool {
+    let sql = format!(
+        "SELECT count(*) FROM group_members WHERE group_id = '{group}' AND member_id = '{member}'"
+    );
+    w.count(DomainId::Identity, &sql).await == 1
+}
+
+/// N12, §8.6: no guest gets into a group while the tenant forbids external sharing, alone or inside
+/// another group. Who is a member stays one, and nobody else is concerned.
+#[tokio::test]
+async fn no_guest_joins_a_group_while_external_sharing_is_forbidden() {
+    let Some(w) = World::new(Opts::default()).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    let admin = &o.admin;
+    let mut guests = Vec::new();
+    for name in ["inside", "late", "disabled", "leaver"] {
+        guests.push(w.user(o.tenant, &fx::uniq(name), GUEST).await);
+    }
+    let ids: Vec<String> = guests.iter().map(|guest| guest.id.to_string()).collect();
+    let [inside, late, disabled, leaver] = ids.as_slice() else {
+        unreachable!()
+    };
+    // One who has never signed in.
+    let new = json!({ "login": fx::uniq("invited"), "kind": "guest" });
+    let invited = w.by(admin, post("/admin/users", new)).await.expect(201);
+    let invited = invited.id();
+    let mut groups = Vec::new();
+    for name in ["low", "middle", "high", "other", "members"] {
+        groups.push(scn::group(&w, admin, name).await);
+    }
+    let [low, middle, high, other, members] = groups.as_slice() else {
+        unreachable!()
+    };
+    scn::join(&w, admin, low, "user", inside).await;
+    scn::join(&w, admin, middle, "group", low).await;
+    scn::join(&w, admin, members, "user", &o.bob.id.to_string()).await;
+    let left = joining(low, "user", leaver);
+    w.by(admin, left.clone()).await.expect(204);
+    w.by(admin, delete(&member_path(low, leaver)))
+        .await
+        .expect(200);
+    let account = format!("/admin/users/{disabled}");
+    let version = w.by(admin, get(&account)).await.expect(200).version();
+    let disable = if_match(patch(&account, json!({ "state": "disabled" })), version);
+    w.by(admin, disable).await.expect(200);
+    scn::share_with_group(&w, &o.alice, &o.folder, members, "viewer").await;
+
+    external_sharing(&w, admin, "deny").await;
+    let outsiders = [
+        ("a guest", other, "user", late),
+        ("a guest, into the group of members", members, "user", late),
+        ("a guest beside another one", low, "user", late),
+        ("an invited guest", other, "user", &invited),
+        ("a disabled guest", other, "user", disabled),
+        ("a guest who has left", low, "user", leaver),
+        (
+            "a guest who is inside through a group",
+            middle,
+            "user",
+            inside,
+        ),
+        ("a group with a guest", other, "group", low),
+        ("a group with a group with a guest", high, "group", middle),
+        (
+            "such a group, into that of members",
+            members,
+            "group",
+            middle,
+        ),
+    ];
+    for (what, group, kind, member) in outsiders {
+        let got = w.by(admin, joining(group, kind, member)).await;
+        assert_eq!(got.status, 403, "{what}: {}", got.text());
+        got.refused(403, "permission_denied", "external_sharing_disabled");
+        assert!(!is_in(&w, group, member).await, "{what}");
+    }
+    // A repeated request is answered, and does not happen again.
+    w.by(admin, left).await.expect(204);
+    assert!(!is_in(&w, low, leaver).await);
+    // Who may not administer learns that, and not the policy.
+    let auditor = w.user(o.tenant, &fx::uniq("auditor"), MEMBER).await;
+    give_role(&w, admin, "auditor", "user", &auditor.id.to_string()).await;
+    let tired = long_signed_in(&w, admin).await;
+    w.settle(o.tenant).await;
+    let ask = || joining(other, "user", late);
+    w.by(&auditor, ask())
+        .await
+        .refused(403, "permission_denied", "");
+    w.by(&o.bob, ask())
+        .await
+        .refused(403, "permission_denied", "");
+    w.by(&guests[1], ask()).await.not_found();
+    w.by(&tired, ask())
+        .await
+        .refused(401, "unauthenticated", "step_up_required");
+    // What was shared with the members' group has reached no guest.
+    for guest in &guests[..2] {
+        w.read(guest, &o.folder).await.not_found();
+    }
+
+    // Members stay, and members join.
+    let (alice, bob) = (o.alice.id.to_string(), o.bob.id.to_string());
+    for (group, kind, member) in [
+        (low, "user", inside),
+        (middle, "group", low),
+        (members, "user", &bob),
+        (low, "user", &alice),
+        (high, "group", members),
+        (low, "group", other),
+    ] {
+        w.by(admin, joining(group, kind, member)).await.expect(204);
+        assert!(is_in(&w, group, member).await);
+    }
+    // Leaving is always possible, and a group without its guest is one of members.
+    w.by(admin, delete(&member_path(low, inside)))
+        .await
+        .expect(200);
+    w.by(admin, joining(high, "group", middle))
+        .await
+        .expect(204);
+    let got = w.by(admin, joining(low, "user", inside)).await;
+    got.refused(403, "permission_denied", "external_sharing_disabled");
+
+    external_sharing(&w, admin, "allow").await;
+    w.by(admin, joining(low, "user", inside)).await.expect(204);
+    w.by(admin, joining(other, "user", late)).await.expect(204);
+    w.finish().await;
+}
+
+/// N12 with a change of the policy at the same moment: what is asked after the change was answered
+/// is refused, and an answer says what happened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_and_a_change_of_the_policy_have_an_order() {
+    let Some(w) = World::new(Opts::default()).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    let admin = &o.admin;
+    let guest = w.user(o.tenant, &fx::uniq("guest"), GUEST).await;
+    let guest = guest.id.to_string();
+    let inner = scn::group(&w, admin, "inner").await;
+    scn::join(&w, admin, &inner, "user", &guest).await;
+    let (mut let_in, mut refused) = (0, 0);
+    let mut latest = Duration::ZERO;
+    for round in 0..6_u64 {
+        external_sharing(&w, admin, "allow").await;
+        let mut groups = Vec::new();
+        for n in 0..6 {
+            groups.push(scn::group(&w, admin, &format!("g{round}{n}")).await);
+        }
+        let policy = w.by(admin, get("/admin/policy")).await.expect(200);
+        let deny = patch("/admin/policy", json!({ "external_sharing": "deny" }));
+        let deny = if_match(deny, policy.version()).idem(&new_id());
+        let denied = async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            w.with_token(0, &admin.token, deny).await.expect(200);
+            std::time::Instant::now()
+        };
+        let join = async |n: usize| {
+            tokio::time::sleep(Duration::from_millis(n as u64 * (20 + round * 10))).await;
+            let request = match n % 2 {
+                0 => joining(&groups[n], "user", &guest),
+                _ => joining(&groups[n], "group", &inner),
+            };
+            let asked = std::time::Instant::now();
+            let got = w.with_token(0, &admin.token, request).await;
+            (n, asked, got, std::time::Instant::now())
+        };
+        let joins = futures::future::join_all((0..groups.len()).map(join));
+        let (denied, joins) = tokio::join!(denied, joins);
+        for (n, asked, got, answered) in joins {
+            let member = if n % 2 == 0 { &guest } else { &inner };
+            let inside = is_in(&w, &groups[n], member).await;
+            if got.status == 204 {
+                assert!(inside, "{round}, {n}");
+                assert!(asked < denied, "{round}, {n}: let in after the change");
+                latest = latest.max(answered.saturating_duration_since(denied));
+                let_in += 1;
+            } else {
+                got.refused(403, "permission_denied", "external_sharing_disabled");
+                assert!(!inside, "{round}, {n}");
+                refused += 1;
+            }
+        }
+        let last = scn::group(&w, admin, "last").await;
+        let late = w.by(admin, joining(&last, "user", &guest)).await;
+        late.refused(403, "permission_denied", "external_sharing_disabled");
+    }
+    record(&format!(
+        "guests joining during a change to deny: let_in={let_in} refused={refused} \
+         latest_answer_after_it_ms={:.0}",
+        fx::ms(latest)
+    ));
+    w.finish().await;
+}
+
+/// N12: "whoever is a member already stays, and repeating the request for them is still a `204`".
+/// If they are removed at the same moment, they are gone, whichever of the two comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_request_brings_no_removed_guest_back() {
+    let Some(w) = World::new(Opts::default()).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    let admin = &o.admin;
+    let guest = w.user(o.tenant, &fx::uniq("guest"), GUEST).await;
+    let guest = guest.id.to_string();
+    let mut groups = Vec::new();
+    for n in 0..16 {
+        let group = scn::group(&w, admin, &format!("g{n}")).await;
+        scn::join(&w, admin, &group, "user", &guest).await;
+        groups.push(group);
+    }
+    external_sharing(&w, admin, "deny").await;
+    w.settle(o.tenant).await;
+    let mut back = Vec::new();
+    for (n, group) in groups.iter().enumerate() {
+        let repeat = w.with_token(0, &admin.token, joining(group, "user", &guest));
+        let remove = async {
+            tokio::time::sleep(Duration::from_millis(n as u64 * 10)).await;
+            let remove = delete(&member_path(group, &guest)).idem(&new_id());
+            w.with_token(0, &admin.token, remove).await.expect(200)
+        };
+        let (repeat, _) = tokio::join!(repeat, remove);
+        assert!([204, 403].contains(&repeat.status), "{}", repeat.text());
+        if is_in(&w, group, &guest).await {
+            back.push(format!("removed {} ms later: {}", n * 10, repeat.status));
+        }
+    }
+    record(&format!(
+        "guest removed beside a repeated request, external sharing forbidden: back {} of {}",
+        back.len(),
+        groups.len()
+    ));
+    w.finish().await;
+    assert!(back.is_empty(), "{back:#?}");
 }

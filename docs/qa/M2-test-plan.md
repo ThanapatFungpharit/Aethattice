@@ -1,7 +1,7 @@
 # M2 gate: test plan
 
 Maps every point of the M2 contract §13 and every number of §13.1 to the tests that cover it.
-Contract: `docs/contracts/M2-resources-authz.md` rev 26.
+Contract: `docs/contracts/M2-resources-authz.md` rev 27.
 
 **Status, 2026-12-23:** the suite compiles, clippy is clean, and every test that is not ignored has run at least once on the dev host in a debug build (§6). The timing and load runs (§5, 2 to 4) have not been made. Nothing here is evidence for the gate until the runs of §5 are recorded in `docs/qa/M2-gate.md`.
 
@@ -150,3 +150,21 @@ Written on 2026-12-23. Results: §6, rev 26.
 | GATE-N2 (rev 25), the position of the expiry pass | `rules::stuck_shares_do_not_keep_others_from_ending` |
 
 S68-F8 and the referrer part of S68-F11 are rules of the shell and not covered here.
+
+## 8. Owner decisions N10 and N12 (rev 27)
+
+Written on 2026-12-23 against `m2/slice-8` at ec58f02. **Not run yet**: they compile, nothing more is known.
+
+| Rule | Tests |
+|---|---|
+| N10 who creates through a link owns it | `creators::who_creates_through_a_link_owns_it` (row, tuple, event; the link ends; no more than the link gives) |
+| N10 the answer to a creation | `creators::the_answer_to_a_creation_lists_what_its_creator_may_do` (folder and file, directly and through a link, compared with a read) |
+| N10 no member, no creation | `creators::nobody_without_an_account_creates` (not signed in, guest, other tenant, ended session, link token; lower roles; spaces and bulk moves) |
+| N10 operations | `creators::a_link_shows_only_its_own_operations` |
+| N10 between the steps | `creators::a_creation_through_a_link_needs_the_link_and_its_member_until_the_end` (link revoked or expired, session ended, member disabled; the member's own share does not count) |
+| N10 after the session | `creators::a_link_token_ends_with_the_session_it_was_opened_in` |
+| N10 keys | `creators::a_key_is_the_members_with_and_without_the_link` |
+| N10 `anyone` links that name a member | `creators::an_anyone_link_serves_its_members_like_everybody` |
+| N12 guests and groups | `rules::no_guest_joins_a_group_while_external_sharing_is_forbidden` |
+| N12 with a change of the policy | `rules::a_guest_and_a_change_of_the_policy_have_an_order`. The bound D_w itself is not measured |
+| N12 with a removal | `rules::a_repeated_request_brings_no_removed_guest_back` (looks for a race: a pass does not exclude it) |
