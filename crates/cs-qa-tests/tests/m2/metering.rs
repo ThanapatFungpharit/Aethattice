@@ -12,7 +12,7 @@ use std::time::Duration;
 
 /// The sum of all series of `name` that have `label`. A histogram has its number of samples as
 /// `<name>_count`.
-fn value(metrics: &PrometheusHandle, name: &str, label: &str) -> f64 {
+pub fn value(metrics: &PrometheusHandle, name: &str, label: &str) -> f64 {
     let text = metrics.render();
     let series = text.lines().filter_map(|line| {
         let (series, value) = line.rsplit_once(' ')?;

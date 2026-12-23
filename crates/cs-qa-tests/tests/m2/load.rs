@@ -1,7 +1,8 @@
 //! Measurements of contract §13 against the budgets of the TL for the development host: freshness
 //! sampling (§13.1 number 17), activity churn, the hot spot of row 26-3 and number 6, and latencies.
 //! They write the numbers to `target/qa-m2-logs/measurements.txt`; those with a budget fail when it
-//! is missed. The last test has no budget, but takes minutes.
+//! is missed. The last test has no budget, but takes minutes. The evidence that §3.1 asks for (row
+//! 26-6) is in `decisions`, and what the provisional values of §11 need in `folders`.
 //!
 //! All are ignored. Run them alone, on an idle host with mains power, in release mode:
 //! ```text
@@ -13,7 +14,9 @@ use crate::fx::{
     self, MEMBER, Opts, R, U, World, delete, get, if_match, ms, new_id, patch, percentile, post,
     record,
 };
+use crate::m1fx::Req;
 use crate::scn::{self, own};
+use cs_common::config::PolicyKey;
 use cs_common::vector::DomainId;
 use futures::future::join_all;
 use serde_json::json;
@@ -21,6 +24,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+mod decisions;
+mod folders;
 
 const DOMAINS: [DomainId; 3] = [DomainId::Identity, DomainId::Resources, DomainId::Authz];
 
@@ -35,7 +41,7 @@ fn report(what: &str, times: &mut [Duration]) {
     assert!(!times.is_empty(), "{what}: nothing was measured");
     let [p50, p95, p99, max] = [0.5, 0.95, 0.99, 1.0].map(|part| ms(percentile(times, part)));
     record(&format!(
-        "{what} n={} p50_ms={p50:.1} p95_ms={p95:.1} p99_ms={p99:.1} max_ms={max:.1}",
+        "{what} n={} p50_ms={p50:.3} p95_ms={p95:.3} p99_ms={p99:.3} max_ms={max:.3}",
         times.len()
     ));
 }
@@ -259,6 +265,14 @@ async fn sampling_and_activity_stay_within_their_budgets() {
     }
     w.finish().await;
     assert!(kept, "a budget was missed, see the lines above");
+}
+
+/// As many requests as the ranges of §11 allow, for what is not about the limits.
+fn unlimited(opts: Opts) -> Opts {
+    opts.with(PolicyKey::RateLimitWritesPerCallerPerMin, 6_000)
+        .with(PolicyKey::RateLimitWritesPerTenantPerMin, 60_000)
+        .with(PolicyKey::RateLimitListingsPerCallerPerMin, 12_000)
+        .with(PolicyKey::RateLimitListingsPerTenantPerMin, 120_000)
 }
 
 /// Create files for `time` with `writers` at once; each has its folder from `folders`.
@@ -495,15 +509,18 @@ async fn waiting_for_a_stuck_tenant_beside_another_one() {
     assert_eq!(node, None, "the whole node is stale");
 }
 
-/// The latencies of App. H.2 that M2 has, on this host.
+/// The latencies of App. H.2 that M2 has as whole requests, on this host. The check alone is in
+/// [`decisions`], the propagation of revocations in `revocation`. The targets are for the reference
+/// cluster and belong to M8, so nothing is judged here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "load measurement; command in the module documentation"]
 async fn latencies() {
-    let Some(w) = World::new(Opts::timed(1)).await else {
+    let Some(w) = World::new(unlimited(Opts::timed(1))).await else {
         return;
     };
     let o = scn::org(&w).await;
     let folder = own(&w.folder(&o.alice, &o.space, "Many").await);
+    let other = own(&w.folder(&o.alice, &o.space, "Other").await);
     let (mut create, mut files) = (Vec::new(), Vec::new());
     for n in 0..200 {
         let began = Instant::now();
@@ -517,7 +534,7 @@ async fn latencies() {
         w.with_token(0, &o.bob.token, get(&path)).await.expect(200);
         began.elapsed()
     };
-    let (mut cold, mut warm, mut pages, mut renames) = (vec![], vec![], vec![], vec![]);
+    let (mut cold, mut warm, mut pages) = (vec![], vec![], vec![]);
     for file in &files {
         cold.push(read(format!("/resources/{file}")).await);
     }
@@ -527,17 +544,35 @@ async fn latencies() {
     for _ in 0..50 {
         pages.push(read(format!("/resources/{folder}/children?page_size=100")).await);
     }
-    for file in &files {
-        let rename = patch(&format!("/resources/{file}"), json!({ "name": "new" }));
-        let began = Instant::now();
-        w.by(&o.alice, if_match(rename, 1)).await.expect(200);
-        renames.push(began.elapsed());
-    }
     report("latency create", &mut create);
-    report("latency read_first", &mut cold);
-    report("latency read_again", &mut warm);
-    report("latency page_of_100", &mut pages);
-    report("latency rename", &mut renames);
+    report("latency read_first (H.2: 5 / 25)", &mut cold);
+    report("latency read_again (H.2: 5 / 25)", &mut warm);
+    report("latency page_of_100 (H.2: 15 / 80)", &mut pages);
+
+    let mut all: HashMap<&str, Vec<Duration>> = HashMap::new();
+    let mut timed = async |what: &'static str, request: Req| {
+        let began = Instant::now();
+        let done = w.by(&o.alice, request).await;
+        all.entry(what).or_default().push(began.elapsed());
+        assert!(done.is_ok(), "{what}: {}", done.text());
+        done
+    };
+    for file in &files {
+        let path = format!("/resources/{file}");
+        let rename = patch(&path, json!({ "name": "new" }));
+        let done = timed("rename", if_match(rename, 1)).await;
+        let to = post(&format!("{path}/move"), json!({ "parent_id": other }));
+        timed("move", if_match(to, done.version())).await;
+        let body = json!({ "subject": o.admin.subject(), "role": "viewer" });
+        let share = timed("share", post(&format!("{path}/shares"), body)).await;
+        let path = format!("{path}/shares/{}", share.id());
+        timed("role_change", patch(&path, json!({ "role": "editor" }))).await;
+        timed("revoke", delete(&path)).await;
+    }
+    for what in ["rename", "move", "share", "role_change", "revoke"] {
+        let times = all.get_mut(what).expect("measured");
+        report(&format!("latency {what} (H.2: 15 / 60)"), times);
+    }
     w.finish().await;
 }
 
