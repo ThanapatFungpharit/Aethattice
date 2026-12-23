@@ -110,13 +110,19 @@ fn lag(stage: &'static str, record: &RevocationRecord) -> Option<f64> {
     Some(seconds)
 }
 
+/// Late revocations. An alert on the increase of a counter misses the violation that creates it, so
+/// [`Consumer::run`] creates it with 0.
+fn violations() -> metrics::Counter {
+    metrics::counter!("cs_authz_revocation_violations_total")
+}
+
 /// Revocations have no error budget (spec I.3): each one applied later than S is an incident. This
 /// process may have refused its requests meanwhile, which `cs_authz_consumer_stale` tells.
 fn check_bound(record: &RevocationRecord, seconds: Option<f64>, bound: Duration) {
     let Some(seconds) = seconds.filter(|seconds| *seconds > bound.as_secs_f64()) else {
         return;
     };
-    metrics::counter!("cs_authz_revocation_violations_total").increment(1);
+    violations().increment(1);
     tracing::error!(
         tenant = %record.tenant_id,
         event = %record.source.event_id,
@@ -221,6 +227,7 @@ impl Consumer {
     /// Follow the feed and sample until dropped. The loops are apart, so a slow source domain does
     /// not delay the feed.
     pub async fn run(&self) {
+        violations().increment(0);
         let every = |period| {
             let mut ticks = interval(period);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
