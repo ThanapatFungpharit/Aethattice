@@ -10,7 +10,7 @@ use cs_common::config::{Policy, PolicyKey};
 use cs_common::id::TenantId;
 use cs_identity::admin::{AdminResult, IdentityAdmin};
 use cs_identity::auth::AuthService;
-use cs_identity::ratelimit::{Backend, Dimension, Key, RateLimiter, RateLimits};
+use cs_identity::ratelimit::{Counted, Dimension, Key, RateLimiter, RateLimits};
 use cs_ops::saga::SagaExecutor;
 use cs_resources::folder::BucketingPolicy;
 use std::sync::Arc;
@@ -49,7 +49,7 @@ pub struct Limits {
 #[derive(Debug)]
 pub struct Attempt {
     keys: [Key; 2],
-    counted_by: Backend,
+    counted: Counted,
 }
 
 /// Attempts at a password are counted over 15 minutes.
@@ -111,14 +111,14 @@ impl Limits {
             Key::new(Dimension::Account, class, &[link.as_bytes()]),
             Key::new(Dimension::Source, class, &[source.as_bytes()]),
         ];
-        let counted_by = self.link_passwords.check(&keys).await?;
-        Ok(Attempt { keys, counted_by })
+        let counted = self.link_passwords.check(&keys).await?;
+        Ok(Attempt { keys, counted })
     }
 
     /// The password was right.
     pub async fn forgive(&self, attempt: Attempt) {
         let limiter = &self.link_passwords;
-        limiter.forgive(&attempt.keys, attempt.counted_by).await;
+        limiter.forgive(&attempt.keys, attempt.counted).await;
     }
 }
 
