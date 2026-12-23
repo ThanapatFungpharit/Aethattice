@@ -591,7 +591,7 @@ Rules from building the API (rev 20):
 - `If-Match` accepts `5` and `"5"`; without it the answer is `invalid_request` with `if_match_required`. Responses carry `version` in the body and no `ETag`.
 - A malformed ID in a path is `not_found`, as for a resource that does not exist.
 - A repeated request is recognized before it is authorized, so a caller gets the answer to what they did even if they could not do it any more. The outcome is stored in the transaction of the write. The consistency token is signed anew for each answer; if that fails after the commit, the answer is `outcome_unknown`.
-- The answer to a write shows the capabilities the caller has in the current projection; the answer to a creation shows those that the schema of the type gives the owner, or an editor if it was made through a link (§5.3; rev 28).
+- The answer to a write shows the capabilities the caller has in the current projection; the answer to a creation shows those that the schema of the type gives the owner, or an editor if it was made through a link (§5.3; rev 28). If they cannot be read, the list is empty and the failure is logged: the resource exists, so the request has succeeded.
 - A saga endpoint waits 5 s for the outcome before it answers `202`. `POST /bulk/move` always answers `202`.
 
 ### 8.2 Types
@@ -1116,6 +1116,7 @@ QA's reading of rev 27 found (all resolved in rev 28):
 | R27-3 an `anyone` link did not open for a member whose account was not projected yet | The opening waits for it (§5.3) |
 | R27-4 the answer to creating a file listed `create_child` | The permissions come from the schema of the type (§8.1) |
 | R27-5 the time between reading the policy and adding a guest to a group had no bound | Read within D_w (§8.6) |
+| R28-1 a creation answered without permissions, when they could not be read, left no trace | Logged; the empty list is stated (§8.1) |
 | R27-6 repeating the request for a member could bring back a guest who was removed at that moment | Under `deny` nothing is added (§8.6) |
 
 ## 16. QA findings not yet resolved

@@ -84,7 +84,8 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 **State (2026-12-20).** The slices and what each takes from the older local code are in `docs/design/M2-local-code-gap.md`.
 
 - Left: the run of the QA suite, the measurements of M2 §13, the QA review of slices 6 to 8, and the gate. The shell has not been tried in a real browser against the server.
-- **Open owner questions:** none. `N10` to `N12` were decided on 2026-12-23 (M2 §15, rev 27).
+- **Open owner questions:** none. `N10` to `N12` were decided on 2026-12-23 (M2 §15, rev 27; QA's findings on it are fixed in rev 28).
+- The web page of an opened link only shows the resource. Creating through an editor link works in the API, but has no button there yet.
 - A migration of the class `expand` cannot loosen a constraint: the migrator refuses it. Links for accounts have their own table for that reason.
 - API routes call the resources code only through `Writes::run` or a saga with an `Authorizer` (§4.5); `Authority::System` is for the system's own work.
 - Running the `control` role outside `--dev` needs two restricted database users, `[control.sources]` with `crates/cs-authz/sql/updater_source_grants.sql` and `[control.reconcilers]` with `crates/cs-authz/sql/reconciler_grants.*.sql`.

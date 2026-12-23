@@ -545,15 +545,7 @@ async fn links_ask_for_what_they_were_made_with() {
         .disable_user(api.tenant, member.id, None)
         .await
         .unwrap();
-    let mut last = String::new();
-    for _ in 0..200 {
-        last = sees_now(&api, visitor, &folder).await;
-        if last != "ok" {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert_eq!(last, "not_found");
+    assert_eq!(sees_now(&api, visitor, &folder).await, "unauthenticated");
 
     // Step-up for the public, none for the tenant.
     api.make_stale(&owner).await;
@@ -994,7 +986,7 @@ async fn whoever_creates_something_through_a_link_owns_it() {
         let secret = |token: &str| {
             let new = json!({ "parent_id": private["id"], "type": "drive.file", "name": audience });
             let call = api.call("POST", "/resources").with_token(token);
-            call.key(&format!("secret {audience}")).body(new)
+            call.key(&format!("secret-{audience}")).body(new)
         };
         let file = secret(&member.token).send().await.ok(201);
         assert!(can(&file, "own") && !can(&file, "create_child"), "{file}");
@@ -1010,7 +1002,7 @@ async fn whoever_creates_something_through_a_link_owns_it() {
         let id = made["link_share"]["id"].as_str().unwrap();
         let revoke = format!("{}/link-shares/{id}", path(&folder));
         api.call("DELETE", revoke).by(&owner).send().await.ok(200);
-        let late = create(visitor, "late").send().await;
+        let late = create(visitor, &format!("late-{audience}")).send().await;
         assert_eq!(late.problem(), "not_found");
         // Their own session has no context of it, so it may take a moment to appear.
         let mut seen = String::new();
