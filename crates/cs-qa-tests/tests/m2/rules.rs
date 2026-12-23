@@ -730,6 +730,12 @@ async fn no_guest_joins_a_group_while_external_sharing_is_forbidden() {
         got.refused(403, "permission_denied", "external_sharing_disabled");
         assert!(!is_in(&w, group, member).await, "{what}");
     }
+    // A group that does not exist is missing, as ever.
+    for (kind, member) in [("user", late), ("group", low)] {
+        w.by(admin, joining(&new_id(), kind, member))
+            .await
+            .not_found();
+    }
     // A repeated request is answered, and does not happen again.
     w.by(admin, left).await.expect(204);
     assert!(!is_in(&w, low, leaver).await);

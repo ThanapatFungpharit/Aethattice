@@ -3,7 +3,7 @@
 
 use crate::fx::{
     self, GUEST, MEMBER, Opts, R, U, World, after, delete, get, id, if_match, new_id, patch, post,
-    put, record, rfc3339_in,
+    put, rfc3339_in,
 };
 use crate::m1fx::Req;
 use crate::scn::{self, Org, own};
@@ -183,6 +183,13 @@ async fn the_answer_to_a_creation_lists_what_its_creator_may_do() {
                 ));
             }
         }
+    }
+    let new = post("/spaces", json!({ "name": fx::uniq("s") }));
+    let made = w.by(&o.alice, new).await.expect(201);
+    let read = w.read(&o.alice, &made.id()).await.expect(200);
+    let (said, found) = (capabilities(&made.body), capabilities(&read.body));
+    if said != found {
+        wrong.push(format!("core.space: answered {said:?}, read {found:?}"));
     }
     w.finish().await;
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -421,25 +428,32 @@ async fn a_creation_through_a_link_needs_the_link_and_its_member_until_the_end()
     w.finish().await;
 }
 
-/// §5.2: a link token is bound to the member's session, so it is worth nothing after that, for
-/// anything: also not for what needs no permission, like an operation or a repeated request.
+/// §5.2 (rev 28): a link token is bound to the member's session, so it is worth nothing after that,
+/// for anything: also not for what needs no permission, like an operation or a repeated request. If
+/// only the link has ended, the member still gets the answers to what they did (§8.1).
 #[tokio::test]
 async fn a_link_token_ends_with_the_session_it_was_opened_in() {
     let Some(w) = World::new(Opts::default()).await else {
         return;
     };
     let o = scn::org(&w).await;
-    let mut answered = Vec::new();
     for (cause, audience) in [
         ("session ended", "tenant"),
         ("session ended", "anyone"),
         ("member disabled", "tenant"),
         ("member disabled", "anyone"),
         ("link revoked", "tenant"),
+        ("link revoked", "anyone"),
     ] {
+        let what = format!("{cause}, {audience}");
         let user = w.user(o.tenant, &fx::uniq("member"), MEMBER).await;
+        let elsewhere = w.session(o.tenant, user.id).await;
         let (share, token) = link(&w, &o, &o.folder, "editor", audience).await;
         let visitor = open(&w, Some(&user), &token).await;
+        let nobody = match audience {
+            "anyone" => Some(open(&w, None, &token).await),
+            _ => None,
+        };
         let make = new_folder(&o.folder, &fx::uniq("n"), &new_id());
         let made = w.with_token(0, &visitor, make.clone()).await.expect(201);
         let item = made.id();
@@ -447,42 +461,74 @@ async fn a_link_token_ends_with_the_session_it_was_opened_in() {
         let rename = if_match(rename, made.version()).idem(&new_id());
         let context = made.context().unwrap();
         let renamed = w.with_token(0, &visitor, after(rename.clone(), &context));
-        renamed.await.expect(200);
+        let renamed = renamed.await.expect(200);
         let saga = last_operation(&w, o.tenant, &user, "resources.create").await;
-        w.with_token(0, &visitor, operation(&saga))
-            .await
-            .expect(200);
+        w.settle(o.tenant).await;
 
+        // The end of another session, and a refresh of this one, do not concern the token.
+        sign_out(&w, &elsewhere).await;
+        let refresh = format!(
+            "UPDATE sessions SET generation = generation + 1 WHERE session_id = '{}'",
+            user.session
+        );
+        w.exec(DomainId::Identity, &refresh).await;
+        w.with_token(0, &user.token, get("/me/sessions"))
+            .await
+            .refused(401, "unauthenticated", "");
+        let still = w.with_token(0, &visitor, operation(&saga)).await;
+        still.expect(200);
+
+        let third = w.session(o.tenant, user.id).await;
         match cause {
-            "session ended" => sign_out(&w, &user).await,
+            "session ended" => {
+                let end = delete(&format!("/me/sessions/{}", user.session));
+                assert!(w.by(&third, end).await.is_ok(), "{what}");
+            }
             "member disabled" => set_state(&w, &o, &user, "disabled").await,
             _ => {
                 w.unlink(&o.alice, &o.folder, &share).await.expect(200);
             }
         }
-        w.settle(o.tenant).await;
-        let read = w.with_token(0, &visitor, resource(&item)).await;
-        assert!([401, 404].contains(&read.status), "{cause}");
-        for (what, request) in [
+        let asked = [
             ("operation", operation(&saga)),
             ("repeated creation", make),
             ("repeated rename", rename),
-        ] {
-            let got = w.with_token(0, &visitor, request).await;
-            let line = format!("{cause}, {audience}: {what} {}", got.status);
-            record(&format!("link token after its end: {line}"));
-            // Who they are is still known when only the link has ended (§8.1).
-            if got.is_ok() && cause != "link revoked" {
-                answered.push(line);
+        ];
+        if cause == "link revoked" {
+            w.settle(o.tenant).await;
+            w.with_token(0, &visitor, resource(&item)).await.not_found();
+            for (request, status) in asked.iter().zip([200, 201, 200]) {
+                let got = w.with_token(0, &visitor, request.1.clone()).await;
+                assert_eq!(got.status, status, "{what}: {}: {}", request.0, got.text());
             }
+            let again = w.with_token(0, &visitor, asked[2].1.clone()).await;
+            assert_eq!(again.version(), renamed.version(), "{what}");
+            continue;
+        }
+        // At once, without waiting for the projection.
+        let read = w.with_token(0, &visitor, resource(&item)).await;
+        read.refused(401, "unauthenticated", "");
+        for (request, call) in asked {
+            let got = w.with_token(0, &visitor, call).await;
+            assert_eq!(got.status, 401, "{what}: {request}: {}", got.text());
+            got.refused(401, "unauthenticated", "");
+        }
+        let late = new_folder(&o.folder, "late", &new_id());
+        let late = w.with_token(0, &visitor, late).await;
+        late.refused(401, "unauthenticated", "");
+        // Whoever else uses the link goes on.
+        if let Some(nobody) = nobody {
+            w.with_token(0, &nobody, resource(&o.file))
+                .await
+                .expect(200);
         }
     }
     w.finish().await;
-    assert!(answered.is_empty(), "{answered:#?}");
 }
 
-/// §5.3, §7.6: a key counts for the member, with and without the link. It makes one thing, and a
-/// link shows with it nothing that it does not reach.
+/// §5.3 (rev 28): a key counts for the member, and what they did themselves is another request than
+/// the same through a link, or through another link. So a key makes one thing, and a link shows with
+/// it nothing that it does not reach.
 #[tokio::test]
 async fn a_key_is_the_members_with_and_without_the_link() {
     let Some(w) = World::new(Opts::default()).await else {
@@ -492,65 +538,97 @@ async fn a_key_is_the_members_with_and_without_the_link() {
     let bob = &o.bob;
     let carol = w.user(o.tenant, &fx::uniq("carol"), MEMBER).await;
     w.settle(o.tenant).await;
-    let direct = async |user: &U, request: Req| w.with_token(0, &user.token, request).await;
-    let mut shown = Vec::new();
-    for audience in AUDIENCES {
+    let ask = async |token: &str, request: &Req| w.with_token(0, token, request.clone()).await;
+    for (audience, second) in [("tenant", "anyone"), ("anyone", "tenant")] {
         let parent = own(&w.folder(&o.alice, &o.space, &fx::uniq("parent")).await);
+        w.share(&o.alice, &parent, bob, "editor").await;
         let (_, token) = link(&w, &o, &parent, "editor", audience).await;
+        let (_, other) = link(&w, &o, &parent, "editor", second).await;
         let visitor = open(&w, Some(bob), &token).await;
+        let other = open(&w, Some(bob), &other).await;
 
-        // Made through the link and repeated in every way: one thing.
+        // Made through the link. All three ways may create here, and only the first is repeated.
         let key = new_id();
         let make = new_folder(&parent, "once", &key);
-        let made = w.with_token(0, &visitor, make.clone()).await.expect(201);
+        let made = ask(&visitor, &make).await.expect(201);
         let again = open(&w, Some(bob), &token).await;
-        let again = w.with_token(0, &again, make.clone()).await.expect(201);
-        let without = direct(bob, make.clone()).await.expect(201);
-        assert_eq!([again.id(), without.id()], [made.id(), made.id()]);
+        assert_eq!(ask(&again, &make).await.expect(201).id(), made.id());
+        let changed = new_folder(&parent, "changed", &key);
+        for (token, request) in [
+            (&bob.token, &make),
+            (&other, &make),
+            (&visitor, &changed),
+            (&visitor, &new_folder(&o.space, "once", &key)),
+        ] {
+            let got = ask(token, request).await;
+            got.refused(422, "idempotency_mismatch", "");
+        }
+        assert_eq!(ask(&visitor, &make).await.expect(201).id(), made.id());
         assert_eq!(children(&w, &parent).await, 1);
-        let other = new_folder(&parent, "other", &key);
-        let other = w.with_token(0, &visitor, other).await;
-        other.refused(422, "idempotency_mismatch", "");
         // The same key of somebody else on the same link is another one.
         let carols = open(&w, Some(&carol), &token).await;
-        let hers = w.with_token(0, &carols, make.clone()).await.expect(201);
+        let hers = ask(&carols, &make).await.expect(201);
         assert_ne!(hers.id(), made.id());
         assert_eq!(hers.s("owner_id"), carol.id.to_string());
-        assert_eq!(children(&w, &parent).await, 2);
         if audience == "anyone" {
             let nobody = open(&w, None, &token).await;
-            let got = w.with_token(0, &nobody, make).await;
+            let got = ask(&nobody, &make).await;
             got.refused(403, "permission_denied", "");
         }
 
-        // Made without the link, where the link does not reach.
+        // Made without the link, here and where the link does not reach.
         let private = own(&w.space(bob, &fx::uniq("Private")).await);
-        let make = new_folder(&private, "secret", &new_id());
-        let made = direct(bob, make.clone()).await.expect(201);
-        w.settle(o.tenant).await;
-        let hidden = w.with_token(0, &visitor, resource(&made.id())).await;
-        hidden.not_found();
-        let got = w.with_token(0, &visitor, make).await;
-        if got.is_ok() {
-            shown.push(format!("{audience}: {}", got.text()));
+        for parent in [&parent, &private] {
+            let make = new_folder(parent, "directly", &new_id());
+            let made = ask(&bob.token, &make).await.expect(201);
+            for token in [&visitor, &other] {
+                let got = ask(token, &make).await;
+                got.refused(422, "idempotency_mismatch", "");
+                assert!(!got.text().contains(&made.id()), "{}", got.text());
+            }
+            assert_eq!(ask(&bob.token, &make).await.expect(201).id(), made.id());
         }
+        assert_eq!(children(&w, &parent).await, 3);
 
-        // Refused without the link, and asked again through it. The contract does not say which of
-        // the two answers this has; it is only recorded.
-        let make = new_folder(&parent, "refused first", &new_id());
-        direct(bob, make.clone()).await.not_found();
-        let got = w.with_token(0, &visitor, make).await;
-        record(&format!(
-            "key refused directly, then through a link ({audience}): {}",
-            got.status
-        ));
-        assert!([201, 404].contains(&got.status), "{}", got.text());
+        // Refused in one way, and then asked in the other.
+        let make = new_folder(&private, "refused through the link", &new_id());
+        ask(&visitor, &make).await.not_found();
+        let got = ask(&bob.token, &make).await;
+        got.refused(422, "idempotency_mismatch", "");
+        let make = new_folder(&parent, "refused directly", &new_id());
+        w.settle(o.tenant).await;
+        let dora = w.user(o.tenant, &fx::uniq("dora"), MEMBER).await;
+        w.settle(o.tenant).await;
+        ask(&dora.token, &make).await.not_found();
+        let doras = open(&w, Some(&dora), &token).await;
+        let got = ask(&doras, &make).await;
+        got.refused(422, "idempotency_mismatch", "");
+
+        // The same for a write in one transaction.
+        let item = made.id();
+        w.settle(o.tenant).await;
+        let version = w.current(bob, &item).await;
+        let rename = |name: &str, version: i64| {
+            let change = patch(&format!("/resources/{item}"), json!({ "name": name }));
+            if_match(change, version).idem(&new_id())
+        };
+        let direct = rename("directly", version);
+        let done = ask(&bob.token, &direct).await.expect(200);
+        for token in [&visitor, &other] {
+            let got = ask(token, &direct).await;
+            got.refused(422, "idempotency_mismatch", "");
+        }
+        let by_link = rename("through the link", done.version());
+        let done = ask(&visitor, &by_link).await.expect(200);
+        for token in [&bob.token, &other] {
+            let got = ask(token, &by_link).await;
+            got.refused(422, "idempotency_mismatch", "");
+        }
+        let again = ask(&visitor, &by_link).await.expect(200);
+        assert_eq!(again.version(), done.version());
+        assert_eq!(w.current(bob, &item).await, done.version());
     }
     w.finish().await;
-    assert!(
-        shown.is_empty(),
-        "shown through a link without access: {shown:#?}"
-    );
 }
 
 /// Rev 27: an `anyone` link names a member who opens it. They get no less than anybody would, and
@@ -614,26 +692,24 @@ async fn an_anyone_link_serves_its_members_like_everybody() {
         assert_eq!(got.status, 200, "{scheme}: {}", got.text());
     }
 
-    // Also somebody whose account the projection does not know yet: without their token the link
-    // opens. They may be asked to wait, but not told that there is no such link.
+    // Also somebody whose account the projection does not know yet: the opening waits for it (rev
+    // 28), and nobody else does.
     w.settle(o.tenant).await;
     let (_, for_members) = link(&w, &o, &o.folder, "editor", "tenant").await;
     w.updater.stop().await;
     let new = w.user(o.tenant, &fx::uniq("new"), MEMBER).await;
-    let early = opened(Some(&new)).await;
     opened(None).await.expect(200);
-    // The contract does not say what a link for members does then; it is only recorded.
-    let members = w.open(0, Some(&new), &for_members, None).await;
-    for (audience, got) in [("anyone", &early), ("tenant", &members)] {
-        record(&format!(
-            "link opened by a new member, not projected ({audience}): {} {}",
-            got.status,
-            got.code()
-        ));
+    let later = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        w.updater.start();
+    };
+    let members = w.open(0, Some(&new), &for_members, None);
+    let (early, members, ()) = tokio::join!(opened(Some(&new)), members, later);
+    for opened in [early, members] {
+        let visitor = opened.expect(200).s("access_token");
+        let make = new_folder(&o.folder, "by a new member", &new_id());
+        let made = w.with_token(0, &visitor, make).await.expect(201);
+        assert_eq!(made.s("owner_id"), new.id.to_string());
     }
-    w.updater.start();
-    w.settle(o.tenant).await;
-    opened(Some(&new)).await.expect(200);
     w.finish().await;
-    assert!([200, 503].contains(&early.status), "{}", early.text());
 }
