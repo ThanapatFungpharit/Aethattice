@@ -287,14 +287,22 @@ async fn of_two_errors_the_first_in_the_order_is_returned() {
     let leaving = own(&w.file(alice, &child, &uniq("leaving")).await);
     let leaving_now = w.trash_now(alice, &leaving).await;
     w.trash_now(alice, &child).await;
-    let in_place = bare("POST", &format!("/resources/{leaving}/restore"));
+    let in_place = |version| {
+        let request = bare("POST", &format!("/resources/{leaving}/restore"));
+        if_match(request, version)
+    };
     let again = wrong(
         &w,
         alice,
         vec![
             (
                 "restore in place, folder trashed",
-                if_match(in_place, leaving_now),
+                in_place(leaving_now),
+                TRASHED,
+            ),
+            (
+                "restore in place, folder trashed, old version",
+                in_place(WRONG),
                 TRASHED,
             ),
             (

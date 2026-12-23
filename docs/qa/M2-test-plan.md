@@ -25,7 +25,12 @@ QA tests are named `module::test`; run one with `cargo test -p cs-qa-tests --fea
 | Listing guarantees | `listing::stable_entries_are_listed_once_while_others_change`, `::listings_are_exact_while_the_layout_changes`, `::a_listing_follows_its_folder_and_its_reader` | `cs-resources/tests/batches.rs` `a_listing_is_exact_while_the_folder_is_rebucketed_and_changed` | written |
 | Freshness-sampling load | `load::sampling_and_activity_stay_within_their_budgets` (ignored) | — | written. Budget: 200 active tenants per `api` process; sampling query p99 ≤ 100 ms; ≤ 5 % of a database core, or ≤ 10 queries/s if the CPU cannot be measured |
 | Outbox activity churn | `load::sampling_and_activity_stay_within_their_budgets` (ignored) | — | written. Budget: poll p99 ≤ 100 ms under sustained writes, next to the sampling load |
-| Provisional policy values (`N8`) | the measurements above and `load::latencies` | — | open: each value needs a decision after the numbers exist |
+| Provisional policy values (`N8`) | the measurements above, `load::latencies`, and `load::folders::*` (ignored) for the bucketing threshold, the scan budget and the reconciler pass | — | open: proposals in `docs/qa/M2-gate.md` §5; the owner decides each with the numbers |
+| Consistency tokens and decisions, row 26-6 (§3.1) | `load::decisions::size_and_cost_of_consistency_tokens`, `::cache_hits_with_and_without_revocations`, `::checks_through_large_nested_groups`, `::a_cached_check_alone` (ignored) | — | written, not run. No budget: M2 records numbers for the dev host |
+| Metrics (§8.10) | `metering::every_metric_of_the_contract_is_emitted` | — | written, not run. Waits for the counter of late revocations and the further refusal reasons |
+| Loss of Valkey (§4.4, §8.10; rows 8.2-2, 18.5-1) | `valkey::decisions_stay_right_while_valkey_goes_and_comes_back`, `::rate_limits_hold_without_valkey`, `::callers_do_not_queue_for_a_silent_valkey` | `consumer.rs` `cached_permission_data_counts_only_at_its_version_and_only_when_genuine` | written, not run |
+| Bounded clock uncertainty at the api (row L.6-4) | `clocks::a_node_whose_clock_is_behind_refuses_in_time`, `::a_node_whose_clock_is_ahead_refuses_in_time` (the `cs` binary with a wall clock 20 s off) | — | written, not run |
+| Events of every change (row 4.6-1) | `events::every_change_of_access_tells_its_event`, `::every_change_of_a_resource_tells_its_event` | — | written, not run |
 | Hot spot, row 26-3 | `load::one_folder_against_many` (ignored) | — | written. Budget: p99 of one folder ≤ 5 × that of many folders; no wait for a single row (from `pg_locks`, every 50 ms) above half of the p99 |
 | Saga fault injection | `crash::*` (see §3) | `cs-resources/tests/sagas.rs`, `batches.rs` | written, with the limits in §3 |
 | Log scan | every world, at its end (`World::finish`); `logscan::secrets_do_not_reach_the_log`, `::the_scan_finds_every_kind` | — | written. Covers the logs of the in-process nodes, not those of the binary |
@@ -40,9 +45,9 @@ QA tests are named `module::test`; run one with `cargo test -p cs-qa-tests --fea
 | 3 | `stale::a_takeover_makes_no_node_stale_and_loses_nothing`; the old writer in `::a_node_that_cannot_prove_it_is_current_refuses` | `writer.rs` `one_claim_wins_…`, `control.rs` | written |
 | 4 | `cross_tenant::tokens_work_only_where_they_were_issued_for` | `context.rs`, `cs-authz/tests/listing.rs` | written |
 | 5 | `hierarchy::crossing_moves_never_make_a_cycle`; depth over HTTP: `load::nothing_gets_deeper_than_the_limit` (ignored, takes minutes) | `cs-resources/tests/hierarchy.rs` `concurrent_moves_never_form_a_cycle`, `depth_is_limited_the_same_way_for_create_move_and_restore` | written |
-| 6 | `load::mass_revocation_beside_another_tenant` (ignored) | — | written. It records the numbers and asserts no bound |
-| 7 | `stale::a_takeover_works_at_the_shortest_staleness` | `cs/tests/cli.rs` `check_config_names_the_failing_timing_inequality` | in part: it runs with the fastest heartbeat (h = 100 ms), not with the slowest allowed one (h = 450 ms with q = p = m = c = 50 ms and L_p ≥ 650 ms) |
-| 8 | `reconcile::a_wrong_projection_ends_with_the_next_pass` | `cs-authz/tests/reconcile.rs` `a_wrong_projection_is_found_repaired_and_announced`, `lost_provisioning_is_requested_again_and_journal_gaps_are_reported`; `cs-resources/tests/journal.rs` `lost_entries_and_removed_positions_are_reported` | written. That a reader is refused the range of a gap is tested by the engineers only: M2 has no endpoint that reads the journal |
+| 6 | `load::mass_revocation_beside_another_tenant` (ignored) | — | written. Budget (TL, G-4): p99 of the other tenant ≤ 5 × its p99 alone; the assertion is new and has not run |
+| 7 | `stale::a_takeover_works_at_the_shortest_staleness` (h = 100 ms), `::a_takeover_works_with_the_slowest_heartbeat` (h = 450 ms, q = p = m = c = 50 ms, L_p = 800 ms) | `cs/tests/cli.rs` `check_config_names_the_failing_timing_inequality` | written; the second one not run |
+| 8 | `reconcile::a_wrong_projection_ends_with_the_next_pass`, `::a_range_of_the_journal_with_a_loss_is_not_served` | `cs-authz/tests/reconcile.rs` `a_wrong_projection_is_found_repaired_and_announced`, `lost_provisioning_is_requested_again_and_journal_gaps_are_reported`; `cs-resources/tests/journal.rs` `lost_entries_and_removed_positions_are_reported` | written; `::a_range_of_the_journal_with_a_loss_is_not_served` not run. It reads the journal through the crate, because M2 has no endpoint that does |
 | 9 | `sharing::administration_needs_a_fresh_authentication` | `api.rs` `administrators_manage_users_groups_roles_and_policy` | written |
 | 10 | `sharing::links_open_only_for_whom_they_are`, `::opening_links_is_limited_for_each_source`; the altered tenant segment in `cross_tenant::tokens_work_only_where_they_were_issued_for` | `api.rs` `links_ask_for_what_they_were_made_with` | written |
 | 11 | `hierarchy::what_the_trash_refuses` | — | written. The locks are set by SQL: M2 has no endpoint for them |
@@ -50,13 +55,13 @@ QA tests are named `module::test`; run one with `cargo test -p cs-qa-tests --fea
 | 13 | `sharing::guests_and_policies` | `api.rs` `guests_see_only_whom_they_work_with` | written |
 | 14 | `revocation::no_write_commits_after_the_revocation`, `::an_old_projection_lets_no_write_through` | `api.rs` `a_write_through_a_link_that_is_revoked_meanwhile_is_refused` | written |
 | 15 | `revocation::what_expires_is_refused_in_time` | `reconcile.rs` `shares_and_links_end_when_their_time_is_over` | written |
-| 16 | — | `cli.rs` `check_config_names_the_failing_timing_inequality` | engineers |
+| 16 | `config.rs` `revocation_staleness_s_range_enforced` | `cli.rs` `check_config_names_the_failing_timing_inequality` | written (M0 suite) |
 | 17 | `load::sampling_and_activity_stay_within_their_budgets` (ignored) | — | written; budget as in §1 |
 | 18 | `hierarchy::edits_of_a_folder_do_not_notice_what_is_created_below` | `hierarchy.rs` `creating_below_a_folder_never_changes_its_version` | written |
-| 19 | `sharing::links_open_only_for_whom_they_are`; session revoke in `revocation::revocations_of_identities_reach_every_node_in_time` | `api.rs` `links_ask_for_what_they_were_made_with` (in part) | written |
-| 20 | — | `cs-authz/tests/updater.rs` `old_events_are_found_and_a_late_delete_loses_nothing` | engineers |
-| 21 | — | the same test | engineers |
-| 22 | — | `cli.rs` `check_config_names_the_failing_timing_inequality` | engineers |
+| 19 | `sharing::links_open_only_for_whom_they_are`; session revoke in `revocation::revocations_of_identities_reach_every_node_in_time`; the decision alone, without the check of the session, in `::a_link_ends_with_the_session_that_opened_it` | `api.rs` `links_ask_for_what_they_were_made_with` (in part) | written; the last one not run |
+| 20 | `activity::a_late_delete_hides_no_new_event` | `cs-authz/tests/updater.rs` `old_events_are_found_and_a_late_delete_loses_nothing` | written, not run |
+| 21 | `activity::events_from_before_the_upgrade_are_found` | the same test | written, not run |
+| 22 | `config.rs` `timings_that_cannot_keep_the_bound_are_refused_by_name` | `cli.rs` `check_config_names_the_failing_timing_inequality` | written, not run |
 | 23 | `revocation::an_old_projection_lets_no_write_through` | `context.rs` `a_read_with_the_token_of_a_revocation_never_sees_the_time_before_it` | written |
 | 24 | `hierarchy::no_move_commits_after_the_policy_forbids_it` | `hierarchy.rs` `a_move_and_a_policy_change_wait_for_each_other`, `cross_space_moves_need_both_space_policies` | written |
 | 25 | `hierarchy::what_the_trash_refuses` | `hierarchy.rs` `only_shared_spaces_can_be_trashed_and_a_restore_checks_the_version` | written |
@@ -66,10 +71,12 @@ QA tests are named `module::test`; run one with `cargo test -p cs-qa-tests --fea
 | 29 | `crash::a_refused_creation_keeps_its_problem_through_crashes` (refused at P) | `sagas.rs` `a_refused_creation_keeps_its_problem_and_leaves_nothing` (S1) | written |
 | 30 | `crash::a_repeated_creation_gets_the_first_answer` | `sagas.rs` `a_request_creates_once_and_repeats_its_answer` | written |
 | 31 | `crash::a_repeated_creation_gets_the_first_answer` | `sagas.rs` `an_outdated_decision_is_taken_again_once_for_each_step` | written |
-| 32 | `existence::who_sees_a_resource_learns_what_is_wrong` (some pairs) | `hierarchy.rs` `errors_are_reported_in_the_order_of_the_contract` | written |
-| 33 | `listing::a_full_folder_gets_more_buckets_by_itself` (bounds the number of reports; does not tell the two triggers apart) | `hierarchy.rs` `entries_follow_the_bucket_layout_and_full_folders_are_reported_once_per_window` | written |
+| 32 | `order::of_two_errors_the_first_in_the_order_is_returned` (each two neighbours that one request can meet, and some further apart), `existence::who_sees_a_resource_learns_what_is_wrong` | `hierarchy.rs` `errors_are_reported_in_the_order_of_the_contract` | written; `order::*` not run |
+| 33 | `listing::a_full_folder_gets_more_buckets_by_itself` (bounds the number of reports), `::each_trigger_is_reported_once_in_a_window` | `hierarchy.rs` `entries_follow_the_bucket_layout_and_full_folders_are_reported_once_per_window` | written; the second one not run |
 
-The M0 additions at the end of §13.1 are covered by `cs-db/tests/db.rs`: `activity_row_commits_with_its_event_or_not_at_all`, `concurrent_append_and_delete_never_leave_an_event_without_a_row`, `late_delete_with_lower_applied_position_removes_nothing_new`, `activity_poll_reads_the_shard_index_never_a_sequential_scan`. The contract asks for them in `cs-qa-tests`, which has none.
+The M0 additions at the end of §13.1 are in `crates/cs-qa-tests/tests/outbox.rs`: `an_activity_row_commits_with_its_event_or_not_at_all`, `an_append_beside_a_delete_never_leaves_an_event_without_a_row`, `a_late_delete_removes_nothing_new`, `the_activity_poll_reads_its_index`. They are written and have not been run. The engineers' tests for the same points are in `cs-db/tests/db.rs`.
+
+"Not run" in this table: written on 2026-12-24 while the functional suite was running on 1889fd4, and only compiled and linted (clippy) since. One pair of errors has no test, because §7.5 can be read both ways: moving a space with a wrong version (`precondition_failed`, or `invalid_request` because a space has no parent).
 
 ## 3. Saga fault injection
 
@@ -98,7 +105,8 @@ Dev host: one machine, one NVMe, one failure domain. On mains power, nothing els
 ```sh
 export CS_REQUIRE_DB=1 CS_TEST_DATABASE_URL=postgres://yugabyte@localhost:5433/yugabyte \
   CS_TEST_VALKEY_URL=redis://localhost:6379
-# 1. The suite, three times in a row.
+# 1. The suite, three times in a row. `clocks::*` starts the binary, so it has to be current.
+cargo build -p cs
 cargo test -p cs-qa-tests --features m2-contract --test m2 -- --test-threads=2
 # 2. The revocation bound with the gate's sample size.
 CS_QA_REVOCATIONS=100 cargo test --release -p cs-qa-tests --features m2-contract --test m2 -- \
