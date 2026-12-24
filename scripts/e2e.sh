@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end suite (M1 identity, M2 workspace): the real web SDK (@cs/sdk + opaque-wasm) against a real `cs serve --dev`.
 # Usage: scripts/e2e.sh            (called by scripts/ci.sh --with-db)
+#        scripts/e2e.sh --browser  (not part of scripts/ci.sh) the same stack, but instead of the SDK suite the built
+#                                  shell in a real Firefox: web/e2e/browser/. Needs Firefox (CS_E2E_FIREFOX, default
+#                                  /usr/bin/firefox) and openssl. Screenshots: target/e2e/run/screenshots.
 #
 # Needs the dev YugabyteDB (localhost:5433) and Valkey (localhost:6379) of dev/docker-compose.yml; it never
 # starts or restarts them. Each domain is one dedicated database per KMS root key,
@@ -13,6 +16,27 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
+
+browser=0
+case "${1:-}" in
+  "") ;;
+  --browser) browser=1 ;;
+  *)
+    echo "usage: scripts/e2e.sh [--browser]" >&2
+    exit 2
+    ;;
+esac
+FIREFOX="${CS_E2E_FIREFOX:-/usr/bin/firefox}"
+if [[ $browser -eq 1 ]]; then
+  if [[ ! -x "$FIREFOX" ]]; then
+    echo "e2e: --browser needs Firefox, and $FIREFOX is not there (install it, or set CS_E2E_FIREFOX)" >&2
+    exit 1
+  fi
+  if ! command -v openssl >/dev/null; then
+    echo "e2e: --browser needs openssl, to make the certificate of the test origin" >&2
+    exit 1
+  fi
+fi
 
 YB="${CS_E2E_YB_CONTAINER:-${CS_DEV_YB_CONTAINER:-cs-dev-yugabyte-1}}"
 DB_HOST_URL="${CS_E2E_DB_URL:-postgres://yugabyte@localhost:5433}"
@@ -80,6 +104,11 @@ rate_limit_source_per_min = 1000
 rate_limit_account_per_min = 100
 dpop_first_party_required = 1
 EOF
+if [[ $browser -eq 1 ]]; then
+  # The browser suite decides itself when a sign-in counts as old (it ages the session in the database), so a slow
+  # run is not asked for the password at other moments.
+  echo "step_up_window_secs = 3600" >>"$cfg"
+fi
 
 reset="${CS_E2E_RESET:-0}"
 [[ -f "$work/kms/root.key" ]] || "$CS" init-kms --config "$cfg" >/dev/null
@@ -110,15 +139,33 @@ new_tenant() {
   [[ -n "$tenant" && -n "$user" && -n "$link" ]] || { echo "e2e: cs admin output not understood" >&2; return 1; }
   echo "$tenant $login $link"
 }
-identity=$(new_tenant identity)
-workspace=$(new_tenant workspace)
-read -r TENANT LOGIN LINK <<<"$identity"
-read -r WS_TENANT WS_LOGIN WS_LINK <<<"$workspace"
+if [[ $browser -eq 1 ]]; then
+  first=$(new_tenant browser)
+  read -r TENANT LOGIN LINK <<<"$first"
+else
+  identity=$(new_tenant identity)
+  workspace=$(new_tenant workspace)
+  read -r TENANT LOGIN LINK <<<"$identity"
+  read -r WS_TENANT WS_LOGIN WS_LINK <<<"$workspace"
+fi
 
 echo "== e2e: cs serve --dev on 127.0.0.1:$PORT"
 "$CS" serve --config "$cfg" --dev >"$run/serve.log" 2>&1 &
 pid=$!
-trap 'kill $pid 2>/dev/null; wait $pid 2>/dev/null || true' EXIT
+tmp="$run/tmp"
+cleanup() {
+  # The suite ends its Firefox itself; this is for a suite that was killed. The process group is taken from the file
+  # only while its leader still runs with this run's profile.
+  if [[ -f "$tmp/firefox.pid" ]]; then
+    local ff
+    ff=$(<"$tmp/firefox.pid")
+    if tr '\0' ' ' 2>/dev/null <"/proc/$ff/cmdline" | grep -qF -- "$tmp/"; then kill -KILL -- "-$ff" 2>/dev/null || true; fi
+  fi
+  rm -rf "$tmp"
+  kill $pid 2>/dev/null || true
+  wait $pid 2>/dev/null || true
+}
+trap cleanup EXIT
 for _ in $(seq 1 120); do
   curl -fsS "http://127.0.0.1:$PORT/readyz" >/dev/null 2>&1 && break
   kill -0 $pid 2>/dev/null || { echo "e2e: cs serve exited"; tail -40 "$run/serve.log"; exit 1; }
@@ -126,11 +173,22 @@ for _ in $(seq 1 120); do
 done
 curl -fsS "http://127.0.0.1:$PORT/readyz" >/dev/null || { echo "e2e: cs serve not ready"; tail -40 "$run/serve.log"; exit 1; }
 
-echo "== e2e: vitest (web/e2e)"
 status=0
-(cd web && CS_E2E_UPSTREAM="http://127.0.0.1:$PORT" CS_E2E_DOMAIN="$DOMAIN" CS_E2E_TENANT="$TENANT" \
-  CS_E2E_LOGIN="$LOGIN" CS_E2E_SETUP_LINK="$LINK" \
-  CS_E2E_WS_TENANT="$WS_TENANT" CS_E2E_WS_LOGIN="$WS_LOGIN" CS_E2E_WS_SETUP_LINK="$WS_LINK" npm run --silent test:e2e) || status=$?
+if [[ $browser -eq 1 ]]; then
+  echo "== e2e: build the shell"
+  (cd web && npm run --silent build)
+  mkdir -p "$tmp"
+  echo "== e2e: vitest (web/e2e/browser)"
+  (cd web && CS_E2E_UPSTREAM="http://127.0.0.1:$PORT" CS_E2E_DOMAIN="$DOMAIN" CS_E2E_TENANT="$TENANT" \
+    CS_E2E_LOGIN="$LOGIN" CS_E2E_SETUP_LINK="$LINK" CS_E2E_FIREFOX="$FIREFOX" CS_E2E_DIST="$root/web/apps/shell/dist" \
+    CS_E2E_TMP="$tmp" CS_E2E_SCREENSHOTS="$run/screenshots" CS_E2E_YB_CONTAINER="$YB" \
+    CS_E2E_IDENTITY_DB="cs_e2e_identity_$KEY" npm run --silent test:browser) || status=$?
+else
+  echo "== e2e: vitest (web/e2e)"
+  (cd web && CS_E2E_UPSTREAM="http://127.0.0.1:$PORT" CS_E2E_DOMAIN="$DOMAIN" CS_E2E_TENANT="$TENANT" \
+    CS_E2E_LOGIN="$LOGIN" CS_E2E_SETUP_LINK="$LINK" \
+    CS_E2E_WS_TENANT="$WS_TENANT" CS_E2E_WS_LOGIN="$WS_LOGIN" CS_E2E_WS_SETUP_LINK="$WS_LINK" npm run --silent test:e2e) || status=$?
+fi
 if [[ $status -ne 0 ]]; then
   echo "e2e: FAILED; server log tail ($run/serve.log):"
   grep -v "DEV-ONLY SECRET" "$run/serve.log" | tail -40
