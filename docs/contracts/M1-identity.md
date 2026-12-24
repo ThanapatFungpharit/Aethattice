@@ -1,4 +1,4 @@
-# M1 Contracts: Identity (FROZEN rev 21)
+# M1 Contracts: Identity (FROZEN rev 22)
 
 - Status: **frozen for M1**, revision 3 (owner approval 2026-11-24, after the M0 gate passed and QA reviewed rev 1). Changes require Team Leader approval and a changelog entry at the bottom of this file.
 - Spec: §5 (all), §3.5, §6.8, §15.4, §21.3, App. A, D, E, J.4. Errata: C8, C11, C13 (spec v2.4.3).
@@ -327,7 +327,9 @@ Every M1 endpoint publishes its possible codes in the OpenAPI document (App. G.5
   - uses the refresh cookie;
   - serializes refreshes;
   - implements the "unauthenticated → refresh once → retry once" hook from M0, skipping the refresh for `step_up_required` (§2.3);
-  - serializes refreshes across tabs (§3 `[R1]`).
+  - serializes refreshes across tabs (§3 `[R1]`);
+  - (rev 22) goes on with the browser's session after a page load, because the access token does not survive one: it refreshes once if the browser holds a DPoP key for the session, and without a key it asks the server nothing;
+  - (rev 22) notes the `Idempotency-Key` of a refresh in `localStorage` before sending it and removes it when the answer is known. The next refresh, by whichever page or tab, repeats an unanswered one with its key, so that a reload in the middle of a refresh is a lost response (§3 `[R1]`) and not reuse. The key is no secret: it is of use only together with the refresh cookie and the DPoP key.
 
 ## 8. Policy ranges (owner-approved, erratum C13) `[R11]`
 
@@ -376,3 +378,4 @@ These ranges were not in the spec. The owner approved them on 2026-11-24 togethe
 - 2026-12-22 rev 19 (TL, from building the M2 admin API; M2 rev 20 §8.6, §8.9): a setup link has a purpose. `first_admin` is the link of `cs admin setup-link` and makes its user the first administrator; `account` is the link an administrator issues over HTTP and gives no role. `identity.setup_link.completed` carries the purpose. Access tokens carry `av` as `[global, tenant]`, and a token with older epochs than the server knows is refused with `unauthenticated`. Links with the purpose `account` have their own table `account_links` (as `setup_links`, without `purpose`): the migration stays additive, and a process of the version before finds no such link instead of taking it for one that makes an administrator. A user has at most one active link in both tables together. Migration `0105_directory` adds the table and the indexes of the directory. Not yet reviewed by QA.
 - 2026-12-23 rev 20 (TL, from the QA review of M2, S68-F1; M2 rev 23): M1 gave every setup link the purpose `first_admin`, so the purpose alone does not say that its user becomes an administrator. `setup_links` gets `grants_admin` (default false), true only for links that `cs admin setup-link` issues from M2 on, and `identity.setup_link.completed` carries it; events without it grant nothing. Disabling a user also revokes their active setup links.
 - 2026-12-24 rev 21 (TL, QA findings G-8 and G-9 for the M2 gate): with a Valkey that accepts connections but does not answer, requests waited for one try to connect after another; now they share one (§5). A link password attempt that is taken back is taken from the window in which it was counted (M2 §5.2).
+- 2026-12-24 rev 22 (TL, from the browser test of M2): the SDK stays signed in after a reload and in a new tab, and a refresh cut off by a reload is repeated with its key (§7). No change of the server.

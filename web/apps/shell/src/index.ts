@@ -56,3 +56,5 @@ app.links = links;
 app.credentials = browserCredentials();
 app.showDevLink = import.meta.env.DEV;
 document.body.appendChild(app);
+// After a reload, and in a new tab, whoever was signed in still is.
+void app.resume();
