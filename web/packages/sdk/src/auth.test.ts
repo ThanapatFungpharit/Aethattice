@@ -13,6 +13,7 @@ import {
   noAuthChannel,
   noCrossTabLock,
   parseAuthChannelMessage,
+  storageRefreshMarker,
   webLocksRefreshLock,
   type AuthChannel,
   type AuthChannelMessage,
@@ -24,6 +25,7 @@ import {
   type StorageLike,
 } from "./auth";
 import { ApiClient } from "./client";
+import { DpopKeyManager, memoryDpopKeyStore } from "./dpop";
 import { ApiError, type Problem } from "./problem";
 import { RetryPolicy, systemClock, type Clock } from "./retry";
 
@@ -665,6 +667,117 @@ describe("broadcast delivered after the lock release (WEB.M1-1, M1 §3 [R1], CI 
       expect(server.calls.map((c) => c.cookie)).toEqual(["rt-0", "rt-1"]);
     });
   }
+});
+
+describe("a page that is loaded again (M1 §3 [R1], §7)", () => {
+  /** One browser: what a reload keeps is the cookie (in `server`), the storage and the DPoP key store. */
+  function browser(server = new FakeRefreshServer()) {
+    const storage = new MemoryStorage();
+    const locks = new FakeLockManager();
+    const store = memoryDpopKeyStore();
+    const load = (transport: RefreshTransport = server.transport()): AuthSession =>
+      new AuthSession({
+        transport,
+        lock: webLocksRefreshLock(locks, REFRESH_LOCK_NAME, storage),
+        channel: noAuthChannel,
+        idempotencyKeyFactory: keys,
+        dpop: new DpopKeyManager({ store }),
+      });
+    return { server, storage, store, load, signIn: () => new DpopKeyManager({ store }).rotate() };
+  }
+  const SENT = `${REFRESH_LOCK_NAME}:sent`;
+
+  it("goes on with the session while its DPoP key is stored", async () => {
+    const b = browser();
+    await b.signIn();
+    const page = b.load();
+    expect(await page.resume()).toBe(true);
+    expect(page.state).toEqual({ authenticated: true, sessionId: "sess-1" });
+    // It holds a token now: asking again costs nothing.
+    expect(await page.resume()).toBe(true);
+    expect(b.server.calls).toHaveLength(1);
+  });
+
+  it("asks the server nothing without a DPoP key, or when the key cannot be read", async () => {
+    const b = browser();
+    expect(await b.load().resume()).toBe(false);
+    const broken = new DpopKeyManager({ store: { ...b.store, get: () => Promise.reject(new Error("no IndexedDB")) } });
+    const page = new AuthSession({ transport: b.server.transport(), lock: noCrossTabLock, channel: noAuthChannel, dpop: broken });
+    expect(await page.resume()).toBe(false);
+    expect(b.server.calls).toHaveLength(0);
+  });
+
+  it("is signed out when the session has ended, and the next load does not ask again", async () => {
+    const b = browser();
+    await b.signIn();
+    b.server.revoked = true;
+    expect(await b.load().resume()).toBe(false);
+    expect(await b.load().resume()).toBe(false);
+    expect(b.server.calls).toHaveLength(1);
+  });
+
+  it("repeats a refresh whose answer the last page did not live to see with its key, so it is not taken for theft", async () => {
+    const b = browser();
+    await b.signIn();
+    let served = (): void => undefined;
+    const atServer = new Promise<void>((r) => (served = r));
+    // The server rotates the cookie; the page goes away, its lock with it, and the new cookie never arrives.
+    const cutOff: RefreshTransport = {
+      refresh: async (key) => {
+        const old = b.server.jar;
+        await b.server.refresh(key);
+        b.server.jar = old;
+        served();
+        throw apiError("unavailable", 503, true);
+      },
+    };
+    expect(await b.load(cutOff).resume()).toBe(false);
+    await atServer;
+    const key = b.server.calls[0]?.key;
+    expect(b.storage.getItem(SENT)).toBe(key);
+
+    const page = b.load();
+    expect(await page.resume()).toBe(true);
+    expect(b.server.calls.map((c) => [c.key, c.cookie])).toEqual([
+      [key, "rt-0"],
+      [key, "rt-0"],
+    ]);
+    expect(b.server.reuseDetected).toBe(0);
+    // Answered: the key is forgotten, and the next refresh has its own.
+    expect(b.storage.getItem(SENT)).toBeNull();
+    expect(await page.refresh()).toBe(true);
+    expect(b.server.calls[2]?.key).not.toBe(key);
+  });
+
+  it("notes the key before the request is sent, and forgets it after a refusal but not after a retryable failure", async () => {
+    const b = browser();
+    await b.signIn();
+    const noted: (string | null)[] = [];
+    const failing = (e: ApiError): RefreshTransport => ({
+      refresh: (key) => {
+        noted.push(b.storage.getItem(SENT) === key ? "noted" : null);
+        return Promise.reject(e);
+      },
+    });
+    expect(await b.load(failing(apiError("unavailable", 503, true))).resume()).toBe(false);
+    expect(b.storage.getItem(SENT)).not.toBeNull();
+    expect(await b.load(failing(apiError("unauthenticated", 401, false))).resume()).toBe(false);
+    expect(b.storage.getItem(SENT)).toBeNull();
+    expect(noted).toEqual(["noted", "noted"]);
+  });
+
+  it("works without storage, and does not send a stored value that is not a key", () => {
+    const refused = (): never => {
+      throw new Error("storage is disabled");
+    };
+    const none = storageRefreshMarker({ getItem: refused, setItem: refused, removeItem: refused }, "x");
+    none.sent("k");
+    none.sent(undefined);
+    expect(none.unanswered()).toBeUndefined();
+    const storage = new MemoryStorage();
+    storage.setItem("x:sent", "not a key\n");
+    expect(storageRefreshMarker(storage, "x").unanswered()).toBeUndefined();
+  });
 });
 
 describe("environment selection", () => {

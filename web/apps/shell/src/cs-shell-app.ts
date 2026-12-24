@@ -4,6 +4,7 @@ import "@cs/components";
 import { LocaleController } from "@cs/components";
 import {
   MFA_ENROLMENT_SCOPE,
+  getMe,
   isStepUpRequired,
   t,
   type AdminAccess,
@@ -47,6 +48,10 @@ type Route =
 
 /** Routes that need a signed-in user with the resource API. */
 const WORKSPACE_ROUTES: ReadonlySet<Route> = new Set(["admin", "trash", "resource"]);
+/** Routes that look different to someone who is signed in, so they wait until that is known. */
+const SESSION_ROUTES: ReadonlySet<Route> = new Set([...WORKSPACE_ROUTES, "sign-in", "account", "security", "enrol", "link"]);
+/** Pages that sign someone in. They announce it themselves (`cs-signed-in`) when they are done. */
+const SIGN_IN_PAGES = "cs-sign-in-page, cs-register-page, cs-recovery-page";
 
 const REGISTER_PREFIX = "#/register/";
 const RECOVER_PREFIX = "#/recover/";
@@ -123,6 +128,7 @@ export class CsShellApp extends LitElement {
     resourceUrn: { state: true },
     appId: { state: true },
     here: { state: true },
+    resuming: { state: true },
   };
 
   static override styles = css`
@@ -300,7 +306,12 @@ export class CsShellApp extends LitElement {
   declare appId: string;
   /** Current location (path + hash), for aria-current in the rail. */
   declare here: string;
+  /** The page has just been loaded and finds out whether this browser has a session. */
+  declare resuming: boolean;
 
+  /** The session `user` belongs to. */
+  private userSession: string | undefined;
+  private identifying: { readonly sid: string; readonly done: Promise<void> } | undefined;
   private abort: AbortController | undefined;
   private unsubscribeSession: (() => void) | undefined;
   /** The session whose administration access is known or being found out. */
@@ -359,6 +370,7 @@ export class CsShellApp extends LitElement {
     this.resourceUrn = "";
     this.appId = "";
     this.here = "";
+    this.resuming = false;
     new LocaleController(this);
   }
 
@@ -376,8 +388,11 @@ export class CsShellApp extends LitElement {
       // Rev 8: a session that ended (revoked, reuse, refresh refused) goes back to sign-in.
       if (!s.authenticated && this.user !== undefined) {
         this.user = undefined;
+        this.userSession = undefined;
         if (this.route === "account" || this.route === "security" || this.route === "enrol") this.navigate("#/sign-in");
       }
+      // Signed in from another tab: a sign-in on this page is still busy when the session starts.
+      if (s.authenticated && this.renderRoot.querySelector<HTMLElement & { busy: boolean }>(SIGN_IN_PAGES)?.busy !== true) void this.identify();
       this.requestUpdate();
     });
     void this.refreshReadiness();
@@ -492,6 +507,7 @@ export class CsShellApp extends LitElement {
 
   private onSignedIn(e: CustomEvent<SignedInUser>): void {
     this.user = e.detail;
+    this.userSession = this.identity?.session.state.sessionId;
     this.setupToken = "";
     this.recoveryToken = "";
     // Rev 11: an enrolment-only session (scope read for routing only, never trusted) goes to forced enrolment.
@@ -516,10 +532,49 @@ export class CsShellApp extends LitElement {
     };
   }
 
+  /**
+   * Call once when the page has been loaded: goes on with the session this browser has, if any (M1 §3, §7: the
+   * access token does not survive a reload, the refresh cookie does). Resolves when it is known who is signed in.
+   */
+  async resume(): Promise<void> {
+    const session = this.identity?.session;
+    if (!session) return;
+    this.resuming = true;
+    try {
+      if (await session.resume()) await this.identify();
+    } finally {
+      this.resuming = false;
+    }
+    await this.updateComplete;
+  }
+
+  /** Finds out whose session this tab has got without a sign-in on this page. */
+  private identify(): Promise<void> {
+    const session = this.identity?.session;
+    const client = this.authedClient;
+    const sid = session?.state.sessionId;
+    if (!session || !client || sid === undefined || sid === this.userSession) return Promise.resolve();
+    if (this.identifying?.sid === sid) return this.identifying.done;
+    const find = async (): Promise<void> => {
+      // The login is needed for a step-up. If it cannot be read now the session is still good for everything else.
+      const me = await getMe(client).catch(() => undefined);
+      if (session.state.sessionId !== sid || this.userSession === sid) return;
+      this.user = { tenant: me?.tenant_id ?? session.tenantId ?? "", login: me?.login ?? "" };
+      this.userSession = sid;
+      if (session.scope === MFA_ENROLMENT_SCOPE) this.navigate("#/enrol");
+    };
+    const done = find().finally(() => {
+      if (this.identifying?.sid === sid) this.identifying = undefined;
+    });
+    this.identifying = { sid, done };
+    return done;
+  }
+
   private readonly stepUpRunner = <T,>(op: () => Promise<T>): Promise<T> => this.runWithStepUp(op);
 
   private onSignedOut(): void {
     this.user = undefined;
+    this.userSession = undefined;
     this.navigate("#/sign-in");
   }
 
@@ -552,7 +607,7 @@ export class CsShellApp extends LitElement {
                 >${t("shell.launcher")}</cs-button
               >
             </li>
-            ${this.identity
+            ${this.identity && !this.resuming
               ? this.signedIn
                 ? html`<li><a href="/#/account">${t("auth.account_link")}</a></li>
                     <li><a href="/#/security">${t("security.link")}</a></li>`
@@ -622,6 +677,7 @@ export class CsShellApp extends LitElement {
 
   private renderRoute(): TemplateResult {
     const id = this.identity;
+    if (this.resuming && SESSION_ROUTES.has(this.route)) return html`<cs-spinner label=${t("browser.loading")}></cs-spinner>`;
     switch (this.route) {
       case "dev-errors":
         return html`<cs-dev-errors></cs-dev-errors>`;
