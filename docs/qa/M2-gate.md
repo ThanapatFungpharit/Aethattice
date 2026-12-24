@@ -237,7 +237,7 @@ Dev host, one NVMe, one failure domain. "not run" means that there is no complet
 | §13 provisional values | Values that no measurement can confirm need a decision by the owner (§5) |
 | §13.1 no. 8, "stops serving that range" | The test reads the journal through the crate. M2 has no endpoint that does |
 | §13.1 no. 11 | The locks are set with SQL. M2 has no endpoint for them |
-| §13.1 no. 32 | One pair of errors is not tested, because contract §7.5 can be read both ways: moving a space with a wrong version. It waits for a ruling (§9.3, G-10) |
+| §13.1 no. 32 | The last pair of errors, moving a space with a wrong version, has its case since the ruling on G-10 (§9.3); not run |
 | §13 log scan | Covers the nodes in the test process, not the logs of the `cs` binary for M2 |
 | §13 saga fault injection | The crash test of the rebucket has one batch. More only in the engineers' `batches.rs` |
 | §8.10 revocation lag, "denial" | No server can see it (contract §8.10). §4.1 measures it from outside |

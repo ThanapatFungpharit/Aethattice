@@ -226,7 +226,12 @@ async fn of_two_errors_the_first_in_the_order_is_returned() {
                 SPACE,
             ),
             ("move, too deep", moving(&tall, tall_now, &o.folder), DEPTH),
-            // A space has no place, whatever the destination is.
+            // A space has no place, whatever the destination is, but its version comes first.
+            (
+                "move a space, old version",
+                moving(&o.space, WRONG, &closed),
+                OLD,
+            ),
             (
                 "move a space",
                 moving(&o.space, space_now, &closed),
