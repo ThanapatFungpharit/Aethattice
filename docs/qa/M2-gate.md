@@ -2,7 +2,7 @@
 
 Owner: QA Engineer. Decision: Team Leader. Sources: spec §2.6, §4, §6, §7.6, §18.3, §19, App. C, D, F.1, H.2, L.5, L.6; docs/SPEC_ERRATA.md (C1–C19); docs/contracts/M2-resources-authz.md (FROZEN rev 31, in particular §13 and §13.1); docs/IMPLEMENTATION_PLAN.md §5 (M2); docs/qa/M2-test-plan.md; docs/qa/M2-existence-timing.md.
 
-**State of this document: draft, 2026-12-24. The gate has not been run.** §9 holds what has a result. Everything else is marked "not run".
+**State of this document: draft, 2026-12-27. The functional suites, CI and the browser test have passed on the slice branches. The gate itself has not been run: the measurements of §4, the repetitions of §6 and the decisions of §5 are open.** §9 holds what has a result. Everything else is marked "not run".
 
 The gate passes only when every item marked **[blocking]** passes on the merged branch `milestone/m2-resources-authz`. Items are run in order, on a clean checkout, all on the same commit, and recorded in §9.
 
@@ -46,75 +46,75 @@ cargo clippy -p cs-qa-tests --features m2-contract --tests -- -D warnings
 cargo test -p cs-qa-tests --features m2-contract --no-fail-fast -- --test-threads=2
 ```
 
-`m2-contract` implies `m1-contract` and `m0-contract`, so this also repeats the suites of the earlier gates. The M2 suite is one binary, `--test m2`, with 94 tests: 81 functional ones, and 13 that are ignored here and run in §4. 24 of them, and 5 in the suite of M0, were written on 2026-12-24. They have passed clippy and have never been built or run. `clocks::*` starts the `cs` binary, so `cargo build -p cs` comes first.
+`m2-contract` implies `m1-contract` and `m0-contract`, so this also repeats the suites of the earlier gates. The M2 suite is one binary, `--test m2`, with 94 tests: 81 functional ones, and 13 that are ignored here and run in §4. 24 of them, and 5 in the suite of M0, were written on 2026-12-24 and first run on 2026-12-27. `clocks::*` starts the `cs` binary, so `cargo build -p cs` comes first.
 
 ### 3.3 Contract §13, point by point
 
-"Last pass" is the newest commit on which every functional test of the row passed: `1889fd4` is contract rev 28. It was a debug build and is not the gate commit. Tests of the engineers are listed in docs/qa/M2-test-plan.md §1 and §2, and here only where QA has none.
+"Last pass" is the newest commit on which every functional test of the row passed: `725523f` is contract rev 31. It was a debug build and is not the gate commit. Tests of the engineers are listed in docs/qa/M2-test-plan.md §1 and §2, and here only where QA has none.
 
 | Point | Tests (`qa:m2/`) | Last pass |
 |---|---|---|
-| Cross-tenant suite | `cross_tenant::nothing_of_another_tenant_can_be_told_from_nothing`, `::tokens_work_only_where_they_were_issued_for`, `::an_idempotency_key_belongs_to_its_principal` | 1889fd4 |
-| Existence hiding, answers | `existence::a_hidden_resource_is_a_missing_one`, `::who_sees_a_resource_learns_what_is_wrong` | 1889fd4 |
+| Cross-tenant suite | `cross_tenant::nothing_of_another_tenant_can_be_told_from_nothing`, `::tokens_work_only_where_they_were_issued_for`, `::an_idempotency_key_belongs_to_its_principal` | 725523f |
+| Existence hiding, answers | `existence::a_hidden_resource_is_a_missing_one`, `::who_sees_a_resource_learns_what_is_wrong` | 725523f |
 | Existence hiding, timing | `existence_timing::existence_hiding_timing` (§4.2) | not run |
-| Revocation bound, 11 types | `revocation::revocations_of_resources_reach_every_node_in_time`, `::what_expires_is_refused_in_time`, `::revocations_of_identities_reach_every_node_in_time` | with 5 samples: 1889fd4; with 100 (§4.1): not run |
-| Unauthorized writes, §4.5 | `revocation::no_write_commits_after_the_revocation`, `::no_write_begins_after_an_identity_revocation_and_succeeds`, `::an_old_projection_lets_no_write_through` | 1889fd4 |
-| Stale fail-closed | `stale::a_node_that_cannot_prove_it_is_current_refuses` (also `/readyz`), `::an_idle_tenant_is_not_served_from_before_a_stuck_revocation`, `::a_read_waits_for_the_disabling_it_names` | 1889fd4; the last one failed there and is corrected (G-12): not run |
-| Sequencer takeover | `stale::a_takeover_makes_no_node_stale_and_loses_nothing` | 1889fd4 |
-| Listing guarantees | `listing::stable_entries_are_listed_once_while_others_change`, `::listings_are_exact_while_the_layout_changes`, `::a_listing_follows_its_folder_and_its_reader` | 1889fd4 |
+| Revocation bound, 11 types | `revocation::revocations_of_resources_reach_every_node_in_time`, `::what_expires_is_refused_in_time`, `::revocations_of_identities_reach_every_node_in_time` | with 5 samples: 725523f; with 100 (§4.1): not run |
+| Unauthorized writes, §4.5 | `revocation::no_write_commits_after_the_revocation`, `::no_write_begins_after_an_identity_revocation_and_succeeds`, `::an_old_projection_lets_no_write_through` | 725523f |
+| Stale fail-closed | `stale::a_node_that_cannot_prove_it_is_current_refuses` (also `/readyz`), `::an_idle_tenant_is_not_served_from_before_a_stuck_revocation`, `::a_read_waits_for_the_disabling_it_names` | 725523f |
+| Sequencer takeover | `stale::a_takeover_makes_no_node_stale_and_loses_nothing` | 725523f |
+| Listing guarantees | `listing::stable_entries_are_listed_once_while_others_change`, `::listings_are_exact_while_the_layout_changes`, `::a_listing_follows_its_folder_and_its_reader` | 725523f |
 | Freshness-sampling load | `load::sampling_and_activity_stay_within_their_budgets` (§4.3) | not run |
 | Outbox activity churn | the same test (§4.3) | not run |
 | Provisional policy values | §5 | not run |
 | Hot spot, row 26-3 | `load::one_folder_against_many` (§4.4) | not run |
-| Saga fault injection | `crash::*`; the sagas and points are in docs/qa/M2-test-plan.md §3 | 1889fd4 |
-| Log scan | `logscan::*`, and `World::finish` at the end of every test | 1889fd4 |
+| Saga fault injection | `crash::*`; the sagas and points are in docs/qa/M2-test-plan.md §3 | 725523f |
+| Log scan | `logscan::*`, and `World::finish` at the end of every test | 725523f |
 | Carry-over from M1 | §6 | not run |
 
 Not named in §13, but needed by rows of the matrix:
 
 | Point | Tests (`qa:m2/`) | Last pass |
 |---|---|---|
-| Valkey lost and back (8.2-2, 18.5-1) | `valkey::decisions_stay_right_while_valkey_goes_and_comes_back`, `::rate_limits_hold_without_valkey`, `::callers_do_not_queue_for_a_silent_valkey` | not run |
-| Clock uncertainty at the api (L.6-4) | `clocks::a_node_whose_clock_is_behind_refuses_in_time`, `::a_node_whose_clock_is_ahead_refuses_in_time` | not run |
-| Metrics of §8.10, reasons of refused tokens (25.2-4) | `metering::every_metric_of_the_contract_is_emitted`, `::a_refused_access_token_counts_once_under_its_reason` | not run |
-| A signal for each late revocation (I.3-2) | `metering::each_revocation_after_the_bound_is_an_incident` | not run |
-| Attempts at a link password go back to their window (M1 rev 21) | `valkey::an_attempt_goes_back_to_its_own_window` | not run |
-| Events of every change (4.6-1) | `events::every_change_of_access_tells_its_event`, `::every_change_of_a_resource_tells_its_event` | not run |
+| Valkey lost and back (8.2-2, 18.5-1) | `valkey::decisions_stay_right_while_valkey_goes_and_comes_back`, `::rate_limits_hold_without_valkey`, `::callers_do_not_queue_for_a_silent_valkey` | 725523f |
+| Clock uncertainty at the api (L.6-4) | `clocks::a_node_whose_clock_is_behind_refuses_in_time`, `::a_node_whose_clock_is_ahead_refuses_in_time` | 725523f |
+| Metrics of §8.10, reasons of refused tokens (25.2-4) | `metering::every_metric_of_the_contract_is_emitted`, `::a_refused_access_token_counts_once_under_its_reason` | 725523f |
+| A signal for each late revocation (I.3-2) | `metering::each_revocation_after_the_bound_is_an_incident` | 725523f |
+| Attempts at a link password go back to their window (M1 rev 21) | `valkey::an_attempt_goes_back_to_its_own_window` | 725523f |
+| Events of every change (4.6-1) | `events::every_change_of_access_tells_its_event`, `::every_change_of_a_resource_tells_its_event` | 725523f |
 
-Rules added after the freeze (rev 23 to 28, including the owner decisions N10 and N12): `creators::*` (8 tests) and `rules::*` (14 tests), last pass 1889fd4. What each covers is in docs/qa/M2-test-plan.md §7 and §8.
+Rules added after the freeze (rev 23 to 28, including the owner decisions N10 and N12): `creators::*` (8 tests) and `rules::*` (14 tests), last pass 725523f. What each covers is in docs/qa/M2-test-plan.md §7 and §8.
 
 ### 3.4 Contract §13.1, number by number
 
 | No. | Tests (`qa:m2/` unless `eng:`) | Last pass |
 |---|---|---|
-| 1, 14 | `revocation::no_write_commits_after_the_revocation`, `::an_old_projection_lets_no_write_through` | 1889fd4 |
-| 2 | `stale::a_node_that_cannot_prove_it_is_current_refuses` | 1889fd4 |
-| 3 | `stale::a_takeover_makes_no_node_stale_and_loses_nothing`, `::a_node_that_cannot_prove_it_is_current_refuses` (the old writer) | 1889fd4 |
-| 4 | `cross_tenant::tokens_work_only_where_they_were_issued_for` | 1889fd4 |
-| 5 | `hierarchy::crossing_moves_never_make_a_cycle`; depth 256 over HTTP: `load::nothing_gets_deeper_than_the_limit` (§4.6) | 1889fd4; depth: not run |
+| 1, 14 | `revocation::no_write_commits_after_the_revocation`, `::an_old_projection_lets_no_write_through` | 725523f |
+| 2 | `stale::a_node_that_cannot_prove_it_is_current_refuses` | 725523f |
+| 3 | `stale::a_takeover_makes_no_node_stale_and_loses_nothing`, `::a_node_that_cannot_prove_it_is_current_refuses` (the old writer) | 725523f |
+| 4 | `cross_tenant::tokens_work_only_where_they_were_issued_for` | 725523f |
+| 5 | `hierarchy::crossing_moves_never_make_a_cycle`; depth 256 over HTTP: `load::nothing_gets_deeper_than_the_limit` (§4.6) | 725523f; depth: not run |
 | 6 | `load::mass_revocation_beside_another_tenant` (§4.4) | not run |
-| 7 | `stale::a_takeover_works_at_the_shortest_staleness` (h = 100 ms), `::a_takeover_works_with_the_slowest_heartbeat` (h = 450 ms) | first: failed on 1889fd4, corrected (G-13), not run; second: not run |
-| 8 | `reconcile::a_wrong_projection_ends_with_the_next_pass`, `::a_range_of_the_journal_with_a_loss_is_not_served` | 1889fd4; second: not run |
-| 9 | `sharing::administration_needs_a_fresh_authentication` | 1889fd4 |
-| 10 | `sharing::links_open_only_for_whom_they_are`, `::opening_links_is_limited_for_each_source`, `cross_tenant::tokens_work_only_where_they_were_issued_for` | 1889fd4 |
-| 11, 25, 26 | `hierarchy::what_the_trash_refuses` | 1889fd4; the case of an expired retention was added later: not run |
-| 12 | `listing::a_page_ends_at_the_scan_budget` | 1889fd4 |
-| 13 | `sharing::guests_and_policies` | 1889fd4 |
-| 15 | `revocation::what_expires_is_refused_in_time` | 1889fd4 |
-| 16, 22 | `qa:config::revocation_staleness_s_range_enforced`, `::timings_that_cannot_keep_the_bound_are_refused_by_name`; eng: `cli::check_config_names_the_failing_timing_inequality` | not run on rev 28; eng: 6eaad49 |
+| 7 | `stale::a_takeover_works_at_the_shortest_staleness` (h = 100 ms), `::a_takeover_works_with_the_slowest_heartbeat` (h = 450 ms) | 725523f |
+| 8 | `reconcile::a_wrong_projection_ends_with_the_next_pass`, `::a_range_of_the_journal_with_a_loss_is_not_served` | 725523f |
+| 9 | `sharing::administration_needs_a_fresh_authentication` | 725523f |
+| 10 | `sharing::links_open_only_for_whom_they_are`, `::opening_links_is_limited_for_each_source`, `cross_tenant::tokens_work_only_where_they_were_issued_for` | 725523f |
+| 11, 25, 26 | `hierarchy::what_the_trash_refuses` | 725523f |
+| 12 | `listing::a_page_ends_at_the_scan_budget` | 725523f |
+| 13 | `sharing::guests_and_policies` | 725523f |
+| 15 | `revocation::what_expires_is_refused_in_time` | 725523f |
+| 16, 22 | `qa:config::revocation_staleness_s_range_enforced`, `::timings_that_cannot_keep_the_bound_are_refused_by_name`; eng: `cli::check_config_names_the_failing_timing_inequality` | 725523f; eng: 0debc9e |
 | 17 | `load::sampling_and_activity_stay_within_their_budgets` (§4.3) | not run |
-| 18 | `hierarchy::edits_of_a_folder_do_not_notice_what_is_created_below` | 1889fd4 |
-| 19 | `sharing::links_open_only_for_whom_they_are`, `creators::a_link_token_ends_with_the_session_it_was_opened_in`, `revocation::a_link_ends_with_the_session_that_opened_it` (the decision alone) | 1889fd4; third: not run |
-| 20, 21 | `activity::a_late_delete_hides_no_new_event`, `::events_from_before_the_upgrade_are_found`; eng: `updater::old_events_are_found_and_a_late_delete_loses_nothing` | not run; eng: 6eaad49 |
-| 23 | `revocation::an_old_projection_lets_no_write_through`, `stale::a_read_waits_for_the_disabling_it_names` | first: 1889fd4; second: not run since it was corrected (G-12) |
-| 24 | `hierarchy::no_move_commits_after_the_policy_forbids_it` | 1889fd4 |
-| 27 | `listing::listings_are_exact_while_the_layout_changes`, `crash::a_rebucket_survives_a_crash_after_every_step` | 1889fd4 |
-| 28 | `cross_tenant::an_idempotency_key_belongs_to_its_principal` | 1889fd4 |
-| 29 | `crash::a_refused_creation_keeps_its_problem_through_crashes` | 1889fd4 |
-| 30, 31 | `crash::a_repeated_creation_gets_the_first_answer` | 1889fd4 |
-| 32 | `order::of_two_errors_the_first_in_the_order_is_returned`, `existence::who_sees_a_resource_learns_what_is_wrong`; eng: `hierarchy::errors_are_reported_in_the_order_of_the_contract` | first: not run; 1889fd4; eng: 6eaad49 |
-| 33 | `listing::each_trigger_is_reported_once_in_a_window`, `::a_full_folder_gets_more_buckets_by_itself`; eng: `hierarchy::entries_follow_the_bucket_layout_and_full_folders_are_reported_once_per_window` | first: not run; 1889fd4; eng: 6eaad49 |
-| M0 additions | `qa:outbox::an_activity_row_commits_with_its_event_or_not_at_all`, `::an_append_beside_a_delete_never_leaves_an_event_without_a_row`, `::a_late_delete_removes_nothing_new`, `::the_activity_poll_reads_its_index`; eng: four tests in `crates/cs-db/tests/db.rs` | not run; eng: 6eaad49 |
+| 18 | `hierarchy::edits_of_a_folder_do_not_notice_what_is_created_below` | 725523f |
+| 19 | `sharing::links_open_only_for_whom_they_are`, `creators::a_link_token_ends_with_the_session_it_was_opened_in`, `revocation::a_link_ends_with_the_session_that_opened_it` (the decision alone) | 725523f |
+| 20, 21 | `activity::a_late_delete_hides_no_new_event`, `::events_from_before_the_upgrade_are_found`; eng: `updater::old_events_are_found_and_a_late_delete_loses_nothing` | 725523f; eng: 0debc9e |
+| 23 | `revocation::an_old_projection_lets_no_write_through`, `stale::a_read_waits_for_the_disabling_it_names` | 725523f |
+| 24 | `hierarchy::no_move_commits_after_the_policy_forbids_it` | 725523f |
+| 27 | `listing::listings_are_exact_while_the_layout_changes`, `crash::a_rebucket_survives_a_crash_after_every_step` | 725523f |
+| 28 | `cross_tenant::an_idempotency_key_belongs_to_its_principal` | 725523f |
+| 29 | `crash::a_refused_creation_keeps_its_problem_through_crashes` | 725523f |
+| 30, 31 | `crash::a_repeated_creation_gets_the_first_answer` | 725523f |
+| 32 | `order::of_two_errors_the_first_in_the_order_is_returned`, `existence::who_sees_a_resource_learns_what_is_wrong`; eng: `hierarchy::errors_are_reported_in_the_order_of_the_contract` | 725523f; eng: 0debc9e |
+| 33 | `listing::each_trigger_is_reported_once_in_a_window`, `::a_full_folder_gets_more_buckets_by_itself`; eng: `hierarchy::entries_follow_the_bucket_layout_and_full_folders_are_reported_once_per_window` | 725523f; eng: 0debc9e |
+| M0 additions | `qa:outbox::an_activity_row_commits_with_its_event_or_not_at_all`, `::an_append_beside_a_delete_never_leaves_an_event_without_a_row`, `::a_late_delete_removes_nothing_new`, `::the_activity_poll_reads_its_index`; eng: four tests in `crates/cs-db/tests/db.rs` | 725523f; eng: 0debc9e |
 
 ## 4. Measurements [blocking]
 
@@ -211,11 +211,12 @@ Dev host, one NVMe, one failure domain. "not run" means that there is no complet
 | Item | Status | Evidence |
 |---|---|---|
 | 1 Preconditions | not run | — |
-| 2 CI | not run | No run by QA, no GitHub Actions run, and no complete run since the HTTP API was committed, see §9.3, G-1 |
-| 3.1 Self-check | not run on the gate commit | Clean with the tests of 2026-12-24 |
-| 3.2 QA suite, M2 | in part | **1889fd4** (rev 28), debug build, 2 threads, 2026-12-23 23:54 to 2026-12-24 00:41, run by the TL: **61 passed, 2 failed**, 7 ignored, 2,861 s. Failed: `stale::a_read_waits_for_the_disabling_it_names` and `stale::a_takeover_works_at_the_shortest_staleness`. For both the contract supports the answer of the product, and the tests are corrected (§9.3, G-12, G-13); they have not run since. Not the gate commit, and without the 29 tests of 2026-12-24 |
-| 3.2 QA suite, M0 and M1 | not run on rev 28 or later | — |
-| 3.2 The 29 tests of 2026-12-24 | not run | Passed clippy; never built or run |
+| 2 CI | in part | By the TL, 2026-12-27, stage by stage, not on one commit and not by QA. **e4b1303**: fmt, clippy, web, trace-lint passed; wasm skipped (no `wasm-bindgen` 0.2.130). **0debc9e**: 408 tests of the workspace with the database passed, `--test-threads=4`. **725523f**: unit, e2e and the QA suite (below). Between 725523f and 0debc9e the server differs by a time limit that only a test changes. No GitHub Actions run (§9.3, G-1, G-14) |
+| 3.1 Self-check | passed | 725523f, as part of the QA stage |
+| 3.2 QA suite, M2 | passed, not on the gate commit | **725523f** (rev 31), debug build, 2 threads, 2026-12-27, run by the TL: **81 passed, 0 failed**, 13 ignored (§4), 4,451 s |
+| 3.2 QA suite, M0 and M1 | passed, not on the gate commit | 725523f. `readiness` failed 2 of 5 because the database was full (G-14), and passed 5 of 5 on the same commit after old test databases were removed |
+| 3.2 The 29 tests of 2026-12-24 | passed | In the two runs above. In their first run on 59d5b0a, 12 of 18 passed: one fault of the product (G-15), three mistakes in tests, two time limits missed under load |
+| Browser, row 6.5-5 | passed | e4b1303, headless Firefox against the server: 26 of 26 |
 | 4.1 Revocation bound, 100 samples | not run | Debug runs with 5 samples exist. They are not evidence |
 | 4.2 Existence-hiding timing | not run | — |
 | 4.3 Sampling and activity poll | not run | — |
@@ -227,7 +228,7 @@ Dev host, one NVMe, one failure domain. "not run" means that there is no complet
 | 5 Provisional values | not run | 0 confirmed; a proposal for each value without a measurement so far |
 | 6 Repeatability ×3 | not run | — |
 | 6 CI run by QA | not run | — |
-| 7 Traceability | not passed | trace-lint clean; 78 of 130 M2 rows are open (§9.2) |
+| 7 Traceability | not passed | trace-lint clean; open rows in §9.2 |
 | 8 M3 contracts | not blocking | There is none yet |
 
 ### 9.1 Points of §13 and §13.1 without a complete test
@@ -237,16 +238,16 @@ Dev host, one NVMe, one failure domain. "not run" means that there is no complet
 | §13 provisional values | Values that no measurement can confirm need a decision by the owner (§5) |
 | §13.1 no. 8, "stops serving that range" | The test reads the journal through the crate. M2 has no endpoint that does |
 | §13.1 no. 11 | The locks are set with SQL. M2 has no endpoint for them |
-| §13.1 no. 32 | The last pair of errors, moving a space with a wrong version, has its case since the ruling on G-10 (§9.3); not run |
+| §13.1 no. 32 | The last pair of errors, moving a space with a wrong version, has its case since the ruling on G-10 (§9.3) and passed on 725523f |
 | §13 log scan | Covers the nodes in the test process, not the logs of the `cs` binary for M2 |
 | §13 saga fault injection | The crash test of the rebucket has one batch. More only in the engineers' `batches.rs` |
 | §8.10 revocation lag, "denial" | No server can see it (contract §8.10). §4.1 measures it from outside |
 
 ### 9.2 Open M2 rows
 
-130 rows: 52 `tested`, 69 `in-progress`, 9 `deferred(M2)`. The splits of docs/qa/M2-row-splits.md are applied (contract §12, rev 30).
+130 rows. The splits of docs/qa/M2-row-splits.md are applied (contract §12, rev 30). On 2026-12-27, 59 rows became `tested`: every test that they name was looked up in the logs of §9 and had passed. That covers all of the former groups C and D, and 6.5-5, 8.2-2, 18.5-1, 25.2-4 and I.3-2.
 
-**A. The test exists; its gate run is missing (22).**
+**A. The test exists; its gate run is missing (18).**
 
 | Row | Missing for `tested` |
 |---|---|
@@ -258,61 +259,38 @@ Dev host, one NVMe, one failure domain. "not run" means that there is no complet
 | 6.6-1, 2.6-12, L.5-2 | §4.1 |
 | B-12 | The recovery time from §4.1 on a release build |
 | D.3-1 | §4.2 |
-| L.6-4 | A first run of `clocks::*`, and §4.1 |
-| 8.2-2, 18.5-1 | A first run of `valkey::*` |
-| 25.2-4, I.3-2 | A first run of `metering::*` |
+| L.6-4 | §4.1 |
 
-**B. A test or a decision is missing (2).**
+**B. A decision is missing (1).**
 
 | Row | Missing for `tested` |
 |---|---|
-| 6.5-5 | The break of inheritance shown in a real browser against the server, by the TL. Tests of the components against fakes are not enough (TL, 2026-12-24) |
 | 6.1-1 | The owner's decision N13 on subjects of the form `folder#viewer` (spec §6.1, §9.3, G-2) |
-
-**C. Split at this gate (28).** The rest of each row has moved to a later milestone, and the M2 portion has tests. What is missing is a complete CI run on the current code, and for two rows also a first run of their new tests.
-
-| Row | Missing for `tested` |
-|---|---|
-| 4.6-1 | CI, and a first run of `events::*` |
-| 19.1-6 | CI, and a first run of `reconcile::a_range_of_the_journal_with_a_loss_is_not_served` |
-| 14.1-1, WEB.14.1-1, 14.1-2, 14.3-2, 3.5-1 | CI |
-| 3.4-1, 4.1-1, 4.1-3, 4.1-5, 4.3-1, 4.4-1, 5.7-1 | CI |
-| 6.1-4, 6.2-1, 6.3-2, 6.5-1, 6.5-4, 6.6-2, 6.6-12, 6.6-16, 6.8-2 | CI |
-| 15.2-1, 19.3-3, A.3-3, E-7, F.1-3 | CI |
-
-**D. Named tests exist; a complete CI run on the current code is missing (26).** QA reviewed these rows on 2026-12-24 and corrected their notes. 6.8-1 was `tested` and is open again, because one of its tests has no recorded pass on the current code (§9.3, G-1). The status stays until a CI run is recorded. The engineers' tests passed in the TL's log of 6eaad49 (rev 26), except those in `api.rs` (§9.3, G-1).
-
-| Rows | Corrected |
-|---|---|
-| 5.5-2 | `av` is issued and checked since M2; the row called it reserved |
-| CT.M1-31, CT.M1-32 | The consumers and the route exist |
-| 6.1-5, 6.1-6, 6.2-2, 6.3-3, 6.4-1, 6.4-3, 6.4-11, 6.4-16, 6.6-3 | "Follows with …" replaced by the code that has it |
-| 19.3-1 | QA's tests of the bucket layout added |
-| 6.1-2, 6.4-2, 6.4-4, 6.5-2, 18.3-3, 19.1-1, 19.1-2, 19.1-4, 19.1-5 | Nothing |
-| C.3-5, C.3-6, C.3-7 | Nothing |
-| 6.8-1 | Back to `in-progress` |
 
 ### 9.3 Findings
 
 | ID | Finding | Needed |
 |---|---|---|
-| G-1 | **There is no complete CI run on the current code.** The newest log that ends is from before the HTTP API was committed (2026-12-22, 22:46). The run on 6eaad49 (rev 26) was cut off in `crates/cs-resources-http/tests/api.rs`, after `administrators_manage_users_groups_roles_and_policy` had failed there. The run on ec58f02 (rev 27) was cut off after 21 of 64 binaries. The TL reports that the test passed on ec58f02 and on 2422b63, each time alone. QA has seen no log of these two runs. Row 6.8-1, which names it, is open again | A complete run of §2 on the final commit. Until it is recorded, CI counts as not run |
+| G-1 | There was no complete CI run on the code with the HTTP API | Every stage has a complete result since 2026-12-27 (§9, item 2). **Still open:** one run of §2 on the final commit, by QA, and GitHub Actions |
 | G-2 | **`folder#viewer` subjects are neither implemented nor excepted.** Spec §6.1 and row 6.1-1 include them; `tuples.subject_kind` allows only `user`, `group` and `link` (contract §1.1) | The owner's decision, N13. The TL recommends M5, where a type can first declare such a relation |
-| G-3 | §13.1 no. 7 was tested only with the fastest heartbeat | Test written, not run |
-| G-4 | §13.1 no. 6 had no bound | Confirmed by the TL and asserted; not run |
-| G-5 | H.2-1, half of H.2-3, most of 26-6, 25.2-4, the loss of Valkey and the clock part of L.6-4 had no test | Tests written, not run |
+| G-3 | §13.1 no. 7 was tested only with the fastest heartbeat | Closed: passed on 725523f |
+| G-4 | §13.1 no. 6 had no bound | Confirmed by the TL and asserted; §4.4 not run |
+| G-5 | H.2-1, half of H.2-3, most of 26-6, 25.2-4, the loss of Valkey and the clock part of L.6-4 had no test | The functional ones passed on 725523f; those of §4 are not run |
 | G-6 | Provisional values without a measurement | Proposals in §5. The owner decides with the gate |
 | G-7 | There is no M3 contract to review (§8) | Closed: not blocking (TL, 2026-12-24) |
-| G-8 | **Callers queued for a Valkey that accepts connections and does not answer.** `Valkey::conn` in `crates/cs-identity/src/ratelimit.rs` held its lock while it connected, for up to 250 ms, so each request waited for all those before it | Fixed in 0770696 (M1 rev 21 §5): requests share one try, then the node counts locally for 1 s. A connection that falls silent still costs each request up to 250 ms, as intended by the TL. `valkey::callers_do_not_queue_for_a_silent_valkey` covers both, not run |
-| G-9 | **A right link password at the end of a window left one attempt too many in the next one.** `RateLimiter::forgive` computed the window when it gave the attempt back | Fixed in 0770696. `valkey::an_attempt_goes_back_to_its_own_window`, not run |
+| G-8 | **Callers queued for a Valkey that accepts connections and does not answer.** `Valkey::conn` in `crates/cs-identity/src/ratelimit.rs` held its lock while it connected, for up to 250 ms, so each request waited for all those before it | Fixed in 0770696 (M1 rev 21 §5): requests share one try, then the node counts locally for 1 s. A connection that falls silent still costs each request up to 250 ms, as intended by the TL. `valkey::callers_do_not_queue_for_a_silent_valkey` covers both and passed on 725523f |
+| G-9 | **A right link password at the end of a window left one attempt too many in the next one.** `RateLimiter::forgive` computed the window when it gave the attempt back | Fixed in 0770696. `valkey::an_attempt_goes_back_to_its_own_window` passed on 725523f |
 | G-10 | **Moving a space with a wrong version: §7.5 can be read two ways.** (a) The sentence on spaces gives the place in the order: "before any check of the destination", so after the version, and the answer is `precondition_failed`. (b) Such a request can never succeed, whatever the version, so the answer is `invalid_request`. The code does (a), also for restoring a space to a new parent: `relocate` in `crates/cs-resources/src/hierarchy.rs` runs after the version check | Closed: (a), contract §7.5 rev 31 (TL, 2026-12-24) |
 | G-11 | **The first late revocation of a process may raise no alert** (found by reading). `cs_authz_revocation_violations_total` does not exist until the first violation and then begins at 1. A Prometheus rule on `increase()` or `rate()` sees no increase in that, and in a healthy cluster the first violation is the one that matters. The error log has it (contract §8.10: "any increase is an incident") | Fixed in rev 31: the counter exists with 0 from the start of the consumer; `metering::each_revocation_after_the_bound_is_an_incident` checks it |
 | G-12 | `stale::a_read_waits_for_the_disabling_it_names` failed on 1889fd4: the token of a link that a disabled member had opened is refused with 401, and the test expected 503 | The test was outdated. Disabling a user ends their sessions, and since rev 28 the token of a link ends with the session it was opened in (contract §5.2). Corrected |
 | G-13 | `stale::a_takeover_works_at_the_shortest_staleness` failed on 1889fd4: S = 1 s, 911 ms after a kill, 503 `revocation_stale`, while the process itself was not stale. The load average was about 14 | The test was too strict. A change that waits for the next writer makes its tenant stale within H + L_p, 600 ms here (contract §2.5 (e), rev 24), and a takeover may take up to 900 ms. The test now accepts a refusal of the tenant later than L_p after the kill, records how long it lasts, and still fails if a process becomes stale. **For the operations guide:** near S = 1 s, and in part at the defaults (H + L_p = 1,100 ms, takeover up to 1,250 ms), a crash of the writer can refuse tenants with fresh changes for a moment |
+| G-14 | **The development database holds at most 1,245 tablets, and one checkout's e2e databases take about 125.** On 2026-12-27 the database stage and two readiness tests failed because of it | 12 databases of finished slices were removed. Each worktree adds a set, so the sets of removed worktrees have to go too |
+| G-15 | **A resource in the trash was reported before errors that come first in §7.5** (rename, move, trash, restore, deletion of a link): the decision refused it before the version, the state and the cycle were checked | Fixed in 5c94cd9; `order::of_two_errors_the_first_in_the_order_is_returned` passed on 725523f |
+| G-16 | The engineers' test of the shared permission cache failed under load: it expected entries that the server does not keep when Valkey takes longer than 20 ms (§4.4) | The test waits longer; the server keeps the 20 ms. Passed on 0debc9e |
 
 ### 9.4 Recommendation
 
-**Do not pass the M2 gate yet.** No blocking item is complete, and the tests of 2026-12-24 have never run. Still to do, in this order: a first run of the new tests; then, on one commit, §2, the suite three times (§6) and the measurements of §4; the values of §5; the owner's decision N13; and the browser test for 6.5-5.
+**Do not pass the M2 gate yet.** Every functional test has passed. Still to do: the measurements of §4 on an idle host with a release build; the values of §5 and N13, which the owner decides; then, on the merged commit, §2 by QA and on GitHub Actions, and the suite three times (§6).
 
 ### 9.5 Team Leader closure
 
