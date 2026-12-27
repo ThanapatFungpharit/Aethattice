@@ -133,15 +133,15 @@ impl Updater {
     pub async fn cycle(&mut self, budget: Duration) -> Result<Cycle, WriterError> {
         let mut partitions = BTreeMap::new();
         let mut polled = true;
-        for index in 0..self.sources.len() {
-            match OutboxActivity::poll_all_shards(&self.sources[index].pool).await {
+        for (index, source) in self.sources.iter().enumerate() {
+            match OutboxActivity::poll_all_shards(&source.pool).await {
                 Ok(rows) => partitions.extend(rows.into_iter().map(|row| {
                     let key = (index, row.tenant_id, row.partition);
                     (key, row.last_sequence)
                 })),
                 Err(error) => {
                     polled = false;
-                    tracing::warn!(domain = %self.sources[index].domain, %error, "cannot poll source domain");
+                    tracing::warn!(domain = %source.domain, %error, "cannot poll source domain");
                 }
             }
         }

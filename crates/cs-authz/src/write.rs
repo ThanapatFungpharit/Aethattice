@@ -27,7 +27,7 @@ const ATTEMPTS: usize = 2;
 pub struct Need {
     pub resource: ResourceId,
     pub permission: &'static str,
-    /// The resource may be in the trash, as for a restore.
+    /// The decision does not refuse a resource that is in the trash, or below one that is.
     pub in_trash: bool,
 }
 
@@ -37,6 +37,14 @@ impl Need {
             resource,
             permission,
             in_trash: false,
+        }
+    }
+
+    /// For a change that looks at the trash itself, because other errors come before it (§7.5).
+    pub fn in_trash(resource: ResourceId, permission: &'static str) -> Self {
+        Self {
+            in_trash: true,
+            ..Self::new(resource, permission)
         }
     }
 }
