@@ -708,6 +708,8 @@ const EXPECTED: readonly Expected[] = [
   { kind: "failed-request", page: /./, text: /: NS_BINDING_ABORTED$/, why: "a page that was left or reloaded before the answer", sometimes: true },
   { ...status(/^admin/, "GET", "/api/v2/admin/policy", 403, "the first user, before the server has made them an administrator"), sometimes: true },
   status(/^member/, "GET", "/api/v2/admin/policy", 403, "the shell asks whether to offer the administration pages"),
+  // Not when the guest's page is closed before the answer.
+  { ...status(/^guest/, "GET", "/api/v2/admin/policy", 404, "the same question of a guest, who does not learn that the tenant's resource exists"), sometimes: true },
   status(/^visitor/, "GET", RESOURCE, 404, "a folder opened through a link that was deleted meanwhile"),
   status(/^admin/, "GET", RESOURCE, 409, "opening a folder that is in the trash"),
   status(/^admin/, "GET", RESOURCE, 404, "opening a folder that does not exist"),
