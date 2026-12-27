@@ -61,6 +61,11 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
   - `scripts/ci.sh --with-db` compacts the sys catalog afterwards.
   - Manual fix: `docker exec cs-dev-yugabyte-1 bin/yb-admin --master_addresses $(docker exec cs-dev-yugabyte-1 hostname):7100 --timeout_ms 600000 compact_sys_catalog`.
   - Probe: create and drop one database should take a few seconds.
+- **A crash of the host loses confirmed writes.** The dev YugabyteDB runs with `durable_wal_write=false` (its default), so it syncs its log about once a second.
+  - On 2026-12-24 the host crashed during a run. The outbox counter of one partition was at 22, but events 21 and 22 were gone. The control role reported `authz.projection.gap` and the api refused requests, as it should.
+  - Test databases in that state have to be made anew: `CS_E2E_RESET=1 scripts/e2e.sh` for the e2e ones.
+  - A real installation needs `--durable_wal_write=true` on every tserver, at least while all replicas share a failure domain. This belongs in the operations guide and the start-up checks (open, not decided).
+- **The browser test** `scripts/e2e.sh --browser` is not part of `ci.sh`. It accepts no 5xx answer, so a busy host fails its last check: the writer misses its heartbeat budget and the api refuses requests.
 - **Memory-constrained host:** use `CARGO_BUILD_JOBS=2` and `--test-threads=2`.
 - **wasm-bindgen-cli 0.2.130** is needed locally for the opaque-wasm freshness check, which is otherwise skipped locally. GitHub Actions always runs it.
 - **GitHub Actions** frees runner disk (unused SDKs) and uses line-tables-only debug info. Without that, the runner ran out of disk and YugabyteDB refused writes.

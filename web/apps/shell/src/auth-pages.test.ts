@@ -8,6 +8,7 @@ import {
   errorCodeInfo,
   noAuthChannel,
   noCrossTabLock,
+  type AdminClient,
   type AuthChannel,
   type AuthChannelMessage,
   type AuthResult,
@@ -16,6 +17,7 @@ import {
   type IdentityDeps,
   type OpaqueEngine,
   type RefreshLock,
+  type ResourcesClient,
 } from "@cs/sdk";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { CsAccountPage, CsRegisterPage, CsSignInPage, CsStepUpDialog } from "./auth-pages";
@@ -220,6 +222,33 @@ describe("registration page", () => {
       "/api/v2/me",
     ]);
     expect(location.hash).toBe("#/account");
+  });
+
+  it("offers the administration pages once the server has made the new user an administrator", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const s = setup();
+      let administrator = false;
+      const access = vi.fn(() => Promise.resolve({ read: administrator, write: administrator }));
+      const shell = await mount(s, `#/register/${GRANT}`);
+      shell.admin = { access } as unknown as AdminClient;
+      shell.resources = { listSpaces: () => Promise.resolve({ items: [] }) } as unknown as ResourcesClient;
+      const page = q<CsRegisterPage>(shell, "cs-register-page");
+      await page.updateComplete;
+      fill(page, { login: "alice", password: "right", confirm: "right" });
+      await page.submit();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(shell.adminAccess?.read).toBe(false);
+      administrator = true;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(shell.adminAccess?.read).toBe(true);
+      // It asks no more, and never for ever: a user who is no administrator causes a few requests once.
+      const asked = access.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(access).toHaveBeenCalledTimes(asked);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("checks that both passwords match before any request", async () => {

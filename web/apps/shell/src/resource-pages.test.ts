@@ -250,6 +250,17 @@ describe("resource browser (/r/{urn})", () => {
     await settle(el);
     expect(words(deep(browser(el), "h1"))).toBe("Reports");
   });
+
+  it("keeps the keyboard in the listing when the button that was used is gone", async () => {
+    const { el } = await mountShell(at(TEAM));
+    await select(el, "Archive");
+    const button = deep(browser(el), ".contents cs-button.trash");
+    button.focus();
+    await press(button);
+    await settle(el);
+    expect(rows(el)).toEqual(["Reports", "Notes", "Doc"]);
+    expect(sr(listing(el)).activeElement?.id).toBe("row-0");
+  });
 });
 
 describe("sharing in the resource browser", () => {

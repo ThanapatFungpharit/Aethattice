@@ -536,6 +536,7 @@ export class CsResourceBrowser extends LitElement {
     const { resources: rc, load } = this;
     if (!rc || load.kind !== "ready") return;
     const signal = this.abort?.signal;
+    const hadFocus = this.shadowRoot?.activeElement != null;
     this.selected = [];
     try {
       const resource = await rc.getResource(load.resource.id, { ...(signal !== undefined && { signal }) });
@@ -547,6 +548,22 @@ export class CsResourceBrowser extends LitElement {
     } catch (e) {
       if (signal?.aborted !== true) this.load = { kind: "error", problem: problemOf(e) };
     }
+    if (hadFocus && signal?.aborted !== true) await this.keepFocus();
+  }
+
+  /** The button or row that was used may be gone after a refresh. The keyboard goes on in the listing, else at the heading. */
+  private async keepFocus(): Promise<void> {
+    await this.updateComplete;
+    const lost = (): boolean => document.activeElement === null || document.activeElement === document.body;
+    if (!lost()) return;
+    const listing = this.renderRoot.querySelector<CsListing>("cs-listing");
+    listing?.focusList();
+    await listing?.updateComplete;
+    if (!lost()) return;
+    const heading = this.renderRoot.querySelector("h1");
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.focus();
   }
 
   // ---- actions ----
