@@ -138,6 +138,29 @@ describe("cs-text-field", () => {
     expect(input.hasAttribute("aria-errormessage")).toBe(false);
   });
 
+  it("submits its form on Enter, unless the submit button is busy or a text is being composed", async () => {
+    const form = document.createElement("form");
+    form.innerHTML = `<cs-text-field label="Password"></cs-text-field><cs-button type="submit">Go</cs-button>`;
+    document.body.appendChild(form);
+    const [field, go] = [form.querySelector("cs-text-field"), form.querySelector("cs-button")];
+    if (!field || !go) throw new Error("fixture");
+    await field.updateComplete;
+    let submitted = 0;
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      submitted++;
+    });
+    const enter = (init: KeyboardEventInit = {}): boolean => q(field, "input").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true, ...init }));
+    enter({ isComposing: true });
+    enter({ key: "a" });
+    expect(submitted).toBe(0);
+    enter();
+    expect(submitted).toBe(1);
+    go.busy = true;
+    enter();
+    expect(submitted).toBe(1);
+  });
+
   it("wires the error with aria-invalid, aria-describedby, aria-errormessage and a live region", async () => {
     const el = await mount("cs-text-field", (f) => {
       f.label = "Name";
@@ -261,6 +284,28 @@ describe("cs-dialog", () => {
     const { opener, first } = await openDialog();
     opener.focus();
     expect(deepActiveElement()).toBe(first);
+  });
+
+  it("keeps the keyboard when the focused element is removed", async () => {
+    const { dialog, last } = await openDialog();
+    last.focus();
+    last.remove();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(deepActiveElement()).toBe(q(dialog, '[role="dialog"]'));
+  });
+
+  it("closes on Escape when nothing has the focus, the topmost dialog first", async () => {
+    const { dialog, first } = await openDialog();
+    const over = await mount("cs-dialog");
+    over.open = true;
+    await over.updateComplete;
+    q(over, '[role="dialog"]').blur();
+    key(document.body, "Escape");
+    expect([dialog.open, over.open]).toEqual([true, false]);
+    await over.updateComplete;
+    first.blur();
+    key(document.body, "Escape");
+    expect(dialog.open).toBe(false);
   });
 
   it("closes on Escape, fires events and restores focus to the opener", async () => {

@@ -53,6 +53,12 @@ const SESSION_ROUTES: ReadonlySet<Route> = new Set([...WORKSPACE_ROUTES, "sign-i
 /** Pages that sign someone in. They announce it themselves (`cs-signed-in`) when they are done. */
 const SIGN_IN_PAGES = "cs-sign-in-page, cs-register-page, cs-recovery-page";
 
+/**
+ * When to ask again for administration access after an account was set up: the server makes the first user of an
+ * organization its administrator in the background, a moment after the setup (contract M2 §7.6.3a).
+ */
+const ACCESS_AFTER_SETUP_MS: readonly number[] = [1_000, 2_000, 4_000, 8_000, 15_000];
+
 const REGISTER_PREFIX = "#/register/";
 const RECOVER_PREFIX = "#/recover/";
 
@@ -431,6 +437,20 @@ export class CsShellApp extends LitElement {
     if (sid === this.accessOf) this.adminAccess = access;
   }
 
+  private readonly onSetUp = (e: CustomEvent<SignedInUser>): void => {
+    this.onSignedIn(e);
+    void this.awaitAccess();
+  };
+
+  private async awaitAccess(): Promise<void> {
+    const sid = this.identity?.session.state.sessionId;
+    for (const ms of ACCESS_AFTER_SETUP_MS) {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      if (!this.isConnected || sid !== this.accessOf || this.adminAccess?.read === true) return;
+      await this.findAccess();
+    }
+  }
+
   /**
    * Runs `op`; when it fails with StepUpRequired (§2.3 [R2]) asks for the password again and, after a successful
    * re-authentication, retries `op` once. Rejects with the original StepUpRequired when the user cancels.
@@ -702,7 +722,7 @@ export class CsShellApp extends LitElement {
         break;
       case "register":
         if (id)
-          return html`<cs-register-page .identity=${id} .token=${this.setupToken} @cs-signed-in=${this.onSignedIn}></cs-register-page>`;
+          return html`<cs-register-page .identity=${id} .token=${this.setupToken} @cs-signed-in=${this.onSetUp}></cs-register-page>`;
         break;
       case "account":
         if (id && this.signedIn)

@@ -182,10 +182,8 @@ export class CsLinkPage extends LitElement {
         <cs-text-field class="link-password" type="password" autocomplete="off" label=${t("link.password")} .value=${this.password}
           .error=${wrong ? t("link.password_wrong") : undefined} @input=${(e: Event) => {
             this.password = (e.target as HTMLInputElement).value;
-          }} @keydown=${(e: KeyboardEvent) => {
-            if (e.key === "Enter") submit(e);
           }}></cs-text-field>
-        <cs-button variant="primary" class="open-link" ?busy=${this.busy} @click=${submit}>${t("link.open")}</cs-button>
+        <cs-button variant="primary" type="submit" class="open-link" ?busy=${this.busy}>${t("link.open")}</cs-button>
       </form>
     </section>`;
   }
