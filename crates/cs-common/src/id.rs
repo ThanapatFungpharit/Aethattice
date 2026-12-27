@@ -185,36 +185,96 @@ macro_rules! typed_id {
     };
 }
 
-typed_id!(/// Tenant identifier (UUIDv7).
-    TenantId, Some(7), new_v7);
-typed_id!(/// Principal identifier (UUIDv7): users, groups, guests, service and application identities.
-    PrincipalId, Some(7), new_v7);
-typed_id!(/// User identifier (UUIDv7).
-    UserId, Some(7), new_v7);
-typed_id!(/// Group identifier (UUIDv7).
-    GroupId, Some(7), new_v7);
-typed_id!(/// Resource identifier (UUIDv7, spec §4.1).
-    ResourceId, Some(7), new_v7);
-typed_id!(/// Space identifier (UUIDv7).
-    SpaceId, Some(7), new_v7);
-typed_id!(/// Object version identifier (UUIDv7).
-    VersionId, Some(7), new_v7);
-typed_id!(/// Session identifier (UUIDv7): login sessions and upload sessions.
-    SessionId, Some(7), new_v7);
-typed_id!(/// Chunk identifier: 128 random bits, server-assigned (spec §17.1). NOT a UUIDv7.
-    ChunkId, None, new_random128);
-typed_id!(/// Seal identifier (UUIDv7).
-    SealId, Some(7), new_v7);
-typed_id!(/// Extent identifier: 128 random bits per write attempt, never reused (spec §17.1). NOT a UUIDv7.
-    ExtentId, None, new_random128);
-typed_id!(/// Cluster node identifier (UUIDv7).
-    NodeId, Some(7), new_v7);
-typed_id!(/// Saga / operation identifier (UUIDv7).
-    OperationId, Some(7), new_v7);
-typed_id!(/// Event identifier (UUIDv7).
-    EventId, Some(7), new_v7);
-typed_id!(/// Request identifier (UUIDv7), carried in `X-Request-Id` and problem bodies.
-    RequestId, Some(7), new_v7);
+typed_id!(
+    /// Tenant identifier (UUIDv7).
+    TenantId,
+    Some(7),
+    new_v7
+);
+typed_id!(
+    /// Principal identifier (UUIDv7): users, groups, guests, service and application identities.
+    PrincipalId,
+    Some(7),
+    new_v7
+);
+typed_id!(
+    /// User identifier (UUIDv7).
+    UserId,
+    Some(7),
+    new_v7
+);
+typed_id!(
+    /// Group identifier (UUIDv7).
+    GroupId,
+    Some(7),
+    new_v7
+);
+typed_id!(
+    /// Resource identifier (UUIDv7, spec §4.1).
+    ResourceId,
+    Some(7),
+    new_v7
+);
+typed_id!(
+    /// Space identifier (UUIDv7).
+    SpaceId,
+    Some(7),
+    new_v7
+);
+typed_id!(
+    /// Object version identifier (UUIDv7).
+    VersionId,
+    Some(7),
+    new_v7
+);
+typed_id!(
+    /// Session identifier (UUIDv7): login sessions and upload sessions.
+    SessionId,
+    Some(7),
+    new_v7
+);
+typed_id!(
+    /// Chunk identifier: 128 random bits, server-assigned (spec §17.1). NOT a UUIDv7.
+    ChunkId,
+    None,
+    new_random128
+);
+typed_id!(
+    /// Seal identifier (UUIDv7).
+    SealId,
+    Some(7),
+    new_v7
+);
+typed_id!(
+    /// Extent identifier: 128 random bits per write attempt, never reused (spec §17.1). NOT a UUIDv7.
+    ExtentId,
+    None,
+    new_random128
+);
+typed_id!(
+    /// Cluster node identifier (UUIDv7).
+    NodeId,
+    Some(7),
+    new_v7
+);
+typed_id!(
+    /// Saga / operation identifier (UUIDv7).
+    OperationId,
+    Some(7),
+    new_v7
+);
+typed_id!(
+    /// Event identifier (UUIDv7).
+    EventId,
+    Some(7),
+    new_v7
+);
+typed_id!(
+    /// Request identifier (UUIDv7), carried in `X-Request-Id` and problem bodies.
+    RequestId,
+    Some(7),
+    new_v7
+);
 
 #[cfg(test)]
 mod tests {

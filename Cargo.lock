@@ -857,6 +857,7 @@ dependencies = [
 name = "cs"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "clap",
  "cs-api",
  "cs-authz",
@@ -866,6 +867,7 @@ dependencies = [
  "cs-kms",
  "cs-ops",
  "cs-resources",
+ "cs-resources-http",
  "futures",
  "serde_json",
  "sqlx",
@@ -911,7 +913,9 @@ dependencies = [
 name = "cs-authz"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
+ "chacha20poly1305",
  "cs-common",
  "cs-crypto",
  "cs-db",
@@ -921,7 +925,9 @@ dependencies = [
  "cs-resources",
  "futures",
  "metrics",
+ "redis",
  "serde",
+ "serde_json",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
@@ -929,6 +935,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -959,8 +966,10 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.3",
  "hex",
+ "hmac 0.13.0",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "zeroize",
 ]
@@ -1107,11 +1116,14 @@ dependencies = [
  "cs-kms",
  "cs-ops",
  "cs-resources",
+ "cs-resources-http",
  "ed25519-dalek 3.0.0",
  "futures",
  "hex",
  "http",
  "http-body-util",
+ "metrics",
+ "metrics-exporter-prometheus",
  "p256 0.13.2",
  "proptest",
  "rand_core 0.6.4",
@@ -1139,6 +1151,7 @@ dependencies = [
  "cs-db",
  "cs-ops",
  "futures",
+ "metrics",
  "serde",
  "sqlx",
  "thiserror 2.0.21",
@@ -1147,6 +1160,39 @@ dependencies = [
  "unicase",
  "unicode-normalization",
  "uuid",
+]
+
+[[package]]
+name = "cs-resources-http"
+version = "0.0.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64 0.22.1",
+ "blake3",
+ "cs-api",
+ "cs-authz",
+ "cs-common",
+ "cs-crypto",
+ "cs-db",
+ "cs-identity",
+ "cs-kms",
+ "cs-ops",
+ "cs-resources",
+ "futures",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "time",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-normalization",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

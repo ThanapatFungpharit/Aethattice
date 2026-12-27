@@ -4,7 +4,7 @@
 // Knows only the HTTP contract (POST /api/v2/auth/token/refresh), never backend internals.
 import { ApiClient, type ApiClientOptions, type AuthHook } from "./client";
 import type { DpopKeyManager } from "./dpop";
-import { idempotencyKey as defaultIdempotencyKey } from "./idempotency";
+import { idempotencyKey as defaultIdempotencyKey, isValidIdempotencyKey } from "./idempotency";
 import { isApiError } from "./problem";
 import { systemClock, type Clock } from "./retry";
 
@@ -130,6 +130,14 @@ export interface RefreshGeneration {
 export interface RefreshMarker {
   read(): RefreshGeneration | undefined;
   write(expiresAt: number): void;
+  /**
+   * The Idempotency-Key of a refresh that was sent and never answered, because the page was reloaded or closed or
+   * the network failed. The server may have rotated the cookie for it, so the next refresh, by whichever tab, is a
+   * retry of that one and carries its key: with a new key the old cookie would count as stolen (§3 [R1]).
+   */
+  unanswered(): string | undefined;
+  /** Notes `key` before its refresh is sent; undefined when the answer is known. */
+  sent(key: string | undefined): void;
 }
 
 /** The subset of the Web Locks API the SDK uses. */
@@ -145,7 +153,7 @@ export function webLocksRefreshLock(locks: LockManagerLike, name: string = REFRE
   return {
     mode: "web-locks",
     run: (fn) => locks.request(name, { mode: "exclusive" }, fn),
-    ...(storage !== undefined && { marker: storageRefreshMarker(storage, `${name}:gen`) }),
+    ...(storage !== undefined && { marker: storageRefreshMarker(storage, name) }),
   };
 }
 
@@ -175,12 +183,17 @@ interface LeaseRecord {
   readonly until: number;
 }
 
-/** Refresh generation marker in localStorage: `{gen, expires_at}` only, never a token. Storage errors are ignored. */
-export function storageRefreshMarker(storage: StorageLike, key: string): RefreshMarker {
+/**
+ * Refresh marker in localStorage: the generation `{gen, expires_at}` in `<name>:gen` and the Idempotency-Key of an
+ * unanswered refresh in `<name>:sent`, never a token. Storage errors are ignored.
+ */
+export function storageRefreshMarker(storage: StorageLike, name: string): RefreshMarker {
+  const genKey = `${name}:gen`;
+  const sentKey = `${name}:sent`;
   return {
     read() {
       try {
-        const raw = storage.getItem(key);
+        const raw = storage.getItem(genKey);
         if (raw === null) return undefined;
         const v: unknown = JSON.parse(raw);
         if (isRecord(v) && typeof v.gen === "string" && typeof v.expires_at === "number") return { gen: v.gen, expiresAt: v.expires_at };
@@ -191,9 +204,25 @@ export function storageRefreshMarker(storage: StorageLike, key: string): Refresh
     },
     write(expiresAt) {
       try {
-        storage.setItem(key, JSON.stringify({ gen: defaultIdempotencyKey(), expires_at: expiresAt }));
+        storage.setItem(genKey, JSON.stringify({ gen: defaultIdempotencyKey(), expires_at: expiresAt }));
       } catch {
         // Quota or storage unavailable: waiting tabs then refresh themselves (still serialized, no reuse).
+      }
+    },
+    unanswered() {
+      try {
+        const key = storage.getItem(sentKey);
+        return key !== null && isValidIdempotencyKey(key) ? key : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    sent(key) {
+      try {
+        if (key === undefined) storage.removeItem(sentKey);
+        else storage.setItem(sentKey, key);
+      } catch {
+        // Without storage a refresh cut off by a reload cannot be told from reuse, as before.
       }
     },
   };
@@ -222,7 +251,7 @@ function readLease(storage: StorageLike, key: string): LeaseRecord | undefined {
  * assumption: announce in `<key>:x`, claim `<key>:y` if free, and when another tab announced in between,
  * wait `settleMs` and keep the lease only if `<key>:y` still names this tab. The holder renews the lease every
  * `leaseMs / 3`; a lease whose `until` has passed belongs to a crashed tab and may be taken over.
- * The lease records only a tab id and an expiry, never a token; the generation marker (`<key>:gen`) likewise.
+ * The lease records only a tab id and an expiry, never a token; the refresh marker (`<key>:gen`, `<key>:sent`) likewise.
  * Because this is weaker than Web Locks, the UI degrades to a single active tab in this mode (§3 [R1]).
  */
 export function localStorageLeaseLock(storage: StorageLike, opts: LeaseOptions = {}): RefreshLock {
@@ -264,7 +293,7 @@ export function localStorageLeaseLock(storage: StorageLike, opts: LeaseOptions =
 
   return {
     mode: "lease",
-    marker: storageRefreshMarker(storage, `${key}:gen`),
+    marker: storageRefreshMarker(storage, key),
     async run(fn) {
       await acquire();
       const stop = new AbortController();
@@ -399,7 +428,8 @@ export function defaultAuthChannel(g: typeof globalThis = globalThis): AuthChann
  * The SDK auth client (contract M1 §7). Implements {@link AuthHook} for {@link ApiClient}.
  * - The access token lives in memory only.
  * - Refreshes are deduplicated within the tab and serialized across tabs ({@link RefreshLock}).
- * - Every refresh carries a fresh Idempotency-Key, reused only for retries of that same refresh.
+ * - Every refresh carries a fresh Idempotency-Key, reused only for retries of that same refresh, also by the next
+ *   page when this one goes away before the answer.
  * - A tab that obtains a new token shares it on the {@link AuthChannel}; a tab that was waiting for the lock
  *   and received it meanwhile skips its own request.
  * - `authorization()` refreshes proactively when the token expires within the 60 s leeway ([R12]).
@@ -483,9 +513,34 @@ export class AuthSession implements AuthHook {
     return this.accessToken === undefined ? undefined : unverifiedClaim(this.accessToken, "scp");
   }
 
+  /**
+   * The `tid` claim of the current access token, read without verification. Used only to key client-side state
+   * per tenant (the consistency-context store, M2 §3.4); the server takes the tenant from the verified token.
+   */
+  get tenantId(): string | undefined {
+    return this.accessToken === undefined ? undefined : unverifiedClaim(this.accessToken, "tid");
+  }
+
+  /** The `sub` claim (the user's ID), read without verification. For display and for comparing with listed IDs only. */
+  get userId(): string | undefined {
+    return this.accessToken === undefined ? undefined : unverifiedClaim(this.accessToken, "sub");
+  }
+
   /** The DPoP key manager, when the session is DPoP-bound. */
   get dpopKeys(): DpopKeyManager | undefined {
     return this.dpop;
+  }
+
+  /**
+   * Goes on with the session this browser already has, when a page is loaded: the access token is only in memory, so
+   * a reloaded page and a new tab start without one. Resolves true when a usable token is held afterwards.
+   * Script cannot see the refresh cookie, but the DPoP key is stored for as long as the session lasts. Without a key
+   * there is no session to go on with, and nothing is asked of the server.
+   */
+  async resume(): Promise<boolean> {
+    if (!this.needsRefresh()) return true;
+    if (this.dpop !== undefined && (await this.dpop.publicKey().catch(() => undefined)) === undefined) return false;
+    return this.refresh();
   }
 
   /** Stops listening to the channel. */
@@ -522,7 +577,8 @@ export class AuthSession implements AuthHook {
 
   private async refreshSerialized(): Promise<boolean> {
     const seen = this.version;
-    const seenGen = this.lock.marker?.read()?.gen;
+    const marker = this.lock.marker;
+    const seenGen = marker?.read()?.gen;
     const receivedFresh = (): boolean => this.version !== seen && this.accessToken !== undefined && !this.needsRefresh();
     return this.lock.run(async () => {
       // Another tab refreshed while this one waited, and its token reached us: the cookie has rotated
@@ -531,16 +587,18 @@ export class AuthSession implements AuthHook {
       // Another tab refreshed while this one waited, but its broadcast has not arrived yet (delivery is not ordered
       // with the lock release). Wait for it, bounded; a crashed or silent holder only costs this wait, after which
       // this tab refreshes itself once with the cookie the browser now holds.
-      const m = this.lock.marker?.read();
+      const m = marker?.read();
       if (m !== undefined && m.gen !== seenGen && this.clock.now() < m.expiresAt - this.leewayMs) {
         await this.waitForVersionChange(seen, this.sharedTokenWaitMs);
         if (receivedFresh()) return true;
       }
-      const key = this.newKey();
+      const key = marker?.unanswered() ?? this.newKey();
+      marker?.sent(key);
       let result: AuthResult;
       try {
         result = await this.transport.refresh(key);
       } catch (e) {
+        if (isApiError(e) && !e.problem.retryable) marker?.sent(undefined);
         // `unauthenticated`: the refresh cookie is missing, expired, or its session was revoked (reuse).
         // The cookie is shared by all tabs, so they are all signed out.
         // Rev 8: the session has ended (revoked, reuse, or a proof from another key), so its DPoP key goes too.
@@ -550,6 +608,7 @@ export class AuthSession implements AuthHook {
         }
         return false;
       }
+      marker?.sent(undefined);
       this.adopt(result.access_token, this.clock.now() + result.expires_in * 1000, result.session_id, true);
       return true;
     });

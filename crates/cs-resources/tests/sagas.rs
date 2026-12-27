@@ -6,7 +6,8 @@ use cs_common::config::Policy;
 use cs_common::error::{Code, Error as PlatformError, ErrorCode};
 use cs_common::id::{OperationId, PrincipalId, ResourceId, TenantId, UserId};
 use cs_common::idempotency::IdempotencyKey;
-use cs_common::vector::DomainId;
+use cs_common::vector::{ConsistencyVector, DomainId};
+use cs_db::DomainPool;
 use cs_db::migrate::{Migrator, common_migrations};
 use cs_db::outbox::{OUTBOX_PARTITIONS, Outbox, OutboxRecord};
 use cs_db::testing::TestDomains;
@@ -14,15 +15,18 @@ use cs_ops::saga::{CrashHook, CrashPoint, ReconcileVerdict, SagaExecutor, SagaSt
 use cs_resources::creation::{self, CreateRequest, Creation, CreationSaga, Target};
 use cs_resources::error::ResourceError;
 use cs_resources::events::{self, ResourceEvent, SpaceCreated};
+use cs_resources::fence::{Authority, Authorizer, Fence, RowVersion, StepRequest};
 use cs_resources::folder::BucketingPolicy;
 use cs_resources::hierarchy::{self, WriteContext};
 use cs_resources::model::{self, Lock, ResourceState, SpaceKind};
 use cs_resources::name::ResourceName;
 use cs_resources::provisioning::{self, ProvisioningSaga};
+use cs_resources::sharing::{self, Subject, TenantRole};
+use futures::future::BoxFuture;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const RESOURCES: DomainId = DomainId::Resources;
@@ -32,6 +36,47 @@ const WAIT: Duration = Duration::from_secs(60);
 struct Env {
     domains: TestDomains,
     bucketing: BucketingPolicy,
+    authorizer: Arc<Allow>,
+}
+
+/// Allows everything, on the rows as they are: the permission checks have their own tests. The next
+/// `outdated` decisions are taken on rows that nobody has seen.
+#[derive(Debug)]
+struct Allow {
+    resources: DomainPool,
+    outdated: Mutex<u32>,
+    /// `again` of every request.
+    asked: Mutex<Vec<bool>>,
+}
+
+impl Authorizer for Allow {
+    fn authorize(&self, request: StepRequest) -> BoxFuture<'_, Result<Fence, Box<PlatformError>>> {
+        Box::pin(async move {
+            self.asked.lock().unwrap().push(request.again);
+            let outdated = {
+                let mut left = self.outdated.lock().unwrap();
+                let outdated = *left > 0;
+                *left = left.saturating_sub(1);
+                outdated
+            };
+            let mut rows = Vec::new();
+            let mut next = request.needs[0].0;
+            while let Some(resource) = next {
+                let tenant = request.tenant;
+                let found = self
+                    .resources
+                    .transaction(move |tx| Box::pin(model::load(tx, tenant, resource, Lock::None)))
+                    .await
+                    .unwrap();
+                let Some(found) = found else { break };
+                let mut version = RowVersion::from(&found);
+                version.acl_version -= i64::from(outdated);
+                rows.push((resource.into_uuid(), version));
+                next = found.parent_id;
+            }
+            Ok(Fence::new(rows, Instant::now() + WAIT))
+        })
+    }
 }
 
 type ResourceRow = (Uuid, String, String, Option<Uuid>, Option<Uuid>);
@@ -46,7 +91,13 @@ impl Env {
             let all = common_migrations().unwrap().merge(own).unwrap();
             Migrator::run(domains.pool(&domain), &all).await.unwrap();
         }
+        let authorizer = Arc::new(Allow {
+            resources: domains.pool(&RESOURCES).clone(),
+            outdated: Mutex::new(0),
+            asked: Mutex::default(),
+        });
         Some(Self {
+            authorizer,
             domains,
             bucketing: BucketingPolicy::from_policy(&Policy::default()),
         })
@@ -57,13 +108,19 @@ impl Env {
         let mut executor = SagaExecutor::new(self.domains.pool(&OPERATIONS).clone(), pools);
         let bucketing = self.bucketing;
         executor
-            .register(Arc::new(CreationSaga { bucketing }))
+            .register(Arc::new(CreationSaga {
+                bucketing,
+                authorizer: self.authorizer.clone(),
+            }))
             .unwrap();
         executor
             .register(Arc::new(ProvisioningSaga::tenant_bootstrap(bucketing)))
             .unwrap();
         executor
             .register(Arc::new(ProvisioningSaga::personal_space(bucketing)))
+            .unwrap();
+        executor
+            .register(Arc::new(ProvisioningSaga::first_admin(bucketing)))
             .unwrap();
         Arc::new(match crash {
             Some(hook) => executor.with_crash_hook(hook),
@@ -112,11 +169,13 @@ impl Env {
             .collect()
     }
 
-    fn write_context(&self, tenant: TenantId, actor: ResourceId) -> WriteContext {
+    fn write_context(&self, tenant: TenantId, actor: ResourceId) -> WriteContext<'static> {
         WriteContext {
             tenant,
             actor: Some(actor.into_uuid()),
+            member: None,
             bucketing: self.bucketing,
+            authority: Authority::System,
         }
     }
 
@@ -216,6 +275,9 @@ fn request(tenant: TenantId, principal: PrincipalId, target: Target, key: &str) 
     CreateRequest {
         tenant,
         principal,
+        session: None,
+        link: None,
+        context: ConsistencyVector::new(),
         key: IdempotencyKey::parse(key).unwrap(),
         digest: *blake3::hash(format!("{target:?}").as_bytes()).as_bytes(),
         target,
@@ -647,5 +709,118 @@ async fn every_tenant_and_member_gets_exactly_one_root() {
         }
         assert!(crashes >= 4, "only {crashes} crash points");
     }
+    env.domains.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_outdated_decision_is_taken_again_once_for_each_step() {
+    let Some(env) = Env::new().await else { return };
+    let executor = env.executor(None);
+    let (tenant, alice) = (tenant(), principal());
+    let space = request(tenant, alice, Target::SharedSpace, "space");
+    let space = created(creation::create(&executor, space, WAIT).await.unwrap());
+    let outdated = |count| {
+        env.authorizer.asked.lock().unwrap().clear();
+        *env.authorizer.outdated.lock().unwrap() = count;
+    };
+
+    outdated(1);
+    let one = request(tenant, alice, child(space, "drive.folder"), "one");
+    created(creation::create(&executor, one, WAIT).await.unwrap());
+    assert_eq!(*env.authorizer.asked.lock().unwrap(), [false, true, false]);
+
+    // Outdated twice: nothing is written and nothing has failed for good. The reconciler goes on.
+    outdated(2);
+    let two = request(tenant, alice, child(space, "drive.folder"), "two");
+    let (operation, committed) = pending(creation::create(&executor, two, WAIT).await.unwrap());
+    assert!(!committed);
+    assert_eq!(env.resources(tenant).await.len(), 2);
+    assert_eq!(env.finish(tenant, operation).await, SagaState::Completed);
+    env.domains.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_first_administrator_gets_the_role_once() {
+    let Some(env) = Env::new().await else { return };
+    let resources = env.domains.pool(&RESOURCES);
+    let roles = async |tenant: TenantId| {
+        let root = provisioning::tenant_resource(resources, tenant).await;
+        let root = root.unwrap().unwrap();
+        let read =
+            resources.transaction(move |tx| Box::pin(sharing::tenant_roles(tx, tenant, root)));
+        read.await.unwrap()
+    };
+    let mut crashes = 0;
+    loop {
+        let (tenant, user) = (tenant(), UserId::generate().unwrap());
+        let (hook, seen) = crash_at(crashes);
+        let run = async |executor: &SagaExecutor| {
+            provisioning::request_first_admin(executor, tenant, user)
+                .await
+                .map_err(|error| error.to_string())?;
+            for operation in env.operations(tenant).await {
+                executor
+                    .drive(tenant, operation)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok::<_, String>(())
+        };
+        let first = run(&env.executor(Some(hook))).await;
+        let crashed = seen.load(Ordering::SeqCst) > crashes;
+        assert_eq!(first.is_err(), crashed);
+        // The event comes again. The tenant had no resource yet, so the saga made it.
+        let executor = env.executor(None);
+        run(&executor).await.unwrap();
+        let operation = env.operations(tenant).await[0];
+        assert_eq!(env.finish(tenant, operation).await, SagaState::Completed);
+        let admin = (TenantRole::Admin, Subject::User(user.into_uuid()));
+        assert_eq!(roles(tenant).await, [admin]);
+        assert_eq!(env.resources(tenant).await.len(), 1);
+        // Whoever comes second does not get it as well.
+        let late = UserId::generate().unwrap();
+        let requested = provisioning::request_first_admin(&executor, tenant, late).await;
+        requested.unwrap();
+        for operation in env.operations(tenant).await {
+            assert_eq!(env.finish(tenant, operation).await, SagaState::Completed);
+        }
+        assert_eq!(roles(tenant).await, [admin]);
+        if !crashed {
+            // Another administrator takes the role away; the event does not give it back, an
+            // operator does.
+            let other = UserId::generate().unwrap();
+            let grant = async |user| {
+                let granted = provisioning::grant_admin(resources, env.bucketing, tenant, user);
+                granted.await.unwrap()
+            };
+            assert!(grant(other).await);
+            assert!(!grant(other).await);
+            let bucketing = env.bucketing;
+            let root = provisioning::tenant_resource(resources, tenant).await;
+            let root = root.unwrap().unwrap();
+            let ended = resources.transaction(move |tx| {
+                Box::pin(async move {
+                    let ctx = WriteContext {
+                        tenant,
+                        actor: None,
+                        member: None,
+                        bucketing,
+                        authority: Authority::System,
+                    };
+                    let role = TenantRole::Admin;
+                    sharing::end_tenant_role(tx, &ctx, root, role, user.into_uuid()).await
+                })
+            });
+            ended.await.unwrap();
+            run(&executor).await.unwrap();
+            let other = (TenantRole::Admin, Subject::User(other.into_uuid()));
+            assert_eq!(roles(tenant).await, [other]);
+            assert!(grant(user).await);
+            assert_eq!(roles(tenant).await.len(), 2);
+            break;
+        }
+        crashes += 1;
+    }
+    assert!(crashes >= 4, "only {crashes} crash points");
     env.domains.cleanup().await;
 }

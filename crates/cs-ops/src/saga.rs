@@ -27,6 +27,7 @@ use cs_common::vector::DomainId;
 use cs_db::idempotency::RequestDigest;
 use cs_db::outbox::OutboxPosition;
 use cs_db::{DbError, DomainPool, DomainTx};
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -40,6 +41,8 @@ use uuid::Uuid;
 pub const MAX_DOC_BYTES: usize = 64 * 1024;
 /// Forward retries of a post-pivot step before the saga is blocked for an operator.
 pub const DEFAULT_MAX_FORWARD_ATTEMPTS: u32 = 10;
+/// Sagas one reconciler pass drives at the same time.
+const PARALLEL_SAGAS: usize = 4;
 
 // ---------------------------------------------------------------------------------------------
 // States
@@ -177,7 +180,12 @@ pub struct StepContext {
     pub actor: PrincipalId,
     pub step: &'static str,
     pub input: Arc<Vec<u8>>,
+    /// What [`SagaDefinition::prepare`] returned for this run of the step.
+    pub prepared: Option<Prepared>,
 }
+
+/// A value that a definition hands from `prepare` to its own `apply` and `before_commit`.
+pub type Prepared = Arc<dyn std::any::Any + Send + Sync>;
 
 /// Result of a definition's reconciliation predicate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,6 +206,15 @@ pub struct ReconcileContext<'a> {
     pub pools: &'a BTreeMap<DomainId, DomainPool>,
 }
 
+/// How far a batch of [`SagaDefinition::advance`] came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Advance {
+    /// Something was done and more is left.
+    More,
+    /// The step itself may run now.
+    Ready,
+}
+
 /// A saga type. Steps run in order; the step named by [`SagaDefinition::pivot`] is the pivot;
 /// steps before it are pre-pivot (compensable), steps after it are post-pivot (forward-only).
 pub trait SagaDefinition: Send + Sync + 'static {
@@ -205,6 +222,42 @@ pub trait SagaDefinition: Send + Sync + 'static {
     fn protocol_version(&self) -> i32;
     fn steps(&self) -> Vec<StepDef>;
     fn pivot(&self) -> &'static str;
+
+    /// Before a step after the pivot: one bounded batch of work that does not fit into a single
+    /// transaction, with its own durable progress in the step's domain. Called again until it is
+    /// [`Advance::Ready`], perhaps by two processes at once and again after a crash, so each batch
+    /// has to continue from the stored progress. Like the step itself it only goes forward: what
+    /// fails for a single item is part of the result, not an error.
+    fn advance<'c>(
+        &'c self,
+        _ctx: &'c StepContext,
+        _pool: &'c DomainPool,
+    ) -> BoxFuture<'c, Result<Advance, DbError>> {
+        Box::pin(async { Ok(Advance::Ready) })
+    }
+
+    /// Before each run of a step's transaction, with no transaction open: work that must not happen
+    /// inside one, such as a permission decision in another domain. An error counts as the step's.
+    /// `again`: the last run was refused because what was prepared [`Self::is_outdated`]. Also runs
+    /// for a step that has committed already but is not recorded; its result is not needed then.
+    fn prepare<'c>(
+        &'c self,
+        _ctx: &'c StepContext,
+        _again: bool,
+    ) -> BoxFuture<'c, Result<Option<Prepared>, DbError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Whether `apply` failed only because what was prepared is outdated. The step is then prepared
+    /// and run once more.
+    fn is_outdated(&self, _error: &DbError) -> bool {
+        false
+    }
+
+    /// The last thing before COMMIT of a step that `apply` ran. An error rolls the step back.
+    fn before_commit(&self, _ctx: &StepContext) -> Result<(), DbError> {
+        Ok(())
+    }
 
     /// Apply `ctx.step` inside `tx` (its domain). Must write at least one outbox event via
     /// `cs_db::outbox::Outbox::append`. Return `Err(DbError::App(..))` for a permanent
@@ -386,6 +439,8 @@ impl From<OpsError> for CsError {
 pub enum CrashPoint {
     /// A step / compensation / fence transaction committed; the operation record is not yet updated.
     AfterStepTx { step: String, kind: &'static str },
+    /// A batch of [`SagaDefinition::advance`] committed; the operation record is not yet updated.
+    AfterBatch { step: String },
     /// The operation record was updated.
     AfterRecordUpdate { to: SagaState },
 }
@@ -692,6 +747,43 @@ impl SagaExecutor {
         OperationId::from_uuid(id).map_err(|e| OpsError::Encoding(e.to_string()))
     }
 
+    /// The operation that an earlier [`Self::start`] with this key recorded, if there is one.
+    pub async fn find(
+        &self,
+        tenant: TenantId,
+        saga_type: &str,
+        key: &IdempotencyKey,
+        digest: &RequestDigest,
+    ) -> Result<Option<OperationId>, OpsError> {
+        let named = Arc::new((saga_type.to_owned(), key.clone()));
+        let row: Option<(Uuid, Vec<u8>)> = self
+            .ops
+            .transaction(move |tx| {
+                let named = named.clone();
+                Box::pin(async move {
+                    Ok(sqlx::query_as(
+                        "SELECT operation_id, request_digest FROM sagas \
+                         WHERE tenant_id = $1 AND saga_type = $2 AND idempotency_key = $3",
+                    )
+                    .bind(tenant.as_uuid())
+                    .bind(&named.0)
+                    .bind(named.1.as_str())
+                    .fetch_optional(tx.conn())
+                    .await?)
+                })
+            })
+            .await?;
+        let Some((id, found)) = row else {
+            return Ok(None);
+        };
+        if found.as_slice() != digest.as_slice() {
+            let mismatch = CsError::new(ErrorCode::IdempotencyMismatch);
+            return Err(DbError::app(mismatch).into());
+        }
+        let id = OperationId::from_uuid(id).map_err(|e| OpsError::Encoding(e.to_string()))?;
+        Ok(Some(id))
+    }
+
     /// Load an operation record.
     pub async fn load(&self, tenant: TenantId, op: OperationId) -> Result<SagaRecord, OpsError> {
         let row: Option<Row> = self
@@ -782,6 +874,7 @@ impl SagaExecutor {
             actor: rec.actor,
             step,
             input: Arc::new(rec.doc.input.clone()),
+            prepared: None,
         }
     }
 
@@ -794,33 +887,42 @@ impl SagaExecutor {
     ) -> Result<Option<StepDone>, OpsError> {
         let pool = self.pool(&step.domain)?;
         let (tenant, op) = (rec.tenant_id.into_uuid(), rec.operation_id.into_uuid());
-        let ctx = Arc::new(Self::ctx(rec, step.name));
-        let def = def.clone();
-        let out = pool
-            .transaction(move |tx| {
-                let (def, ctx) = (def.clone(), ctx.clone());
-                Box::pin(async move {
-                    match claim_receipt(tx, tenant, op, ctx.step).await? {
-                        Receipt::Existing(b) => Ok(b.done),
-                        Receipt::Claimed => {
-                            let done = def.apply(&ctx, tx).await?;
-                            if done.outbox.is_empty() {
-                                return Err(DbError::Invalid(format!(
-                                    "step {} wrote no outbox event",
-                                    ctx.step
-                                )));
+        let mut again = false;
+        let out = loop {
+            let mut ctx = Self::ctx(rec, step.name);
+            ctx.prepared = def.prepare(&ctx, again).await?;
+            let ctx = Arc::new(ctx);
+            let result = pool
+                .transaction(|tx| {
+                    let (def, ctx) = (def.clone(), ctx.clone());
+                    Box::pin(async move {
+                        match claim_receipt(tx, tenant, op, ctx.step).await? {
+                            Receipt::Existing(b) => Ok(b.done),
+                            Receipt::Claimed => {
+                                let done = def.apply(&ctx, tx).await?;
+                                if done.outbox.is_empty() {
+                                    return Err(DbError::Invalid(format!(
+                                        "step {} wrote no outbox event",
+                                        ctx.step
+                                    )));
+                                }
+                                let body = StepRecordBody {
+                                    committed: true,
+                                    done: Some(done.clone()),
+                                };
+                                write_receipt(tx, tenant, op, ctx.step, &body).await?;
+                                def.before_commit(&ctx)?;
+                                Ok(Some(done))
                             }
-                            let body = StepRecordBody {
-                                committed: true,
-                                done: Some(done.clone()),
-                            };
-                            write_receipt(tx, tenant, op, ctx.step, &body).await?;
-                            Ok(Some(done))
                         }
-                    }
+                    })
                 })
-            })
-            .await?;
+                .await;
+            match result {
+                Err(error) if !again && def.is_outdated(&error) => again = true,
+                result => break result?,
+            }
+        };
         self.crash_at(CrashPoint::AfterStepTx {
             step: step.name.to_owned(),
             kind: "apply",
@@ -1019,8 +1121,9 @@ impl SagaExecutor {
         }
     }
 
-    /// Advance the saga as far as possible. Returns the state reached (terminal unless a
-    /// transient error stopped progress, which is returned as an error and retried later).
+    /// Advance the saga as far as possible. Returns the state reached: terminal, or `completing` when
+    /// a batch was done and more is left, so that one long saga does not hold up the others. A
+    /// transient error that stopped progress is returned as an error and retried later.
     pub async fn drive(&self, tenant: TenantId, op: OperationId) -> Result<SagaState, OpsError> {
         loop {
             let rec = self.load(tenant, op).await?;
@@ -1118,7 +1221,23 @@ impl SagaExecutor {
                         self.cas(&rec, SagaState::Completed, &doc, result).await?;
                         continue;
                     };
-                    match self.run_apply(&def, &rec, &steps[i]).await {
+                    let ctx = Self::ctx(&rec, steps[i].name);
+                    let batch = def.advance(&ctx, self.pool(&steps[i].domain)?).await;
+                    let applied = match batch {
+                        Ok(Advance::More) => {
+                            self.crash_at(CrashPoint::AfterBatch {
+                                step: steps[i].name.to_owned(),
+                            })?;
+                            // Progress: earlier failed attempts no longer count, and the other
+                            // sagas come first in the next pass.
+                            doc.steps[i].attempts = 0;
+                            self.cas(&rec, SagaState::Completing, &doc, None).await?;
+                            return Ok(SagaState::Completing);
+                        }
+                        Ok(Advance::Ready) => self.run_apply(&def, &rec, &steps[i]).await,
+                        Err(error) => Err(error.into()),
+                    };
+                    match applied {
                         Ok(Some(done)) => {
                             doc.steps[i].status = StepStatus::Done;
                             doc.steps[i].done = Some(done);
@@ -1237,6 +1356,8 @@ pub struct ReconcileReport {
     pub terminal: usize,
     pub errors: usize,
     pub divergent: Vec<(OperationId, String)>,
+    /// Sagas that did a batch and have more to do.
+    pub unfinished: usize,
 }
 
 /// Level-triggered reconciler: repeatedly drives every non-terminal saga from authoritative
@@ -1271,13 +1392,20 @@ impl Reconciler {
             .await?;
         let mut report = ReconcileReport::default();
         let mut oldest = 0f64;
+        let mut sagas = Vec::with_capacity(ids.len());
         for (tenant, id, age) in ids {
             oldest = oldest.max(age);
-            report.examined += 1;
             let op = OperationId::from_uuid(id).map_err(|e| OpsError::Encoding(e.to_string()))?;
             let tenant =
                 TenantId::from_uuid(tenant).map_err(|e| OpsError::Encoding(e.to_string()))?;
-            match self.exec.drive(tenant, op).await {
+            sagas.push((tenant, op));
+        }
+        let mut driven = futures::stream::iter(sagas)
+            .map(|(tenant, op)| async move { (tenant, op, self.exec.drive(tenant, op).await) })
+            .buffer_unordered(PARALLEL_SAGAS);
+        while let Some((tenant, op, state)) = driven.next().await {
+            report.examined += 1;
+            match state {
                 Ok(state) if state.is_terminal() => {
                     report.terminal += 1;
                     if let ReconcileVerdict::Divergent(why) = self.exec.verify(tenant, op).await? {
@@ -1285,7 +1413,7 @@ impl Reconciler {
                         report.divergent.push((op, why));
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => report.unfinished += 1,
                 Err(e) => {
                     report.errors += 1;
                     tracing::warn!(operation_id = %op, error = %e, "saga step failed; will retry");
@@ -1301,12 +1429,19 @@ impl Reconciler {
     pub async fn run(self, interval: Duration, shutdown: impl std::future::Future<Output = ()>) {
         tokio::pin!(shutdown);
         loop {
-            if let Err(e) = self.run_once().await {
-                tracing::warn!(error = %e, "reconciler pass failed");
-            }
+            let pass = async {
+                match self.run_once().await {
+                    // There is more to do right now. After an error the pause stays, so that a
+                    // failing saga does not use up its attempts at once.
+                    Ok(report) if report.unfinished > 0 && report.errors == 0 => return,
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "reconciler pass failed"),
+                }
+                tokio::time::sleep(interval).await;
+            };
             tokio::select! {
                 _ = &mut shutdown => return,
-                _ = tokio::time::sleep(interval) => {}
+                () = pass => {}
             }
         }
     }

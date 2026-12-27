@@ -18,10 +18,10 @@
 //!   identity transaction, writing `identity.credentials.changed` and `identity.user.updated`.
 //!   Sessions are issued only by `login/finish`.
 
-use crate::admin::{AdminError as AuthError, AdminResult as AuthResult};
+use crate::admin::{AdminError as AuthError, AdminResult as AuthResult, Purpose};
 use crate::dpop::{self, ReplayStore, VerifiedProof};
 use crate::idem::{Entry, Idem, IdemRequest, Out, Ran, Reply};
-use crate::jws::{AccessClaims, AccessTokens};
+use crate::jws::{AccessClaims, AccessTokens, Confirmation, LinkClaims, refused};
 use crate::keys::{OpaqueKeys, ServerKeyVersion};
 use crate::login::normalize_login;
 use crate::notify::Notifier;
@@ -165,6 +165,8 @@ struct SetupLinkCompleted<'a> {
     tenant_id: TenantId,
     user_id: UserId,
     purpose: &'a str,
+    /// Missing in events of the first version, all of whose links have the purpose `first_admin`.
+    grants_admin: bool,
 }
 
 pub(crate) fn unauthenticated() -> AuthError {
@@ -452,6 +454,17 @@ pub(crate) fn dpop_proof_required() -> AuthError {
 }
 
 /// The authentication service.
+/// The authorization epochs of this deployment (M2 contract §2.6).
+#[async_trait::async_trait]
+pub trait AuthzEpochs: Send + Sync {
+    /// `(global, tenant)` for a token that is issued now: those in force, or lower ones when they
+    /// cannot be read, which must not keep anyone from signing in.
+    async fn at_issuance(&self, tenant: TenantId) -> (i64, i64);
+
+    /// The newest ones this process knows of, without waiting.
+    fn current(&self, tenant: TenantId) -> Option<(i64, i64)>;
+}
+
 pub struct AuthService {
     pub(crate) pool: DomainPool,
     kms: Arc<dyn Kms>,
@@ -464,6 +477,7 @@ pub struct AuthService {
     pub(crate) webauthn: Option<Arc<webauthn_rs::Webauthn>>,
     /// Rate limits of the authentication endpoints (contract §5).
     pub(crate) limiter: Arc<RateLimiter>,
+    epochs: Option<Arc<dyn AuthzEpochs>>,
     /// Out-of-band delivery of recovery links (contract §4).
     pub(crate) notifier: Arc<dyn Notifier>,
     /// Dummy Argon2id hash for unknown recovery-code IDs (same timing path, rev 11).
@@ -516,6 +530,7 @@ impl AuthService {
             tokens: AccessTokens::new(kms.clone(), deployment_domain),
             kms,
             keys: OnceCell::new(),
+            epochs: None,
             policy,
             last_sweep: AtomicI64::new(0),
             replay: ReplayStore::new(pool_for_replay),
@@ -533,6 +548,35 @@ impl AuthService {
     }
 
     /// Replace the recovery-link notifier (contract §4).
+    /// Bind access tokens to the authorization epochs (M2 contract §8.9).
+    pub fn with_epochs(mut self, epochs: Arc<dyn AuthzEpochs>) -> Self {
+        self.epochs = Some(epochs);
+        self
+    }
+
+    /// The policy for issuing tokens, with the epochs they carry. Read before the transaction.
+    pub(crate) async fn issuing_policy(&self, tenant: TenantId) -> SessionPolicy {
+        let mut policy = self.policy;
+        if let Some(epochs) = &self.epochs {
+            policy.av = Some(epochs.at_issuance(tenant).await);
+        }
+        policy
+    }
+
+    /// A token from before the current epochs has to be refreshed.
+    fn require_current_epochs(&self, claims: &AccessClaims) -> AuthResult<()> {
+        let (Some(epochs), Some((global, own))) = (&self.epochs, claims.av) else {
+            return Ok(());
+        };
+        let (tenant, _, _) = Self::subject(claims)?;
+        match epochs.current(tenant) {
+            Some(current) if global < current.0 || own < current.1 => {
+                refused("epoch", Err(unauthenticated()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn with_notifier(mut self, notifier: Arc<dyn Notifier>) -> Self {
         self.notifier = notifier;
         self
@@ -551,7 +595,7 @@ impl AuthService {
 
     /// Verify an optional DPoP proof on a request without an access token (login/finish,
     /// refresh): form, signature, claims, then the shared replay check.
-    pub(crate) async fn proof_without_token(
+    pub async fn proof_without_token(
         &self,
         tenant: TenantId,
         ctx: &RequestCtx<'_>,
@@ -590,22 +634,54 @@ impl AuthService {
                 )
             })?;
         let claims = self.tokens.verify(token, unix_now()).await?;
-        self.require_active_session(&claims).await?;
+        self.require_current_epochs(&claims)?;
+        let (tenant, user, session) = Self::subject(&claims)?;
+        let active = self.require_active_session(tenant, user, session, Some(claims.sgen));
+        refused("session", active.await)?;
         // rev 11: an enrolment-only session may call only the enrolment routes.
         if claims.scp.as_deref() == Some(session::SCOPE_MFA_ENROLMENT)
             && !enrolment_allowed(ctx.method, ctx.path)
         {
             return Err(mfa_required_error());
         }
-        self.require_binding(scheme, token, &claims, ctx).await?;
+        let bound = self.require_binding(scheme, token, tenant, claims.cnf.as_ref(), ctx);
+        refused("binding", bound.await)?;
+        Ok(claims)
+    }
+
+    /// Authenticate a request by a link-share access token (M2 contract §5.2). The session it was
+    /// opened in must be active, as for a token of the member themselves. Whether the link still counts
+    /// is for the authorization decision.
+    pub async fn authorize_link(
+        &self,
+        authorization: &str,
+        ctx: &RequestCtx<'_>,
+    ) -> AuthResult<LinkClaims> {
+        let (scheme, token) = authorization.split_once(' ').ok_or_else(unauthenticated)?;
+        let token = token.trim();
+        let claims = self.tokens.verify_link(token, unix_now()).await?;
+        let tenant = claims.tid.parse().map_err(|_| unauthenticated())?;
+        if let Some(member) = &claims.member {
+            let user = member.sub.parse().map_err(|_| unauthenticated())?;
+            let session = member.sid.parse().map_err(|_| unauthenticated())?;
+            let active = self.require_active_session(tenant, user, session, None);
+            refused("session", active.await)?;
+        }
+        let bound = self.require_binding(scheme, token, tenant, claims.cnf.as_ref(), ctx);
+        refused("binding", bound.await)?;
         Ok(claims)
     }
 
     /// Rev 14: the token's session must exist, be `active` and be at generation `sgen`
-    /// (revocation and refresh rotation take effect before the token expires).
-    async fn require_active_session(&self, claims: &AccessClaims) -> AuthResult<()> {
-        let (tenant, user, session) = Self::subject(claims)?;
-        let sgen = claims.sgen;
+    /// (revocation and refresh rotation take effect before the token expires). The token of a link
+    /// names no generation: it outlives a refresh, but not the session.
+    async fn require_active_session(
+        &self,
+        tenant: TenantId,
+        user: UserId,
+        session: SessionId,
+        sgen: Option<i64>,
+    ) -> AuthResult<()> {
         let found: Option<i32> = self
             .pool
             .read_snapshot(move |tx| {
@@ -613,7 +689,7 @@ impl AuthService {
                     Ok(sqlx::query_scalar(
                         "SELECT 1 FROM sessions \
                          WHERE tenant_id = $1 AND session_id = $2 AND user_id = $3 \
-                           AND state = 'active' AND generation = $4",
+                           AND state = 'active' AND generation = coalesce($4, generation)",
                     )
                     .bind(tenant.as_uuid())
                     .bind(session.as_uuid())
@@ -633,11 +709,12 @@ impl AuthService {
         &self,
         scheme: &str,
         token: &str,
-        claims: &AccessClaims,
+        tenant: TenantId,
+        cnf: Option<&Confirmation>,
         ctx: &RequestCtx<'_>,
     ) -> AuthResult<()> {
         if scheme.eq_ignore_ascii_case("bearer") {
-            return if claims.cnf.is_some() {
+            return if cnf.is_some() {
                 Err(unauthenticated())
             } else {
                 Ok(())
@@ -646,7 +723,7 @@ impl AuthService {
         if !scheme.eq_ignore_ascii_case("dpop") {
             return Err(unauthenticated());
         }
-        let cnf = claims.cnf.as_ref().ok_or_else(unauthenticated)?;
+        let cnf = cnf.ok_or_else(unauthenticated)?;
         let proof = ctx.dpop.ok_or_else(unauthenticated)?;
         let v = dpop::verify_proof(
             proof,
@@ -658,7 +735,6 @@ impl AuthService {
         if v.jkt_b64() != cnf.jkt {
             return Err(unauthenticated());
         }
-        let (tenant, _, _) = Self::subject(claims)?;
         self.replay.require_fresh(tenant, &v).await
     }
 
@@ -920,7 +996,7 @@ impl AuthService {
         }
         let kid = self.signing_kid().await?;
         let kid_enc = kid.clone();
-        let policy = self.policy;
+        let policy = self.issuing_policy(tenant).await;
         let source = source.to_owned();
         let ua = user_agent.map(str::to_owned);
         let ran = crate::idem::run(
@@ -1101,10 +1177,14 @@ impl AuthService {
             .read_snapshot(move |tx| {
                 Box::pin(async move {
                     Ok(sqlx::query_as(
-                        "SELECT u.user_id, u.login FROM setup_links l \
+                        "SELECT u.user_id, u.login FROM ( \
+                           SELECT tenant_id, user_id, state, expires_at FROM setup_links \
+                             WHERE tenant_id = $1 AND token_hash = $2 \
+                           UNION ALL SELECT tenant_id, user_id, state, expires_at \
+                             FROM account_links WHERE tenant_id = $1 AND token_hash = $2) l \
                          JOIN users u ON u.tenant_id = l.tenant_id AND u.user_id = l.user_id \
                          JOIN tenants t ON t.tenant_id = l.tenant_id \
-                         WHERE l.tenant_id = $1 AND l.token_hash = $2 AND l.state = 'active' \
+                         WHERE l.state = 'active' \
                            AND l.expires_at > now() AND u.status = 'invited' AND t.state = 'active'",
                     )
                     .bind(tenant.as_uuid())
@@ -1474,7 +1554,7 @@ impl AuthService {
         let parsed = token::parse(refresh_token).map_err(|_| unauthenticated())?;
         let (tenant, hash) = (parsed.tenant_id, parsed.hash);
         let key = idempotency_key.to_owned();
-        let policy = self.policy;
+        let policy = self.issuing_policy(tenant).await;
         // rev 8: the binding decision is made under the token's row lock; a replay store
         // outage fails closed (503) before anything is touched.
         let proof = match self.proof_without_token(tenant, ctx).await {
@@ -1560,8 +1640,9 @@ impl AuthService {
             .map(|(s, t)| (s, t.trim()))
             .ok_or_else(unauthenticated)?;
         let claims = self.tokens.verify(token, unix_now()).await?;
-        self.require_binding(scheme, token, &claims, ctx).await?;
         let (tenant, user, session) = Self::subject(&claims)?;
+        let bound = self.require_binding(scheme, token, tenant, claims.cnf.as_ref(), ctx);
+        refused("binding", bound.await)?;
         // `DELETE /me/sessions/{sid}`: only the caller's own session (rev 16 P4).
         if own_sid.is_some_and(|s| Uuid::parse_str(s).ok() != Some(session.into_uuid())) {
             return Err(unauthenticated());
@@ -2017,17 +2098,31 @@ async fn register_finish_in_tx(
     let (uid, grant) = (t.user.ok_or_else(fail)?, t.grant.ok_or_else(fail)?);
     let user = UserId::from_uuid(uid).map_err(|e| DbError::Invalid(e.to_string()))?;
     // Setup link: consume it (CAS on state).
-    let used_link_purpose: Option<String> = sqlx::query_scalar(
-        "UPDATE setup_links SET state = 'used', used_at = now(), version = version + 1 \
-         WHERE tenant_id = $1 AND token_hash = $2 AND user_id = $3 \
-           AND state = 'active' AND expires_at > now() RETURNING purpose",
-    )
-    .bind(tenant.as_uuid())
-    .bind(&grant)
-    .bind(uid)
-    .fetch_optional(tx.conn())
-    .await?;
-    if let Some(setup_link_purpose) = used_link_purpose {
+    let mut used = None;
+    for (purpose, consume) in [
+        (
+            Purpose::FirstAdmin,
+            "UPDATE setup_links SET state = 'used', used_at = now(), version = version + 1 \
+             WHERE tenant_id = $1 AND token_hash = $2 AND user_id = $3 \
+               AND state = 'active' AND expires_at > now() RETURNING grants_admin",
+        ),
+        (
+            Purpose::Account,
+            "UPDATE account_links SET state = 'used', used_at = now(), version = version + 1 \
+             WHERE tenant_id = $1 AND token_hash = $2 AND user_id = $3 \
+               AND state = 'active' AND expires_at > now() RETURNING false",
+        ),
+    ] {
+        let consume = sqlx::query_scalar::<_, bool>(consume)
+            .bind(tenant.as_uuid())
+            .bind(&grant)
+            .bind(uid);
+        if let Some(grants_admin) = consume.fetch_optional(tx.conn()).await? {
+            used = Some((purpose, grants_admin));
+            break;
+        }
+    }
+    if let Some((purpose, grants_admin)) = used {
         let activated = sqlx::query(
             "UPDATE users SET status = 'active', version = version + 1, updated_at = now() \
              WHERE tenant_id = $1 AND user_id = $2 AND status = 'invited'",
@@ -2087,7 +2182,8 @@ async fn register_finish_in_tx(
                 payload: &SetupLinkCompleted {
                     tenant_id: tenant,
                     user_id: user,
-                    purpose: &setup_link_purpose,
+                    purpose: purpose.as_str(),
+                    grants_admin,
                 },
             },
         )

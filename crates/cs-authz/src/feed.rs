@@ -15,6 +15,7 @@ use cs_db::{DbError, DomainPool, DomainTx};
 use cs_kms::Kms;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// Feed partitions P (contract §11, a fixed format constant).
@@ -66,6 +67,14 @@ pub struct Source {
     pub partition: i32,
     pub position: i64,
     pub event_id: Uuid,
+}
+
+/// How long ago the event with this ID was written, for metrics only: the clocks may differ.
+pub(crate) fn seconds_since(event_id: Uuid) -> Option<f64> {
+    let (seconds, nanos) = event_id.get_timestamp()?.to_unix();
+    let written = UNIX_EPOCH + Duration::new(seconds, nanos);
+    let age = SystemTime::now().duration_since(written);
+    Some(age.unwrap_or_default().as_secs_f64())
 }
 
 /// Payload of `revocation-record/v1`.
@@ -144,6 +153,28 @@ impl Sequencer {
         source: &Source,
         revocations: &[Revocation],
     ) -> Result<Vec<SignedRecord>, AuthzError> {
+        self.sign(pool, tenant, source, revocations, 0).await
+    }
+
+    /// The same for a transaction that raises the tenant's epoch before it calls [`append`].
+    pub(crate) async fn prepare_in_next_epoch(
+        &self,
+        pool: &DomainPool,
+        tenant: TenantId,
+        source: &Source,
+        revocations: &[Revocation],
+    ) -> Result<Vec<SignedRecord>, AuthzError> {
+        self.sign(pool, tenant, source, revocations, 1).await
+    }
+
+    async fn sign(
+        &self,
+        pool: &DomainPool,
+        tenant: TenantId,
+        source: &Source,
+        revocations: &[Revocation],
+        epochs_ahead: i64,
+    ) -> Result<Vec<SignedRecord>, AuthzError> {
         if revocations.is_empty() {
             return Ok(Vec::new());
         }
@@ -174,7 +205,7 @@ impl Sequencer {
                 sequence: sequence + offset,
                 tenant_id: tenant,
                 tenant_sequence: tenant_sequence + offset,
-                tenant_epoch: epoch,
+                tenant_epoch: epoch + epochs_ahead,
                 source: source.clone(),
                 revocation: *revocation,
             };

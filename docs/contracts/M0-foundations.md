@@ -173,6 +173,8 @@ Step idempotency is the framework's job, not the saga author's (rev 2):
 - The framework writes the receipt in the same local transaction as the step's effect.
 - When a step is delivered again, the framework finds the receipt and returns the stored result without re-running the step.
 - The saga author implements only the step body against the transaction handle.
+- Work that must not happen inside a transaction, such as a permission decision in another domain, goes into `prepare` (rev 13). It runs before each run of a step's transaction and hands a value to the step body. If the step fails only because that value is outdated (`is_outdated`), the framework prepares and runs it once more. `before_commit` is the last thing before COMMIT and can still roll the step back. All three are optional.
+- Work after the pivot that does not fit into one transaction goes into `advance` (rev 14). The framework calls it before a post-pivot step until it says that the step may run. Each call is one bounded batch in the step's domain with its own durable progress there, and must be safe to repeat and to run twice at once, because batches have no receipts. After each batch the saga gives way to the others, and the count of failed attempts starts again.
 
 - The state machine is enforced by compare-and-set on `version`.
   - `compensating` is reachable only from pre-pivot states.
@@ -244,3 +246,14 @@ OpenTelemetry tracing with W3C trace context propagation, structured JSON logs, 
 - 2026-12-22 rev 12 (TL; from the QA review of M2 slice 3, `M2-resources-authz.md` §15.8):
   - **Local KMS (§9).** A process reads the store again under the same lock with which it changes its copy. In rev 11 a slow reader could put an older copy back, and the next key creation then wrote that one.
   - **Outbox activity poll.** `poll_all_shards` is one statement without pages and carries an index hint, because with table statistics the planner scans the table. `poll_shard` is removed.
+- 2026-12-22 rev 13 (TL; from the M2 write fence, `M2-resources-authz.md` §4.5):
+  - **Saga steps (§5.4).** `SagaDefinition` gains the optional `prepare`, `is_outdated` and `before_commit`. Stored records do not change.
+  - **Outbox (§5.2).** `Outbox::heads` reads the committed heads of a set of tenants by point reads.
+  - **Configuration (§6).** An `api` process with `[domains.authz]` also needs `[cluster].id`, `[kms]` and the domains identity and resources, for the revocation consumer (`M2-resources-authz.md` §2.5). `check-config` names what is missing.
+- 2026-12-22 rev 14 (TL; from the batched sagas, `M2-resources-authz.md` §7.6.4 and §7.6.5):
+  - **Saga steps (§5.4).** `SagaDefinition` gains the optional `advance`. A step stays one transaction, and stored records do not change.
+  - **Saga driver (§5.4).** A pass drives up to 4 sagas at once and starts the next pass immediately while a saga has batches left and none failed. The control role allows 600 failed attempts in a row after the pivot, at least ten minutes, before `blocked_for_operator`; the framework's default stays 10.
+- 2026-12-22 rev 15 (TL; from the QA review of M2 slices 4 and 5, finding S45-F10, and the HTTP API of `M2-resources-authz.md` rev 20):
+  - **KMS keys (§9).** The `authz-cache` HMAC-SHA-256 key authenticates the shared authorization cache entries in Valkey (`M2-resources-authz.md` §4.4). It is made, wrapped, stored and rotated like `listing-cursor`.
+  - **Configuration (§6).** An `api` process with `[domains.authz]` also needs `[domains.operations]`, for the sagas it starts (`M2-resources-authz.md` §15.9, D15).
+- 2026-12-22 rev 16 (TL; from the reconcilers, `M2-resources-authz.md` rev 21): the `control` role also needs `[control.reconcilers.identity]` and `[control.reconcilers.resources]`, the connections of the reconcilers' database user, unless it runs with `--dev` (§6).

@@ -111,6 +111,7 @@ pub struct Resource {
 
 #[derive(sqlx::FromRow)]
 struct Row {
+    resource_id: Uuid,
     type_name: String,
     parent_id: Option<Uuid>,
     name: String,
@@ -142,16 +143,16 @@ pub enum Lock {
 }
 
 macro_rules! select_resource {
-    ($lock:literal) => {
+    ($which:literal) => {
         concat!(
-            "SELECT type_name, parent_id, name, sort_key, owner_id, creator_id, state, \
+            "SELECT resource_id, type_name, parent_id, name, sort_key, owner_id, creator_id, state, \
              (extract(epoch FROM trashed_at) * 1000000)::bigint AS trashed_at_us, trashed_by, \
              legal_hold OR COALESCE(retention_until > now(), false) AS locked, acl_version, inherit, \
              generation, container_height, metadata::text AS metadata, \
              (extract(epoch FROM created_at) * 1000000)::bigint AS created_at_us, \
              (extract(epoch FROM modified_at) * 1000000)::bigint AS modified_at_us, version \
-             FROM resources WHERE tenant_id = $1 AND resource_id = $2",
-            $lock
+             FROM resources WHERE tenant_id = $1 AND resource_id ",
+            $which
         )
     };
 }
@@ -164,20 +165,38 @@ pub async fn load(
     lock: Lock,
 ) -> Result<Option<Resource>, DbError> {
     let sql = match lock {
-        Lock::None => select_resource!(""),
-        Lock::Share => select_resource!(" FOR SHARE"),
-        Lock::Update => select_resource!(" FOR UPDATE"),
+        Lock::None => select_resource!("= $2"),
+        Lock::Share => select_resource!("= $2 FOR SHARE"),
+        Lock::Update => select_resource!("= $2 FOR UPDATE"),
     };
     let row: Option<Row> = sqlx::query_as(sql)
         .bind(tenant.as_uuid())
         .bind(resource.as_uuid())
         .fetch_optional(tx.conn())
         .await?;
-    let Some(row) = row else { return Ok(None) };
+    row.map(|row| decode(tenant, row)).transpose()
+}
+
+/// Read several resources of `tenant`, in any state and any order. Missing ones are left out.
+pub async fn load_many(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    resources: &[ResourceId],
+) -> Result<Vec<Resource>, DbError> {
+    let ids: Vec<Uuid> = resources.iter().map(|id| id.into_uuid()).collect();
+    let rows: Vec<Row> = sqlx::query_as(select_resource!("= ANY($2)"))
+        .bind(tenant.as_uuid())
+        .bind(ids)
+        .fetch_all(tx.conn())
+        .await?;
+    rows.into_iter().map(|row| decode(tenant, row)).collect()
+}
+
+fn decode(tenant: TenantId, row: Row) -> Result<Resource, DbError> {
     let corrupt = |what: &str| DbError::Invalid(format!("corrupt resource row: {what}"));
-    Ok(Some(Resource {
+    Ok(Resource {
         tenant_id: tenant,
-        resource_id: resource,
+        resource_id: ResourceId::from_uuid(row.resource_id).map_err(|_| corrupt("resource_id"))?,
         type_name: row.type_name,
         parent_id: row
             .parent_id
@@ -200,7 +219,7 @@ pub async fn load(
         created_at_us: row.created_at_us,
         modified_at_us: row.modified_at_us,
         version: row.version,
-    }))
+    })
 }
 
 /// The journal's before or after image of a resource (§19.1).

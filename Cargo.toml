@@ -16,6 +16,7 @@ cs-kms = { path = "crates/cs-kms" }
 cs-db = { path = "crates/cs-db" }
 cs-ops = { path = "crates/cs-ops" }
 cs-resources = { path = "crates/cs-resources" }
+cs-resources-http = { path = "crates/cs-resources-http" }
 cs-authz = { path = "crates/cs-authz" }
 cs-api = { path = "crates/cs-api" }
 cs-identity = { path = "crates/cs-identity" }
@@ -24,7 +25,6 @@ async-trait = "0.1.89"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query", "original-uri", "matched-path"] }
 base64 = "0.22.1"
 blake3 = "1.8.7"
-bytes = "1.10.1"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 ciborium = "0.2.2"
 clap = { version = "4.6.1", features = ["derive"] }
@@ -44,6 +44,7 @@ serde_json = "1.0.150"
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "uuid", "macros"] }
 tempfile = "3.27.0"
 thiserror = "2.0.18"
+time = { version = "0.3.55", default-features = false, features = ["formatting", "parsing", "std"] }
 tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "net", "time", "signal", "sync", "fs"] }
 toml = { version = "1.2.1", default-features = false, features = ["parse", "serde", "std"] }
 tower = { version = "0.5.3", features = ["util"] }
@@ -55,6 +56,7 @@ uuid = { version = "1.29.2", default-features = false, features = ["std", "serde
 zeroize = { version = "1.9.1", features = ["derive"] }
 serde_jcs = "0.2.0"
 sha2 = "0.11.1"
+hmac = "0.13.0"
 cs-identity-wire = { path = "crates/cs-identity-wire" }
 # OPAQUE (M1 contract rev 5 §2.1): opaque-ke 4.0.1 (RFC 9807) with argon2 0.5. opaque-ke 4 is
 # built on the digest 0.10 ecosystem, so its SHA-512 comes from sha2 0.10.

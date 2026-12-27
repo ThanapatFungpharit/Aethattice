@@ -1,5 +1,21 @@
 // Web shell entry (spec §14.1).
-import { ApiClient, AuthSession, DpopKeyManager, browserCredentials, httpRefreshTransport, installTokens, workerOpaqueEngine } from "@cs/sdk";
+import {
+  AdminClient,
+  ApiClient,
+  AuthSession,
+  ConsistencyStore,
+  DirectoryClient,
+  DpopKeyManager,
+  LinkSession,
+  ResourcesClient,
+  SharingClient,
+  bindConsistencyStore,
+  bindLinkSession,
+  browserCredentials,
+  httpRefreshTransport,
+  installTokens,
+  workerOpaqueEngine,
+} from "@cs/sdk";
 import "./cs-shell-app";
 import { registerShellMessages } from "./messages";
 
@@ -16,6 +32,14 @@ const dpop = new DpopKeyManager();
 const client = new ApiClient({ baseUrl, dpop });
 const session = new AuthSession({ transport: httpRefreshTransport({ baseUrl, dpop }), dpop });
 const authedClient = new ApiClient({ baseUrl, auth: session, dpop });
+// M2 §3.4: consistency contexts live in memory per tenant and are dropped when the session ends.
+const consistency = new ConsistencyStore();
+bindConsistencyStore(consistency, session);
+const api = { client: authedClient, store: consistency, tenant: () => session.tenantId };
+// M2 §5.3: link tokens live only in memory, are sent only by the link's own client, and go with the session. A
+// signed-in user opens links with their access token (links for members need it); otherwise anonymously.
+const links = new LinkSession({ baseUrl, dpop, opener: () => (session.state.authenticated ? authedClient : client) });
+bindLinkSession(links, session);
 const worker = new Worker(new URL("./opaque-worker.ts", import.meta.url), { type: "module" });
 const engine = workerOpaqueEngine(worker);
 
@@ -23,7 +47,14 @@ const app = document.createElement("cs-shell-app");
 app.client = client;
 app.identity = { client, engine, session };
 app.authedClient = authedClient;
+app.resources = new ResourcesClient(api);
+app.sharing = new SharingClient(api);
+app.directory = new DirectoryClient(api);
+app.admin = new AdminClient(api);
+app.links = links;
 // WebAuthn (contract §2.2): the browser API directly; passkey options are hidden where it is unavailable.
 app.credentials = browserCredentials();
 app.showDevLink = import.meta.env.DEV;
 document.body.appendChild(app);
+// After a reload, and in a new tab, whoever was signed in still is.
+void app.resume();

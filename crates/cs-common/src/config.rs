@@ -1062,10 +1062,13 @@ pub struct ClusterConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlConfig {
+    /// The projection updater's user (M2 contract §0.4).
     pub sources: ControlSources,
+    /// The reconcilers' user (M2 contract §2.7), who is another one.
+    pub reconcilers: ControlSources,
 }
 
-/// Connections of the projection updater's restricted database user (M2 contract §0.4).
+/// Connections of one restricted database user.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlSources {
@@ -1356,10 +1359,12 @@ impl Config {
 
         if let Some(control) = &raw.control {
             for (name, source) in [
-                ("identity", &control.sources.identity),
-                ("resources", &control.sources.resources),
+                ("sources.identity", &control.sources.identity),
+                ("sources.resources", &control.sources.resources),
+                ("reconcilers.identity", &control.reconcilers.identity),
+                ("reconcilers.resources", &control.reconcilers.resources),
             ] {
-                validate_domain(&format!("control.sources.{name}"), source, &mut errs);
+                validate_domain(&format!("control.{name}"), source, &mut errs);
             }
         }
 
@@ -1437,7 +1442,34 @@ impl Config {
         }
         if self.control.is_none() && !dev {
             missing.push(
-                "control.sources: required by the control role; only --dev reads the source domains with their own users"
+                "control.sources and control.reconcilers: required by the control role; only --dev reads the source domains with their own users"
+                    .to_owned(),
+            );
+        }
+        missing
+    }
+
+    /// What an api process with an authz domain lacks for permission decisions, which need the
+    /// revocation feed and the heads of the source domains (M2 contract §2.5).
+    fn missing_for_decisions(&self) -> Vec<String> {
+        if !self.domains.contains_key(&DomainId::Authz) {
+            return Vec::new();
+        }
+        let mut missing: Vec<String> = [
+            DomainId::Identity,
+            DomainId::Resources,
+            DomainId::Operations,
+        ]
+        .into_iter()
+        .filter(|domain| !self.domains.contains_key(domain))
+        .map(|domain| format!("domains.{domain}: required by the api role with domains.authz"))
+        .collect();
+        if self.kms.is_none() {
+            missing.push("kms: section required by the api role with domains.authz".to_owned());
+        }
+        if self.cluster.id.is_none() {
+            missing.push(
+                "cluster.id: required by the api role with domains.authz (a UUID, the same on every node)"
                     .to_owned(),
             );
         }
@@ -1459,6 +1491,8 @@ impl Config {
         }
         if self.effective_roles(dev).contains(&Role::Control) {
             errs.extend(self.missing_for_control(dev));
+        } else if self.roles.contains(&Role::Api) {
+            errs.extend(self.missing_for_decisions());
         }
         if errs.is_empty() {
             Ok(())
@@ -2129,13 +2163,41 @@ projection_lag_bound_ms = 1500",
         let dev = Config::from_toml_str(&complete).unwrap();
         dev.check_profile(true).unwrap();
         assert!(dev.check_profile(false).is_err());
-        let sources =
-            format!("[control.sources.identity]\n{url}\n[control.sources.resources]\n{url}\n");
+        let user = |name: &str| {
+            format!("[control.{name}.identity]\n{url}\n[control.{name}.resources]\n{url}\n")
+        };
+        // One of the two users is not enough.
+        let one = format!("{complete}{}", user("sources"));
+        assert!(invalid(&one).contains("reconcilers"));
+        let sources = user("sources") + &user("reconcilers");
         let config = Config::from_toml_str(&format!("{complete}{sources}")).unwrap();
         config.check_profile(false).unwrap();
         // Functions that are not built cannot be configured (M2 contract §0.2).
         let placement = format!("{complete}{sources}[control.placement]\n");
         assert!(invalid(&placement).contains("unknown field"));
+    }
+
+    #[test]
+    fn an_api_process_with_an_authz_domain_names_everything_it_lacks() {
+        // Without an authz domain it takes no decisions.
+        let plain = Config::from_toml_str(&good()).unwrap();
+        plain.check_profile(false).unwrap();
+        let url = "url = \"postgres://u@localhost:5433/x\"";
+        let operations =
+            "[domains.operations]\nurl = \"postgres://yugabyte@localhost:5433/cs_operations\"\n";
+        let without = good().replace(operations, "");
+        let authz = format!("{without}\n[domains.authz]\n{url}\n");
+        let config = Config::from_toml_str(&authz).unwrap();
+        let message = config.check_profile(false).unwrap_err().to_string();
+        for missing in ["domains.resources", "domains.operations", "cluster.id"] {
+            assert!(message.contains(missing), "{missing}: {message}");
+        }
+        let complete = format!(
+            "{authz}[domains.resources]\n{url}\n[domains.operations]\n{url}\n\
+             [cluster]\nid = \"0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\"\n"
+        );
+        let config = Config::from_toml_str(&complete).unwrap();
+        config.check_profile(false).unwrap();
     }
 
     #[test]

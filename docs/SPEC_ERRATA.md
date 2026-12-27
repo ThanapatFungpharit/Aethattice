@@ -22,6 +22,7 @@ Approved by the project owner on 2026-11-19. Applied to `Cloud_System_Workspace_
 | C16 | §19.3 says a listing whose caller loses view permission on the folder returns `permission_denied`, but App. D.3 (existence hiding) says a caller without view permission gets `not_found` (M2 contract `OQ-M2-15`) | `not_found` wins, as App. D.3 says. Cross-tenant cursors and contexts were already `not_found` | §19.3 |
 | C17 | App. E says the only counters are the journal shard counters (and, by C15, the revocation and folder-size counters), but App. E's own outbox and §18.4 need a contiguous sequence per outbox partition, which M0 allocates from a counter row per (tenant, partition) under a row lock (`outbox_counters`); database sequences are forbidden and not gap-free (M2 TL freeze check) | The outbox partition sequence counters are on App. E's list of allowed counters. They are hashed on (tenant, partition), so not keyed by tenant alone, and §18.3 is unaffected | App. E |
 | C18 | App. F.1 lets any resource be trashed when the caller is authorized and no lock applies. Every user has exactly one personal space (§4.3), so a trashed one leaves the user without it and could later be purged with all its content; application-private spaces are no user's to remove (M2 contract D5, QA finding S2-F2) | Users, applications and policies cannot trash a personal or application-private space; its contents can be trashed. The sagas that remove an application (§7.5) or a tenant (§8.6) take these spaces, and the tenant resource, to `purged` by a system path that their milestone contracts specify | App. F.1 |
+| C19 | §18.4 asks every saga step for one transaction with a receipt and an outbox write, but a bulk move or a rebucket works through up to thousands of items, which cannot be one transaction, and a receipt and event per batch add writes that nobody reads (M2 contract N11, QA finding S45-F9) | A step may work in batches before it completes. Each batch is one local transaction that advances a locked progress row, so a repeated batch does nothing twice and needs no receipt. It writes events for everything visible that it changes, and none otherwise. The step itself keeps its receipt and outbox write | §18.4 |
 
 ## C11–C13 approval
 
@@ -62,6 +63,8 @@ C17 was approved by the project owner on 2026-12-17, from the TL's check of the 
 
 C18 and the C13 row for the space move policy were approved by the project owner on 2026-12-20, from the QA review of PR #13. C18 is applied to the spec, which is now v2.4.4.
 
+C19 was approved by the project owner on 2026-12-23 (owner form, M2 contract N11). C19 is applied to the spec, which is now v2.4.5.
+
 ### C13 policy rows added at the M2 freeze (provisional)
 
 Owner decision `N8` (2026-12-17): these M2 policies are frozen with provisional defaults and safe ranges. They are normative from the M2 freeze. The M2 gate confirms or changes each one by erratum after measurement on the dev host. Revocation staleness S and the group limits are already in the table above and are not repeated. Fixed format constants (feed partitions P, outbox activity shards A, journal shards J, `folder_entries` presplit tablet count) are not policies and are not listed (M2 contract §11).
@@ -82,21 +85,21 @@ Owner decision `N8` (2026-12-17): these M2 policies are frozen with provisional 
 | Bucket count B_new | next power of two ≥ 4 × tablet count, capped at the bucket cap (default 64) | cap: a power of two, 2–64 | M2 contract §1.3, §11 (TL pick 2026-12-16; provisional, N8); power of two M2 contract rev 10 |
 | Listing page size | 100 | 1–1000 | M2 contract §11 (provisional, N8) |
 | Listing scan budget per page | 1,000 entries | 100–10,000 | M2 contract §11 (provisional, N8) |
-| Listing cursor lifetime | 1 h | 5 min–24 h | M2 contract §11 (provisional, N8) |
-| Listing-cursor key rotation period | 30 d | 1–365 d | M2 contract §6, §11 (provisional, N8) |
-| Rate limit: writes (per caller / per tenant) | 600 / min; 6,000 / min | 60–6,000 / min; 600–60,000 / min | M2 contract §11 (provisional, N8) |
-| Rate limit: listings (per caller / per tenant) | 1,200 / min; 12,000 / min | 120–12,000 / min; 1,200–120,000 / min | M2 contract §11 (provisional, N8) |
-| Rate limit: link open per source | 30 / min | 5–1,000 / min | M2 contract §11 (provisional, N8) |
-| Consistency-context and snapshot-handle lifetime | 10 min | 1–60 min | M2 contract §3, §11 (provisional, N8) |
+| Listing cursor lifetime | 1 h | 5 min–24 h | M2 contract §11 (confirmed by the owner 2026-12-27, N8) |
+| Listing-cursor key rotation period | 30 d | 1–365 d | M2 contract §6, §11 (confirmed by the owner 2026-12-27, N8) |
+| Rate limit: writes (per caller / per tenant) | 600 / min; 6,000 / min | 60–6,000 / min; 600–60,000 / min | M2 contract §11 (confirmed by the owner 2026-12-27, N8) |
+| Rate limit: listings (per caller / per tenant) | 1,200 / min; 12,000 / min | 120–12,000 / min; 1,200–120,000 / min | M2 contract §11 (confirmed by the owner 2026-12-27, N8) |
+| Rate limit: link open per source | 30 / min | 5–1,000 / min | M2 contract §11 (confirmed by the owner 2026-12-27, N8) |
+| Consistency-context and snapshot-handle lifetime | 10 min | 1–60 min | M2 contract §3, §11 (confirmed by the owner 2026-12-27, N8) |
 | Consistency-context inline limit | 2 KiB | 512 B–4 KiB | M2 contract §3.1, §11 (provisional, N8) |
 | Projection wait budget | 1 s | 100 ms–S | M2 contract §11 (provisional, N8) |
-| Link-share access-token lifetime | 15 min | 1–60 min | M2 contract §5.2, §11 (provisional, N8) |
-| Link password attempts (per link and per source) | 10 per 15 min | 3–100 per 15 min | M2 contract §5.2, §11 (provisional, N8) |
+| Link-share access-token lifetime | 15 min | 1–60 min | M2 contract §5.2, §11 (confirmed by the owner 2026-12-27, N8) |
+| Link password attempts (per link and per source) | 10 per 15 min | 3–100 per 15 min | M2 contract §5.2, §11 (confirmed by the owner 2026-12-27, N8) |
 | Share and link expiry reconciler period | 1 s | 1 s–S | M2 contract §11 (provisional, N8) |
 | Projection reconciler full pass | 24 h | 1–168 h | M2 contract §2.7, §11 (provisional, N8) |
-| Revocation record retention | 24 h and at least the recovery window | 24 h–30 d; the recovery-window floor is checked from M8, when that policy exists | M2 contract §11 (provisional, N8); floor timing M2 contract rev 10 |
-| Trash retention | 30 d | 1–365 d | §4.4 default; range M2 contract §11 (provisional, N8) |
-| External sharing / link sharing (tenant) | per tenant | `allow`, `deny` (`require_admin_approval` in M4) | M2 contract §11 (provisional, N8) |
+| Revocation record retention | 24 h and at least the recovery window | 24 h–30 d; the recovery-window floor is checked from M8, when that policy exists | M2 contract §11 (confirmed by the owner 2026-12-27, N8); floor timing M2 contract rev 10 |
+| Trash retention | 30 d | 1–365 d | §4.4 default; range M2 contract §11 (confirmed by the owner 2026-12-27, N8) |
+| External sharing / link sharing (tenant) | per tenant, `allow` for a new tenant | `allow`, `deny` (`require_admin_approval` in M4) | M2 contract §11 (confirmed by the owner 2026-12-27, N8) |
 | Space move policy `moves_in` / `moves_out` (per space) | `allow`; `deny` for application-private spaces | `allow`, `deny` | §4.3; M2 contract rev 13 (D4), approved by the owner on 2026-12-20 |
 
 ## Process for future errata

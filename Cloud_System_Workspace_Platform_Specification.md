@@ -1,6 +1,6 @@
 # Cloud System — Workspace Platform Specification
 
-- Version: 2.4.4 (v2.4 plus approved errata C1–C18, recorded in docs/SPEC_ERRATA.md)
+- Version: 2.4.5 (v2.4 plus approved errata C1–C19, recorded in docs/SPEC_ERRATA.md)
 - Status: Normative architecture specification and source of truth for implementation
 - Part 1 of 4: sections 1–9 (platform, resources, identity, authorization, applications, data, integration).
 - Part 2: sections 10–16 (collaboration, events, search, sync, UI, security, reference applications).
@@ -1454,6 +1454,7 @@ app_<id>      per-application relational data    Isolated application workload c
 
 - A workflow changing more than one domain is a durable saga. Its operation record is created before any externally visible side effect and is stored in the operations domain. It includes protocol version, tenant, actor, idempotency key and request digest, deadline, pivot definition, ordered steps, each step's source/destination domain positions, compensation, retry policy, outbox IDs, and authoritative result.
 - Every step is exactly one local transaction plus an outbox write in that same transaction. No network call is performed inside a database transaction. A step has a stable idempotency key; duplicate delivery returns the original result.
+- A step that handles many items may work through them in batches before it completes. Each batch is one local transaction that also advances a progress row which it holds locked, so a repeated or concurrent batch continues from that row and repeats nothing; a batch therefore needs no receipt of its own. A batch writes outbox events for everything visible that it changes, and none if it changes nothing visible. The step itself keeps its receipt and its outbox write.
 - Saga states are created → running_pre_pivot → pivot_committed → completing → completed. Before pivot, permanent failure may compensate in reverse dependency order. After pivot, compensation is forbidden: remaining steps retry forward or enter blocked_for_operator while preserving the committed user-visible result.
 - The pivot is a named transaction and conditional write in the authoritative domain. It defines the instant at which the business operation takes effect. API responses distinguish accepted, committed and completed. Unknown outcomes are resolved by querying the pivot's idempotency record and authoritative state; timeouts are never interpreted as failure.
 - Each saga declares a level-triggered reconciliation predicate that can be evaluated from authoritative state without relying on event delivery. Reconcilers run continuously and after recovery, are idempotent, record the domain vector they have applied, and expose age, attempts and unresolved divergence.
@@ -2477,4 +2478,4 @@ A release is published only when this suite passes.
 - Revoked or deleted data may remain in user-controlled exports or unmanaged copies. The platform guarantees revocation of future server access and managed-client reconciliation, not remote erasure of plaintext already copied outside platform control.
 
 ---
-*End of Cloud System Workspace Platform Specification v2.4.4.*
+*End of Cloud System Workspace Platform Specification v2.4.5.*

@@ -120,7 +120,7 @@ The reviewer confirms in the M2 code, for each probe, that a hidden and a missin
 
 - Statistics and the sequential runner: `crates/cs-qa-tests/tests/support/timing.rs` (no dependency on engineer crates).
 - Self-tests, run by every CI: `qa:timing_method::*` (`cargo test -p cs-qa-tests --test timing_method`): equal distributions pass; a 5 ms shift fails; a shift on one request in five fails the percentile check; noise too wide stays undecided and fails at 800; a biased A/A control is INVALID; the interval matches exact binomial ranks; the schedule is reproducible from the seed.
-- Gate test: `qa:m2/existence_timing::existence_hiding_timing` under the `m2-contract` feature. It is `#[ignore]` until the M2 endpoints exist; the adapter in `crates/cs-qa-tests/tests/m2/fixture.rs` is then bound to the M2 API, and the gate runs:
+- Gate test: `qa:m2/existence_timing::existence_hiding_timing` under the `m2-contract` feature. It is `#[ignore]`, because it needs an idle host and the release binary. The adapter in `crates/cs-qa-tests/tests/m2/fixture.rs` makes the targets through an in-process node and measures the release binary, which joins the same deployment as an API node. The gate runs:
 
 ```sh
 cargo build --release -p cs

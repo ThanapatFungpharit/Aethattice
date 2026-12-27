@@ -10,6 +10,7 @@ name = "cs"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 cs-authz.workspace = true
 futures.workspace = true
 clap.workspace = true
@@ -20,6 +21,7 @@ cs-identity.workspace = true
 cs-kms.workspace = true
 cs-ops.workspace = true
 cs-resources.workspace = true
+cs-resources-http.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

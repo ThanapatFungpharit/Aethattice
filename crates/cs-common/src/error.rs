@@ -306,6 +306,10 @@ impl Error {
         self
     }
 
+    pub fn set_consistency_token(&mut self, t: impl Into<String>) {
+        self.consistency_token = Some(t.into());
+    }
+
     /// Attach an internal cause (logged, never sent to the caller).
     pub fn with_cause(mut self, cause: impl std::error::Error + Send + Sync + 'static) -> Self {
         self.cause = Some(Arc::new(cause));
@@ -376,6 +380,12 @@ impl Error {
             },
             consistency_token: self.consistency_token.clone(),
         }
+    }
+}
+
+impl From<Box<Error>> for Error {
+    fn from(error: Box<Error>) -> Self {
+        *error
     }
 }
 

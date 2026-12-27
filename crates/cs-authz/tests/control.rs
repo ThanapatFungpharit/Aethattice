@@ -40,6 +40,9 @@ const TIMING: Timing = Timing {
     poll_interval: Duration::from_millis(100),
     takeover_delay: Duration::from_secs(6),
     start_budget: Duration::from_secs(5),
+    key_rotation: Duration::from_secs(86_400),
+    reconcile_period: Duration::from_secs(3_600),
+    record_retention_hours: 24,
 };
 
 fn id() -> Uuid {
@@ -221,6 +224,39 @@ async fn a_standby_takes_over_from_a_killed_writer_without_gaps() {
     }
     execute(identity, format!("DROP ROLE {group}")).await;
 
+    // The reconcilers' user is the subject of tests/reconcile.rs.
+    let mut reconciled = Vec::new();
+    let reconciler = format!("{user}_reconciler");
+    execute(authz, format!("CREATE ROLE {reconciler} LOGIN")).await;
+    for (domain, grants) in [
+        (
+            DomainId::Identity,
+            include_str!("../sql/reconciler_grants.identity.sql"),
+        ),
+        (
+            DomainId::Resources,
+            include_str!("../sql/reconciler_grants.resources.sql"),
+        ),
+    ] {
+        let grants = grants.replace("cs_authz_reconciler", &reconciler);
+        execute(domains.pool(&domain), grants).await;
+        let connection = DomainConfig {
+            url: Secret::new(format!(
+                "postgres://{reconciler}@{host}/{}",
+                domains.database_name(&domain)
+            )),
+            pool: PoolConfig::default(),
+        };
+        let retry = RetryPolicy::default();
+        let pool = DomainPool::connect_lazy(domain.clone(), &connection, retry).unwrap();
+        reconciled.push(SourceDomain {
+            domain,
+            cluster_id,
+            pool,
+        });
+    }
+    let reconciled: [SourceDomain; 2] = reconciled.try_into().unwrap();
+
     let active = Arc::new(AtomicUsize::new(0));
     let process = |sources: &[SourceDomain]| {
         let active = active.clone();
@@ -230,6 +266,7 @@ async fn a_standby_takes_over_from_a_killed_writer_without_gaps() {
             timing: TIMING,
             authz: authz.clone(),
             sources: sources.to_vec(),
+            reconciled: reconciled.clone(),
             // Each process opens the key store itself.
             kms: Arc::new(LocalSoftwareKms::open(&root_key, None).unwrap()),
             provisioner: Arc::new(Ignore),
@@ -310,14 +347,13 @@ async fn a_standby_takes_over_from_a_killed_writer_without_gaps() {
     assert!(matches!(foreign, Err(AuthzError::ForeignCluster(c)) if c == cluster_id));
     second.abort();
     let _ = second.await;
-    for source in &sources {
-        source.pool.close().await;
-        execute(
-            domains.pool(&source.domain),
-            format!("DROP OWNED BY {user}"),
-        )
-        .await;
+    for (sources, user) in [(&sources[..], &user), (&reconciled[..], &reconciler)] {
+        for source in sources {
+            source.pool.close().await;
+            let owned = format!("DROP OWNED BY {user}");
+            execute(domains.pool(&source.domain), owned).await;
+        }
+        execute(authz, format!("DROP ROLE {user}")).await;
     }
-    execute(authz, format!("DROP ROLE {user}")).await;
     domains.cleanup().await;
 }

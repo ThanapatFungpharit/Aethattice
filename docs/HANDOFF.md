@@ -1,4 +1,4 @@
-# Team Leader handoff (state during M2 slice 3, 2026-12-20)
+# Team Leader handoff (state during M2 slice 8, 2026-12-23)
 
 Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md` §5 and `docs/SPEC_ERRATA.md`.
 
@@ -8,15 +8,15 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 |---|---|
 | M0 Foundations | Gate passed. Merged to `main`. `docs/qa/M0-gate.md` |
 | M1 Identity | Gate passed 2026-11-26. Merged to `main` (5c34fea). `docs/qa/M1-gate.md` §7.5 |
-| M2 Resources and authorization | Contract frozen 2026-12-17, now rev 17 (`docs/contracts/M2-resources-authz.md`). **In progress**: slices 1 and 2 are merged into `milestone/m2-resources-authz`; slice 3 (authz core and the `control` role) is on `m2/authz-core`. See "Next step" |
+| M2 Resources and authorization | Contract frozen 2026-12-17, now rev 27 (`docs/contracts/M2-resources-authz.md`). **In progress**: slices 1 to 3 are merged into `milestone/m2-resources-authz`; slice 4 (decisions, sampling, write fence, contexts, epochs) is on `m2/authz-decisions`; slice 5 (cursors, listings, bulk moves, rebuckets, shared permission cache) is on `m2/listings`, stacked on it; slice 6 (the HTTP API with sharing, links, directory and administration) is on `m2/http-api`, stacked on that; slice 7 (the reconcilers, expiry and the sweeps) is on `m2/reconcilers`, stacked on that; slice 8 (the frontend joined with the API, and an end-to-end test of the workspace) is on `m2/slice-8`; the QA suite is on `m2/qa-gate`, stacked on that. All are local and not pushed. QA reviewed slices 4 and 5 on 2026-12-22 (M2 §15.10) and slices 6 to 8 on 2026-12-23 (§15.11); the fixes of both are in. See "Next step" |
 | M3 Object storage (single node) | Approved, not started |
 | M4–M9 | Planned, **not approved**. The owner must approve the scope first |
 
-- **Spec:** v2.4.4 (errata C1–C18; C14–C17 and the provisional C13 rows came with the M2 freeze, C18 with the hierarchy writes). C13 is the table of policy safe ranges. Add to it whenever a new policy without a spec range appears, and get owner approval for each addition.
+- **Spec:** v2.4.5 (errata C1–C19; C14–C17 and the provisional C13 rows came with the M2 freeze, C18 with the hierarchy writes, C19 for the batches of saga steps). C13 is the table of policy safe ranges. Add to it whenever a new policy without a spec range appears, and get owner approval for each addition.
 - **Contracts:**
-  - `docs/contracts/M0-foundations.md` is at rev 12 (M2 amendments: partial `control` role, authz and listing-cursor keys, `outbox_activity`, saga rules, `[cluster].id`, `[control.sources]`).
-  - `docs/contracts/M1-identity.md` is at rev 17 (`av` is the epoch pair, `disable_user`, `identity.setup_link.completed`).
-  - `docs/contracts/M2-resources-authz.md` is at rev 17, frozen; QA reviewed rev 16, and rev 17 resolves its findings. Its HTTP surface, with M1's, is `docs/contracts/openapi/m2.yaml`.
+  - `docs/contracts/M0-foundations.md` is at rev 15 (M2 amendments: saga steps `prepare` and `advance`, partial `control` role, authz and listing-cursor keys, `outbox_activity`, saga rules, `[cluster].id`, `[control.sources]`).
+  - `docs/contracts/M1-identity.md` is at rev 22 (`av` is the epoch pair, `disable_user`, `identity.setup_link.completed`, links for accounts without a role).
+  - `docs/contracts/M2-resources-authz.md` is at rev 27, frozen; QA reviewed the code up to rev 22, and revs 23 to 26 hold the resolutions (§15.11), which are not reviewed yet. Its HTTP surface, with M1's, is `docs/contracts/openapi/m2.yaml`.
   - Every ruling made during the milestone is in the contract's changelog and inline as "(rev N)".
 - **Traceability:** `docs/traceability.md`. No M1 row is open. Rows outside the M1 scope were moved to the milestone that delivers them (commit 326e08b). The M2 freeze added 26-6 … 26-8 and split the rows that have an M2 portion and a later one (M2 contract §12, §15.4).
 
@@ -61,6 +61,12 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
   - `scripts/ci.sh --with-db` compacts the sys catalog afterwards.
   - Manual fix: `docker exec cs-dev-yugabyte-1 bin/yb-admin --master_addresses $(docker exec cs-dev-yugabyte-1 hostname):7100 --timeout_ms 600000 compact_sys_catalog`.
   - Probe: create and drop one database should take a few seconds.
+- **A crash of the host loses confirmed writes.** The dev YugabyteDB runs with `durable_wal_write=false` (its default), so it syncs its log about once a second.
+  - On 2026-12-24 the host crashed during a run. The outbox counter of one partition was at 22, but events 21 and 22 were gone. The control role reported `authz.projection.gap` and the api refused requests, as it should.
+  - Test databases in that state have to be made anew: `CS_E2E_RESET=1 scripts/e2e.sh` for the e2e ones.
+  - A real installation needs `--durable_wal_write=true` on every tserver, at least while all replicas share a failure domain. This belongs in the operations guide and the start-up checks (open, not decided).
+- **The dev database holds at most 1,245 tablets.** Each worktree in which `scripts/e2e.sh` ran keeps its own set of databases, about 125 tablets, and the database tests need several hundred for a while. The error "would cause the total running tablet replica count … to exceed the safe system maximum" means that old sets have to go: `cs_e2e_<domain>_<key>`, where the key belongs to a worktree that is gone or finished (`sha256sum target/e2e/kms/root.key`, first 12 digits).
+- **The browser test** `scripts/e2e.sh --browser` is not part of `ci.sh`. It accepts no 5xx answer, so a busy host fails its last check: the writer misses its heartbeat budget and the api refuses requests.
 - **Memory-constrained host:** use `CARGO_BUILD_JOBS=2` and `--test-threads=2`.
 - **wasm-bindgen-cli 0.2.130** is needed locally for the opaque-wasm freshness check, which is otherwise skipped locally. GitHub Actions always runs it.
 - **GitHub Actions** frees runner disk (unused SDKs) and uses line-tables-only debug info. Without that, the runner ran out of disk and YugabyteDB refused writes.
@@ -83,10 +89,12 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 
 **State (2026-12-20).** The slices and what each takes from the older local code are in `docs/design/M2-local-code-gap.md`.
 
-- Left after slice 3: 4 decisions, sampling, write fence, contexts and epochs; 5 listings and bulk move; 6 HTTP, sharing, links and admin; 7 reconcilers with their own read-only user (D3); 8 frontend; then QA and the gate.
-- **Open, easy to forget:** the projection updater treats `identity.setup_link.completed` as having no effect. Writing the first `admin` tuple on `core.tenant` (M2 contract §7.6.2) is still to be built, in slice 6 at the latest.
-- No API route may call the resources code before the write fence (§4.5) exists.
-- Running the `control` role outside `--dev` needs the updater's restricted database user: `crates/cs-authz/sql/updater_source_grants.sql`.
+- Left: the measurements of M2 §13 on an idle host with a release build, the owner's decision on the measured values, CI on GitHub, and the gate. The functional QA suite, the database tests and the browser test passed on 2026-12-27 (docs/qa/M2-gate.md §9).
+- `N10` to `N13` are decided (M2 §15.11); `folder#viewer` subjects come with M5 (row 6.1-13). Still open for the owner: the provisional values that need the measurements.
+- The web page of an opened link only shows the resource. Creating through an editor link works in the API, but has no button there yet.
+- A migration of the class `expand` cannot loosen a constraint: the migrator refuses it. Links for accounts have their own table for that reason.
+- API routes call the resources code only through `Writes::run` or a saga with an `Authorizer` (§4.5); `Authority::System` is for the system's own work.
+- Running the `control` role outside `--dev` needs two restricted database users, `[control.sources]` with `crates/cs-authz/sql/updater_source_grants.sql` and `[control.reconcilers]` with `crates/cs-authz/sql/reconciler_grants.*.sql`.
 
 The original plan:
 

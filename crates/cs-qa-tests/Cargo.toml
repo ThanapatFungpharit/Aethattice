@@ -22,10 +22,8 @@ qa-selfcheck = []
 # M1 identity suite (tests/m1/): binds to cs-identity public APIs and the `cs` binary. Implies the
 # M0 adapter (support/contract.rs), which it reuses for the binary harness.
 m1-contract = ["m0-contract"]
-# M2 suite (tests/m2/): the existence-hiding timing gate test (docs/qa/M2-existence-timing.md).
-# Its adapter (tests/m2/fixture.rs) is not bound until the M2 endpoints exist; the gate test is
-# #[ignore] until then. The method's statistics are self-tested without any feature
-# (tests/timing_method.rs).
+# M2 gate suite (tests/m2/): test plan in docs/qa/M2-test-plan.md. Load measurements and the
+# existence-hiding timing test (docs/qa/M2-existence-timing.md) are #[ignore] and run by name.
 m2-contract = ["m1-contract"]
 
 [dependencies]
@@ -38,6 +36,7 @@ cs-crypto = { path = "../cs-crypto" }
 cs-ops = { path = "../cs-ops" }
 cs-resources = { path = "../cs-resources" }
 cs-authz = { path = "../cs-authz" }
+cs-resources-http = { path = "../cs-resources-http" }
 cs-kms = { path = "../cs-kms" }
 cs-api = { path = "../cs-api" }
 cs-identity = { path = "../cs-identity" }
@@ -70,6 +69,9 @@ tracing-subscriber = { workspace = true }
 regex = { workspace = true }
 async-trait = { workspace = true }
 http = { workspace = true }
+# M2 suite: what a node counts, read as an operator's scraper reads it.
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
 
 [lints]
 workspace = true

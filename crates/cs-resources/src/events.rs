@@ -1,8 +1,10 @@
 //! Outbox events of the resources domain (spec §4.6; M2 contract §1.1). The partition key is the
 //! resource ID, so all events of one resource are ordered.
 
+use crate::hierarchy::{TupleChange, WriteContext};
 use crate::journal::{JournalPosition, Operation};
 use crate::model::{Resource, ResourceState, SpaceKind};
+use crate::sharing::{Audience, Ending, Link, Role, Share, Subject};
 use crate::space::MoveRule;
 use cs_common::id::{OperationId, ResourceId, TenantId};
 use cs_db::outbox::{NewEvent, Outbox, OutboxPosition};
@@ -14,6 +16,10 @@ pub const EVENT_VERSION: i32 = 1;
 
 pub const SPACE_CREATED: &str = "resources.space.created";
 pub const SPACE_POLICY_CHANGED: &str = "resources.space.policy_changed";
+pub const SHARE_CREATED: &str = "resources.share.created";
+pub const SHARE_REVOKED: &str = "resources.share.revoked";
+pub const LINK_SHARE_CREATED: &str = "resources.link_share.created";
+pub const LINK_SHARE_REVOKED: &str = "resources.link_share.revoked";
 pub const SAGA_STEP: &str = "resources.saga.step";
 pub const BUCKETING_CANDIDATE: &str = "resources.folder.bucketing_candidate";
 
@@ -50,6 +56,9 @@ pub struct ResourceEvent {
     pub resource_id: ResourceId,
     /// `None` for system actions.
     pub actor: Option<Uuid>,
+    /// The member who opened the link share that `actor` is, if they were signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<Uuid>,
     pub type_name: String,
     pub parent_id: Option<ResourceId>,
     pub state: ResourceState,
@@ -60,19 +69,22 @@ pub struct ResourceEvent {
     pub journal: JournalPosition,
     /// Tuples this mutation wrote.
     pub tuples_added: Vec<Tuple>,
+    /// Tuples it deleted. Their expiry does not matter.
+    pub tuples_removed: Vec<Tuple>,
 }
 
 impl ResourceEvent {
     pub(crate) fn new(
         resource: &Resource,
-        actor: Option<Uuid>,
+        ctx: &WriteContext<'_>,
         journal: JournalPosition,
-        tuples_added: Vec<Tuple>,
+        tuples: TupleChange,
     ) -> Self {
         Self {
             tenant_id: resource.tenant_id,
             resource_id: resource.resource_id,
-            actor,
+            actor: ctx.actor,
+            member: ctx.member,
             type_name: resource.type_name.clone(),
             parent_id: resource.parent_id,
             state: resource.state,
@@ -81,7 +93,8 @@ impl ResourceEvent {
             generation: resource.generation,
             version: resource.version,
             journal,
-            tuples_added,
+            tuples_added: tuples.added,
+            tuples_removed: tuples.removed,
         }
     }
 }
@@ -92,6 +105,58 @@ pub struct SpaceCreated {
     pub kind: SpaceKind,
     pub owner: Uuid,
     pub resource: ResourceEvent,
+}
+
+/// Payload of `resources.share.created` and `resources.share.revoked`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareEvent {
+    pub share_id: Uuid,
+    pub role: Role,
+    pub subject: Subject,
+    pub shared_by: Uuid,
+    pub expires_at_us: Option<i64>,
+    /// `None` when it was created.
+    pub reason: Option<Ending>,
+    pub resource: ResourceEvent,
+}
+
+impl ShareEvent {
+    pub(crate) fn new(share: &Share, resource: ResourceEvent, reason: Option<Ending>) -> Self {
+        Self {
+            share_id: share.share_id,
+            role: share.role,
+            subject: share.subject,
+            shared_by: share.shared_by,
+            expires_at_us: share.expires_at_us,
+            reason,
+            resource,
+        }
+    }
+}
+
+/// Payload of `resources.link_share.created` and `resources.link_share.revoked`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkShareEvent {
+    pub share_id: Uuid,
+    pub role: Role,
+    pub audience: Audience,
+    pub expires_at_us: Option<i64>,
+    /// `None` when it was created.
+    pub reason: Option<Ending>,
+    pub resource: ResourceEvent,
+}
+
+impl LinkShareEvent {
+    pub(crate) fn new(link: &Link, resource: ResourceEvent, reason: Option<Ending>) -> Self {
+        Self {
+            share_id: link.share_id,
+            role: link.role,
+            audience: link.audience,
+            expires_at_us: link.expires_at_us,
+            reason,
+            resource,
+        }
+    }
 }
 
 /// Payload of `resources.space.policy_changed`: the policy after the change.

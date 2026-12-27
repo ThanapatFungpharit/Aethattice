@@ -7,6 +7,7 @@
 use crate::ancestors::Chain;
 use crate::error::ResourceError;
 use crate::events::{self, SpacePolicyChanged};
+use crate::fence::Authority;
 use crate::hierarchy::WriteContext;
 use crate::model::SpaceKind;
 use crate::types;
@@ -14,6 +15,8 @@ use cs_common::id::{ResourceId, TenantId};
 use cs_db::outbox::OutboxPosition;
 use cs_db::{DbError, DomainTx};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,7 +50,7 @@ impl MoveRule {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpacePolicy {
     pub space_id: ResourceId,
     pub moves_in: MoveRule,
@@ -68,7 +71,7 @@ pub async fn policy(
     tenant: TenantId,
     space: ResourceId,
 ) -> Result<SpacePolicy, DbError> {
-    check_space(tx, tenant, space).await?;
+    check_space(tx, tenant, space, Authority::System).await?;
     load(tx, tenant, space, Lock::Share).await
 }
 
@@ -76,13 +79,13 @@ pub async fn policy(
 /// position when nothing had to change.
 pub async fn change_policy(
     tx: &mut DomainTx,
-    ctx: &WriteContext,
+    ctx: &WriteContext<'_>,
     space: ResourceId,
     moves_in: Option<MoveRule>,
     moves_out: Option<MoveRule>,
     expected_version: Option<i64>,
 ) -> Result<(SpacePolicy, Option<OutboxPosition>), DbError> {
-    check_space(tx, ctx.tenant, space).await?;
+    check_space(tx, ctx.tenant, space, ctx.authority).await?;
     let before = load(tx, ctx.tenant, space, Lock::Update).await?;
     if expected_version.is_some_and(|version| version != before.version) {
         return Err(ResourceError::PreconditionFailed.into());
@@ -142,6 +145,34 @@ pub(crate) async fn check_move(
     Ok(())
 }
 
+/// The kinds of `spaces`, which never change.
+pub async fn kinds(
+    tx: &mut DomainTx,
+    tenant: TenantId,
+    spaces: &[Uuid],
+) -> Result<HashMap<Uuid, SpaceKind>, DbError> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT space_id, kind FROM spaces WHERE tenant_id = $1 AND space_id = ANY($2)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(spaces)
+    .fetch_all(tx.conn())
+    .await?;
+    let kinds = rows.into_iter().map(|(id, kind)| {
+        let known = [
+            SpaceKind::Personal,
+            SpaceKind::Shared,
+            SpaceKind::AppPrivate,
+        ];
+        let kind = known.into_iter().find(|one| one.as_str() == kind);
+        Ok((
+            id,
+            kind.ok_or_else(|| DbError::Invalid("corrupt space: kind".into()))?,
+        ))
+    });
+    kinds.collect()
+}
+
 /// Whether a space of this kind can be trashed (§7.3). The kind never changes, so no lock.
 pub(crate) async fn is_trashable(
     tx: &mut DomainTx,
@@ -162,8 +193,9 @@ async fn check_space(
     tx: &mut DomainTx,
     tenant: TenantId,
     space: ResourceId,
+    authority: Authority<'_>,
 ) -> Result<(), DbError> {
-    let chain = Chain::lock(tx, tenant, space)
+    let chain = Chain::lock(tx, tenant, space, authority)
         .await?
         .filter(|chain| chain.container().type_name == types::SPACE)
         .ok_or(ResourceError::NotFound)?;

@@ -1,9 +1,9 @@
-# M2 Contracts: Resources and authorization (FROZEN rev 17)
+# M2 Contracts: Resources and authorization (FROZEN, see the revision below)
 
-- Status: **frozen**, revision 17 (2026-12-22). Changes now go through the TL as a new revision (CLAUDE.md). Rev 7 is the freeze commit: it carries the errata, the M0 and M1 revisions, the OpenAPI document and the traceability rows listed in §15.4, and changes no design. Rev 8 applies the TL's check of the freeze commit: the `outbox_activity` key leads with `tenant_id` (§1.1, §2.1), erratum C17 (§1.1), and two wording fixes (§8.3, §12). Rev 9 says how the seeding step fills `activity_shard` (§2.1, QA finding M2-R47). Rev 10 applies the TL's rulings on the first slice PRs and the owner's decisions D1 and D2 (2026-12-17, §15.5): the two `outbox_activity` migration files and the shard input bytes (§2.1), configurable H, L_p and T_t with C13 ranges (§2.3, §2.5, §11), the retention floor checked from M8 (§2.5, §11), a power-of-two bucket cap (§6, §11), how the cursor key bytes are made (§6), `disable_user` ending sessions (§8.6), and the OpenAPI pending list (§8.8). Rev 11 corrects two transcription errors in `openapi/m2.yaml` found by the drift check (TL ruling on PR #11, §8.8): the passkey `label` is required, and an unbound first-party token without a proof is allowed. Rev 12 records the owner's decision D3: the reconcilers read the source domains as their own restricted user (§0.4, §2.7, §15.5). Rev 13 settles what building the hierarchy writes showed to be open (D4–D8, §15.6): the space move policy, personal spaces that cannot be trashed, and the rules of §7.5. Rev 14 adds what the M2 sagas need from the framework (D9, §7.6, §15.6). Rev 15 answers the QA review of revs 13 and 14 (S2-F1 … S2-F9, §16). Rev 2 resolved the eight blocking findings of the QA review on PR #1 (M2-R1 … M2-R8); each resolution is tagged `[R<n>]`, as are the important and minor findings resolved along the way. The rest are listed in §16. Rev 3 records the owner's decisions on all 26 open points (§15). Rev 4 adds the two findings of the N1 placement check (§1.3). Rev 5 answers the QA re-review of revs 2–4 (M2-R29 … M2-R36, tagged the same way), writes up the open findings M2-R10, R11, R14, R15, R21, R23, R24 and R25, records owner points N6–N8 (2026-12-17), and applies the TL's wording note on the N1 check. Rev 6 answers the QA and TL check of rev 5 (M2-R37 … M2-R46) and records owner point N9 (2026-12-17).
+- Status: **frozen**, revision 33 (2026-12-27). Changes now go through the TL as a new revision (CLAUDE.md). Rev 7 is the freeze commit: it carries the errata, the M0 and M1 revisions, the OpenAPI document and the traceability rows listed in §15.4, and changes no design. Rev 8 applies the TL's check of the freeze commit: the `outbox_activity` key leads with `tenant_id` (§1.1, §2.1), erratum C17 (§1.1), and two wording fixes (§8.3, §12). Rev 9 says how the seeding step fills `activity_shard` (§2.1, QA finding M2-R47). Rev 10 applies the TL's rulings on the first slice PRs and the owner's decisions D1 and D2 (2026-12-17, §15.5): the two `outbox_activity` migration files and the shard input bytes (§2.1), configurable H, L_p and T_t with C13 ranges (§2.3, §2.5, §11), the retention floor checked from M8 (§2.5, §11), a power-of-two bucket cap (§6, §11), how the cursor key bytes are made (§6), `disable_user` ending sessions (§8.6), and the OpenAPI pending list (§8.8). Rev 11 corrects two transcription errors in `openapi/m2.yaml` found by the drift check (TL ruling on PR #11, §8.8): the passkey `label` is required, and an unbound first-party token without a proof is allowed. Rev 12 records the owner's decision D3: the reconcilers read the source domains as their own restricted user (§0.4, §2.7, §15.5). Rev 13 settles what building the hierarchy writes showed to be open (D4–D8, §15.6): the space move policy, personal spaces that cannot be trashed, and the rules of §7.5. Rev 14 adds what the M2 sagas need from the framework (D9, §7.6, §15.6). Rev 15 answers the QA review of revs 13 and 14 (S2-F1 … S2-F9, §16). Rev 2 resolved the eight blocking findings of the QA review on PR #1 (M2-R1 … M2-R8); each resolution is tagged `[R<n>]`, as are the important and minor findings resolved along the way. The rest are listed in §16. Rev 3 records the owner's decisions on all 26 open points (§15). Rev 4 adds the two findings of the N1 placement check (§1.3). Rev 5 answers the QA re-review of revs 2–4 (M2-R29 … M2-R36, tagged the same way), writes up the open findings M2-R10, R11, R14, R15, R21, R23, R24 and R25, records owner points N6–N8 (2026-12-17), and applies the TL's wording note on the N1 check. Rev 6 answers the QA and TL check of rev 5 (M2-R37 … M2-R46) and records owner point N9 (2026-12-17).
 - Owner points are marked `OQ-M2-n` (from rev 1) and `N1`–`N5` (new from the QA review). On 2026-12-16 the owner accepted the recommended option for all 26, and on 2026-12-17 the QA suggestion for N6–N8 and N9 (§15). The N1 placement check is done and the TL signed it off (§1.3); the OQ-M2-20 method is approved (§9.1). A value still marked "proposed" is a design proposal for TL and QA review, not an owner point.
-- Spec: §4 (all), §5.1, §5.5, §5.7, §6 (all), §14.1, §14.3, §15.2, §18.3, §18.4, §18.5, §19.1, §19.3, §26 R2 and R7, App. C (C.1–C.3), D, E, F.1, H.5, I.2–I.3, L.5, L.6. Errata: C8, C13, C14–C18 (spec v2.4.4).
-- Builds on `M0-foundations.md` (rev 8) and `M1-identity.md` (rev 18). HTTP surface: `openapi/m2.yaml` (§8.8).
+- Spec: §4 (all), §5.1, §5.5, §5.7, §6 (all), §14.1, §14.3, §15.2, §18.3, §18.4, §18.5, §19.1, §19.3, §26 R2 and R7, App. C (C.1–C.3), D, E, F.1, H.5, I.2–I.3, L.5, L.6. Errata: C8, C13, C14–C19 (spec v2.4.5).
+- Builds on `M0-foundations.md` (rev 16) and `M1-identity.md` (rev 22). HTTP surface: `openapi/m2.yaml` (§8.8).
 - Picks up the rows moved to M2 by the M1 gate review: guests 5.1-1, directory 5.7-1, OpenAPI 3.4-1, the `av` claim 5.5-2, closure-generation invalidation 6.4-11, and the HTTP admin API (M1 §0).
 - Contains no single-node assumption (CLAUDE.md). Where a guarantee can only be measured on several machines, §12 says so and names the milestone that closes it.
 
@@ -81,7 +81,7 @@ Hot-spot rules (§4.3, R7, row 26-3):
 
 Journal retention and removal (19.1-6, E-7):
 - Entries are kept for at least max(recovery window, sync cursor lifetime, maximum snapshot build time). The per-shard low watermark is advanced in the same transaction that removes entries.
-- Sealed journal segments in object storage (§19.1 archiving) need the objects domain and arrive in M3. Until then nothing is removed below the retention floor, so no entry is lost.
+- Sealed journal segments in object storage (§19.1 archiving) need the objects domain. The approved scope of M3 does not have them, so they come with recovery in M8 (row 19.1-7; corrected in rev 30, which said M3 before). Until then nothing is removed below the retention floor, so no entry is lost.
 - Shard splitting (§19.1, epoch-fenced) is not in M2; the routing generation column is there so M3/M8 can add it without a schema change.
 - Resource rows and journal-referenced rows are tombstoned (`purged`) before any physical removal; physical removal waits for the recovery window and is M3 work.
 
@@ -187,23 +187,26 @@ Spec §18.3 and §19.3 key folder entries as `(parent HASH, bucket ASC, sort key
   - (b) its applied partition positions trail the heads of a heartbeat received more than S ago;
   - (c) any partition has a gap, a checksum or signature failure, an unknown payload version, a `writer_generation` regression or an epoch mismatch;
   - (d) it lost its applied position;
-  - (e) `[R2]` the heartbeat's `updater_tick` has not advanced for longer than L_p (the projection lag bound below), which means the updater has stopped even though the publisher is alive.
+  - (e) `[R2]` the heartbeat's `updater_tick` has not advanced for longer than L_p (the projection lag bound below), which means the updater has stopped even though the publisher is alive. The time counts between heartbeats, up to the last one received (rev 24): while none arrives, as during a takeover, rule (a) holds, so that L_p need not cover a takeover. A revocation that waits meanwhile makes its tenant stale within H + L_p, as below.
 - **Projection freshness per tenant** `[R2]`. Spec §6.4 measures staleness against applied source positions, and a stalled updater leaves revocations unread in the source outboxes while the heartbeat still looks fresh. So each consumer also checks the projection for every tenant it serves:
   - At least every tenant sampling interval H, for every tenant it served a protected request for within the last window, it reads that tenant's source heads (`outbox_counters` of identity and resources: P_o point reads per domain, P_o being the domain's outbox partition count) and the tenant's `applied_positions` (one range read per source domain). The reads of one tick are batched across all sampled tenants, one batched read per table per domain `[R32]`.
-  - If a source head observed at time t (consumer clock) is still not applied at t + L_p, the consumer is **stale for that tenant**: every protected request of that tenant fails closed until the projection catches up.
-  - Before the first decision for a tenant it has not sampled, the consumer samples first. A head not yet applied at that sample counts as observed at that moment, and a write decision waits for it (§4.5).
+  - If a source head observed at time t (consumer clock) is still not applied at t + L_p, the consumer is **stale for that tenant**: every protected request of that tenant fails closed until the projection catches up. It has caught up when every head observed more than L_p ago is applied (rev 18); newer heads of a busy tenant do not keep it stale.
+  - A sample older than H + L_p proves nothing any more, so the tenant is stale then too (rev 18). It covers a source domain that cannot be read.
+  - A tenant without a request for 10 s is no longer sampled, and is sampled again before its next decision (rev 18).
+  - Before the first decision for a tenant it has not sampled, the consumer samples first. A head not yet applied at that sample can be of any age, so the tenant is stale until that head is applied (rev 25; before, it counted as observed at that moment, which let old rights live for another L_p after every idle time). Requests of the tenant wait for that together, with one sample at a time, until L_p after the first of them; then they are `unavailable` at once while the regular sampling goes on, so that a stuck tenant takes nothing from the others (rev 26).
   - Configuration constraint (rev 17): L_p ≥ h + p + 3q, enforced by `check-config`. Two ticks of a live updater can be 2q apart (a cycle's turns or wait, and one provisioning request), the heartbeat carries a tick up to h + p later, and the consumer reads it up to q after that; a smaller L_p would make consumers stale without a cause.
   - Configuration constraint: H + L_p ≤ S − q, enforced by `check-config`. Defaults H = 100 ms and L_p = S/2 (`OQ-M2-8`, decided 2026-12-16). Both are configurable (owner decision D1, 2026-12-17): when unset they take these defaults; when set, H must lie within 50 ms – 1 s and L_p within 200 ms – 29 s (§11), and the constraint still applies.
   - The read load is bounded by the tenants a consumer actually serves times P_o, not by the cluster's tenant count. It is still a constant load on the identity and resources databases, so the gate measures it at a realistic number of active tenants per `api` process against a budget the TL sets (§13.1 test 17) `[R32]`.
+- **Protected request** (rev 24): every request with an access token to a route of this contract, also one that takes no decision in this process (a creation, `GET /operations/{id}`, the directory) or that repeats an earlier request. The process checks this when it reads the token, and each decision checks it again. The sign-in and session routes of M1 are not protected requests: they read identity itself.
 - A stale `api` process (or one stale for a tenant) fails closed for every protected request in scope with `unavailable` (retryable) and drops every cached allow in scope (6.6-8, 6.6-12, 6.6-16). `/readyz` reports the `revocation_current` barrier as failing when the process is feed-stale (M0 §7); tenant-scoped staleness shows in metrics, not in `/readyz`.
-- **Recovery from staleness** (B-12, RTO S) `[R24]`. A stale consumer drops every cached allow in scope, re-reads and verifies the latest signed heartbeat, and applies records from the position it holds to that heartbeat's heads. An `api` consumer holds only caches and its applied feed positions, so when its position is below the record retention floor, or it lost it (rule (d)), it starts again as at startup from the heartbeat's heads, with empty caches, and decisions read the authz projection directly. It clears stale only after one further heartbeat shows it contiguous through its heads, and for a tenant only after a sample shows every observed head applied. The gate measures the time from the cause ending to stale clearing against S. Record retention: at least the recovery window and never less than 24 h (provisional, §11). M2 checks the 24 h – 30 days range; the recovery-window floor is checked once a recovery-window policy exists (M8, cluster and recovery), not dropped (rev 10).
+- **Recovery from staleness** (B-12, RTO S) `[R24]`. A stale consumer drops every cached allow in scope, re-reads and verifies the latest signed heartbeat, and applies records from the position it holds to that heartbeat's heads. An `api` consumer holds only caches and its applied feed positions, so when its position is below the record retention floor, or it lost it (rule (d)), it starts again as at startup from the heartbeat's heads, with empty caches, and decisions read the authz projection directly. It clears stale only after one further heartbeat shows it contiguous through its heads, and for a tenant only after a sample shows it caught up as defined above. A record is below the retention floor when the record at the held position is gone as well; a missing record whose predecessor is still stored is a gap, and the consumer stays stale until it is back (rev 18). A decision is checked for staleness before it starts and again when it is made. The saga driver of the control role is no consumer: each of its decisions waits for the source heads (§4.5) (rev 18). The gate measures the time from the cause ending to stale clearing against S. Record retention: at least the recovery window and never less than 24 h (provisional, §11). M2 checks the 24 h – 30 days range; the recovery-window floor is checked once a recovery-window policy exists (M8, cluster and recovery), not dropped (rev 10).
 - Consumers write their report to `consumers` (heartbeat `(writer_generation, sequence)`, applied positions, epochs, stale flag and reason). Delivery, application and denial are measured separately (6.6-1) by the gate harness from these reports and request outcomes.
 
 ### 2.6 Epochs `[R20]`
 
 - The spec names both a global authorization epoch (§6.6 "monotonically increasing global authorization epoch") and a tenant authorization epoch (carried in revocation records). M2 keeps both in `authz_epochs`.
 - Cache keys, decisions, contexts and tokens carry the pair `(global epoch, tenant epoch)`. A cache entry is usable only when both match the current values.
-- Epoch bumps (`OQ-M2-9`, `N5`, decided 2026-12-16): a permission-schema version change bumps the global epoch; a restore of one tenant bumps that tenant's epoch and rebuilds only that tenant's projection; a full restore bumps the global epoch (App. C rule C13). Writer takeover bumps neither.
+- Epoch bumps (`OQ-M2-9`, `N5`, decided 2026-12-16): a permission-schema version change bumps the global epoch; a restore of one tenant bumps that tenant's epoch and rebuilds only that tenant's projection; a full restore bumps the global epoch (App. C rule C13). Writer takeover bumps neither. In M2 schema versions arrive only through migrations: one that adds a version bumps the global epoch in the same file, and a test refuses one that does not (rev 18). The restore bump comes with the first restore of a tenant (M8). Until then only a repair of the projection reconciler (§2.7) raises a tenant epoch (rev 20). A context from before a restore names positions that may be used again for other events, so M8 has to refuse contexts from before the epoch of a restore; a repair changes no position, and contexts from before it stay valid (rev 20).
 
 ### 2.7 Reconcilers (App. C rule C9, C.3-5, C.3-7)
 
@@ -211,10 +214,21 @@ The continuous reconcilers of M2 `[R11]`:
 - Tenant resource reconciler: every active tenant has a `core.tenant` resource (§7.6 tenant bootstrap).
 - Personal space reconciler: every active member user has a personal space (§7.6 personal-space provisioning).
 - Saga reconciler: every M2 saga is completed, compensated or `blocked_for_operator` (M0 §5.4).
-- **Projection reconciler** (App. C rule C9, C.3-5). For one tenant at a time, in batches of at most 1,000 resources, it reads the authoritative rows in the resources domain (resource state, parent, `inherit`, `acl_version`, `generation`, tuples) together with the resources heads, then reads the projected rows and `applied_positions` in the authz domain. For each resource it compares the source row's `version` with the projected `source_version` `[R45]`: equal versions must match field by field; a lower projected version is still in flight, unless the resource's outbox partition has an applied position at or past the head read after the source row, in which case it is divergence; a higher projected version is divergence. Tuples are compared at the resource's version, since every tuple change bumps `acl_version` and the row's `version`. It does the same for group membership and principals against the identity domain. A difference is divergence: it raises `authz.projection.divergence` with tenant, resource or group and the differing fields, and repairs by re-applying the authoritative state as a synthetic projection event in one fenced authz transaction, which bumps the tenant epoch for that tenant if the projected state allowed more than the source. It never repairs by deleting the source. A full pass over every tenant completes within the reconcile period (provisional 24 h, §11).
+- **Projection reconciler** (App. C rule C9, C.3-5). In batches of about 1,000 rows (rev 21: over all tenants, see below) it reads the authoritative rows in the resources domain (resource state, parent, `inherit`, `acl_version`, `generation`, tuples) together with the resources heads, then reads the projected rows and `applied_positions` in the authz domain. For each resource it compares the source row's `version` with the projected `source_version` `[R45]`: equal versions must match field by field; a lower projected version is still in flight, unless the resource's outbox partition has an applied position at or past the head read after the source row, in which case it is divergence; a higher projected version is divergence. Tuples are compared at the resource's version, since every tuple change bumps `acl_version` and the row's `version`. It does the same for group membership and principals against the identity domain. A difference is divergence: it raises `authz.projection.divergence` with tenant, resource or group and the differing fields, and repairs by re-applying the authoritative state as a synthetic projection event in one fenced authz transaction, which always bumps the tenant epoch and adds a revocation record: the versions that caches go by may not have changed, and a repaired grant must not stay hidden behind a cached refusal (rev 20). It never repairs by deleting the source. A full pass over every tenant completes within the reconcile period (provisional 24 h, §11).
 - **Journal contiguity checker** (C.3-7, 19.1). Per tenant and journal shard it reads `journal_shard_counters` and checks that sequences from the low watermark to the head are contiguous. A gap raises `resources.journal.gap` with tenant, shard and range, and stops sync and listing paths that need that range from serving it, as the outbox gap rule does in §2.1. Repair is an operator action (restore from backup, M9); the checker never fills a gap.
 
 Each runs in the active writer process, is idempotent, records the source positions it has applied, and exposes age, attempts and unresolved divergence (18.4-9). Their reads of the source domains use a second restricted database user per source domain, separate from the updater's (owner decision D3, 2026-12-19, rev 12): `SELECT` only on the tables a reconciler above compares, plus `outbox_counters` for the heads, and no write privilege on any table. The slice that builds the reconcilers (M2-19) lists the exact tables and tests that a read of any other table, and any write, is refused. Repairs that write a source domain (tenant bootstrap, personal space, sagas) go through that domain's own service path, never through this user.
+
+Rules from building the reconcilers (rev 21):
+- **Order of the pass.** Rows of both sides have the same hash key `(tenant_id, id)`, so a pass goes through the 65,536 hash codes in slices over all tenants, not tenant by tenant. A walk per tenant would need an index that starts with the tenant alone, and a large tenant's writes would then meet on one tablet. The position is kept in `reconciler_state`, so a new writer goes on where the last one stopped. Slices adapt to about 1,000 rows, and the pace aims at half the period.
+- **When a difference counts.** The source row is read, then the source's heads, the applied positions, the projected row and the source row again. It is divergence only if the source row did not change and the partition's head had been applied. This covers principals and groups, whose rows have no `source_version`.
+- **Repair.** It confirms the difference once more while the updater stands still, and writes the state it has just confirmed. An event that commits later is applied as usual. The record names the source partition and position 0, because no event caused it. A group's repair also corrects its closure and those of the groups above it. A row that only one side has counts only if something can come of it: a purged resource, a disabled principal or an empty group does not.
+- **Expiry** (§5.1) finds what is due through indexes with 16 buckets of the key's hash, since an index that starts with the time would be hot. One pass ends up to 200 shares and as many links, each in its own transaction, and the next pass follows at once while more is due. It reads on past rows it could not end, so that they do not hide later ones (rev 23).
+- **Provisioning.** Each hour every active tenant and member is looked at once; the first pass after a takeover does not pause. A tenant without an administrator gets one from its used first-administrator link. Links of M1 do not count, whatever their purpose says (rev 23, §7.6.3a): such a tenant uses `cs admin tenant grant-admin` (`OQ-M2-18`).
+- **A slice that keeps failing** (rev 23) is made smaller, and after 12 failures in a row a single hash code is left out until the next pass, with an error in the log and `cs_authz_reconciler_skipped_total`. One bad row does not keep the others from being compared.
+- **Journal.** Every entry between the low watermark and the head is counted once a day. `journal::read` refuses to read across a gap.
+- **Sweeps.** The writer removes expired snapshot handles (§3.3) and revocation records past their retention (§2.5). The newest record of each feed partition always stays, because by it a consumer sees that it has missed nothing.
+- **Database user (D3).** Identity: `tenants`, `users`, `groups`, `group_members`, `setup_links`, `outbox_counters`. Resources: `resources`, `tuples`, `spaces`, `journal_shard_counters`, `journal_entries`, `outbox_counters`. `SELECT` only; the grants are in `crates/cs-authz/sql/reconciler_grants.*.sql`. The connections are `[control.reconcilers.identity]` and `[control.reconcilers.resources]`, required outside `--dev`. Like the updater's, this user is refused with more rights or fewer. Ending shares and provisioning use the domains' own users.
 
 ### 2.8 Running it
 
@@ -251,6 +265,8 @@ Deterministic CBOR map: protocol version, tenant_id, issuer, audience, principal
 
 A handle payload adds handle_id; the stored row holds the vector and identifier set and is bound to tenant, principal, audience and expiry.
 
+Rules from building them (rev 18): issuer and audience are both the deployment domain in M2, because one API issues and reads them. The vector of a write's context is its own outbox positions merged with those of the context the request brought, so a chain of writes keeps its order. The row of a handle is stored before the handle is signed. The epochs are recorded for later consumers; a check compares the vector, and an epoch bump alone does not make a context unusable, because positions survive it. Rows of expired handles are removed by the control role (slice 7).
+
 ### 3.3 Rejection rules `[R4]`
 
 Spec L.5 requires every cross-tenant attempt to fail with `not_found` or `permission_denied`. So the response depends on when the failure is found:
@@ -261,12 +277,14 @@ Spec L.5 requires every cross-tenant attempt to fail with `not_found` or `permis
 | Verified, but tenant ≠ the caller's tenant, audience ≠ this API, or (handles) principal ≠ the caller, or the handle row does not exist for this tenant | `not_found`, with no `errors[]` entry, exactly as for a missing resource |
 | Verified, same tenant and principal, but expired | `invalid_request` with `consistency_context_expired`. The client drops the context and re-reads |
 
+Only a handle is bound to its principal: a context may be passed on inside its tenant, and it grants nothing (rev 18). A token that names an unknown key version makes a process read the public keys again at most once per second (rev 18).
+
 Contexts and handles are never truncated or partly honoured (§6.4).
 
 ### 3.4 Transport
 
 - Write responses carry the context in the `Cs-Consistency-Token` response header and in the JSON body's `consistency_token` field; problem bodies carry it as App. D `consistency_token` (D.1-11).
-- The `Cs-Consistency-Token` request header is optional on every read `[R42]`. A read without it is decided at the current projection, so a first page load needs no token. A client must send the context of a write its read depends on (6.4-16), and a read with a context is decided at or after that context (§4.2). The OpenAPI file marks the header optional (§8.8).
+- The `Cs-Consistency-Token` request header is optional on every read `[R42]`. A read without it is decided at the current projection, or by a decision kept under §4.4, so it can miss a revocation for up to S; a first page load needs no token. A client must send the context of a write its read depends on (6.4-16), and a read with a context is decided at or after that context (§4.2). The OpenAPI file marks the header optional (§8.8).
 
 ## 4. Authorization Decision Service
 
@@ -278,26 +296,37 @@ The ADS is a library in `cs-authz` used in-process by every `api` process. It is
 
 - `check(resource, permission, principal, context?)`: if the context names a source position the projection has not applied, wait up to the projection wait budget, then return `unavailable` (retryable, with `consistency_token`, `errors[].code = projection_behind`). Never fall back to an older projection. The wait budget is provisional (§11, `N8`) and never exceeds S (`OQ-M2-11`, decided 2026-12-16).
 - Evaluation runs in one authz read transaction: direct tuples, group closure, and `parent->` inheritance up to the first inheritance break. A link principal `link:<share_id>` (§5.2) is evaluated the same way with only its own `link` tuples and no group closure `[R31]`. The decision records snapshot ID, source vector, epochs, expiry and its **dependency set**: for the target and every ancestor the evaluation read, `(resource_id, parent_id, acl_version, generation, inherit, state)`; and the membership versions of the groups that granted access (§4.5).
+- **The whole chain is read** (rev 18), up to the space, although permissions are inherited only up to the first break: a trashed ancestor above a break hides the resource too. The dependency set therefore holds every ancestor.
+- **An incomplete chain is `projection_behind`** (rev 18). Resources are on different source partitions, so a child can be projected before its parent, and two moves can form a circle for a moment. The check waits as for a context and never decides from a part of the chain, because the missing ancestor could be trashed.
 - Lifecycle in evaluation (F.1-7): a resource with a trashed ancestor is reported as `resource_trashed` to a caller who can view it, otherwise `not_found` (D.3).
 - Group closure limits (erratum C13): depth 32 (4–64), closure 10,000 members (1,000–100,000). A breach returns `invalid_request` with `group_complexity_limit`, never a partial allow (6.4-11). Membership mutations bump `closure_generation`; cached closures keyed by `(group_id, membership_version)` are then unusable.
 
 ### 4.3 lookup
 
 - `lookup(principal, permission, within)` in M2 is limited to one container: it reads that container's `folder_entries` page by page and checks each entry, with a per-page scan budget (§6). Broad lookup across a tenant arrives with search and sync (M7). This is the bounded algorithm QA asked for in M2-R19; the scan budget value is with the other policy ranges (`OQ-M2-16`).
+- The caller reads the page from the resources domain and hands the entries to the ADS, which decides on the folder and on all entries in one snapshot with the code of `check` (rev 18). An entry that the projection does not have in that folder is left out: it has just been created or moved, and a reader who must see it sends the context of that write.
 
 ### 4.4 Caches
 
 - Check results are keyed by tenant, resource, principal, permission, `acl_version`, membership version, schema version and epochs. An entry is used only when every component is at least as fresh as the request context and the consumer is not stale for that tenant.
 - In-process and Valkey caches are accelerators only. Losing Valkey slows checks; it never allows.
+- Rules from building the in-process cache of check results (rev 18). Only allowed decisions are kept: everything that takes access away gives a revocation record (§2.2), while a new grant may give none, so a refusal is evaluated each time. The key also holds the session, which can be revoked alone. An entry is used only while the tenant's last applied record, both epochs and the freshness of the feed and of the tenant's projection are unchanged since before it was evaluated, its vector covers the request context, no grant in it has expired, and it is at most 60 s old. Write decisions never use it (§4.5).
+- Shared cache of ancestor chains, ACLs and group closures (6.3-3) (rev 19), in the process and in Valkey:
+  - A forged entry could grant access, so every entry in Valkey carries a MAC over its key and content, under the key `authz-cache` with the prefix `authz-cache/v1` (made, rotated and retired like the cursor key, §6). An entry that does not verify is ignored and counted.
+  - An ACL is keyed by tenant, both epochs and `(resource, acl_version)`, a closure by tenant, both epochs and `(group, closure_generation)`. Entries are read before the database snapshot opens and used only at the versions that snapshot has. So whatever changes an ACL or a closure must raise its version, and a repair at an unchanged version (§2.7) must bump the tenant epoch.
+  - A chain has no version of its own, because a move changes the chains of the whole subtree but only the moved resource's row. A cached chain therefore only says which entries to fetch; the snapshot reads the chain itself.
+  - Only checks of a single resource use it. Write decisions and pages of a listing read the database.
+  - Existence hiding (§9.1): Valkey is asked as often for a missing resource as for an existing one, and a refusal that hides a resource is always evaluated from the database.
+  - Valkey gets 20 ms, then the database answers; after a failure it is left alone for 1 s. More than 5,000 tuples on a chain, or members in its groups, are not cached.
 
 ### 4.5 Write path: zero unauthorized writes after commit `[R1]`
 
 Spec §6.6 and I.2-6 require zero unauthorized writes after the revocation's authoritative commit. A share revoke commits in the resources domain, but an `api` process may keep allowing writes until the projection applies it. Rev 2 closes that window in two ways, depending on where the write lands and where the revocation was committed. What "after commit" means for writes that land in another domain than the revocation was decided by the owner (`N3`, 2026-12-16) as the measurement rule below.
 
 **Same-domain fence (resource-sourced revocations).** Share revoke, role downgrade, inheritance break, move out and trash all commit in the resources domain, and every protected write to resources (create, rename, move, trash, restore, share, link share, inheritance change) is a resources-domain transaction. Inside that transaction, before its effect:
-1. Read the target and its ancestor chain hop by hop with `SELECT … FOR SHARE`, one statement per hop so each hop reads the latest committed row after locking, up to the first inheritance break used by the decision and never more than 256 hops (H.5).
+1. Read the target and its ancestor chain hop by hop with `SELECT … FOR SHARE`, one statement per hop so each hop reads the latest committed row after locking, up to the space (rev 18: past an inheritance break too, because a trashed ancestor above it hides the target) and never more than 256 hops (H.5). The target itself is locked `FOR UPDATE` when the write changes it. A new space has no ancestors: its write locks and compares the tenant resource, which its permission comes from (rev 18).
 2. Compare each row's `(parent_id, acl_version, generation, inherit, state)` with the decision's dependency set (§4.2). For a move, do this for the source chain and the destination chain.
-3. If anything differs, abort the transaction, wait for the projection to reach the resources heads read in step 1 (up to the wait budget), decide again, and retry once. If it still differs or the wait runs out, return `unavailable` with `projection_behind`.
+3. If anything differs, abort the transaction, read the tenant's resources heads, wait for the projection to reach them (up to the wait budget), decide again, and retry once. The heads are read after the abort (rev 18), so they include whatever changed the rows. A row that the decision did not read counts as a difference. If it still differs or the wait runs out, return `unavailable` with `projection_behind`.
 
 Every resource-sourced revocation updates one of those rows (it bumps `acl_version`, changes `parent_id` or `inherit`, or changes `state`), so it takes an exclusive lock on a row the write holds shared. Either the revocation commits first and the write sees the new values and aborts, or the write commits first, before the revocation. No write can commit after a resource-sourced revocation on a stale decision.
 
@@ -307,6 +336,10 @@ Every resource-sourced revocation updates one of those rows (it bumps `acl_versi
 3. then decides, and carries the heads it waited for in its dependency set.
 
 Any identity revocation committed before step 1 is therefore in the decision. A revocation that commits after step 1 but before the write commits is the remaining cross-domain window. It is bounded because a write transaction must commit within the write deadline D_w of its decision, or abort and decide again. D_w defaults to the smaller of 1 s and S/2, so it passes at every allowed S, and `check-config` refuses D_w ≥ S (§11) `[R41]`.
+
+D_w counts from before step 1, so it includes the wait (rev 18): a revocation the decision does not hold committed after that moment. The deadline is checked as the last thing before COMMIT, and a write that missed it is rolled back and decided again like one with changed rows. The COMMIT round trip itself comes on top of D_w; the gate's measurement of the window includes it.
+
+**Saga steps** (rev 18). A step can run long after its request and in another process, so every step that needs a permission takes its own decision before its transaction (M0 §5.4 `prepare`), as the requesting user with the session of the request. An outdated decision is taken again once. If it is still outdated or the wait runs out, nothing is written or recorded as failed: the operation stays pending (`202`) and the saga driver goes on until the deadline of §7.6.1. A refusal is the step's permanent failure and the saga is compensated.
 
 **Writes that land in identity** (the admin API, §8.6) are authorized by tuples on `core.tenant` in the resources domain, so they use the same head wait against the resources heads of the `core.tenant` resource's outbox partition, with the same D_w bound. They also do the identity head wait above for the actor's own membership, status and sessions `[R33]`. And because the write's transaction is in identity, it reads the actor's user row and current session row with `SELECT … FOR SHARE` and compares status and session generation with the decision, aborting on a difference; so a disable or session revoke of the actor cannot commit after the write on a stale decision, and the bound for those two is literal zero.
 
@@ -328,10 +361,34 @@ Any identity revocation committed before step 1 is therefore in the decision. A 
 
 - Token format: `ls1.<tenant_id base64url>.<128-bit random base64url>`, from the OS CSPRNG. The server stores SHA-256 of the whole string. As with M1's `rt1` tokens (M1 §3 `[R8]`), the tenant segment only selects the partition for the lookup `(tenant_id, token_hash)`; it is not trusted, because a changed tenant segment changes the hash and finds nothing.
 - Opening at `/s/{token}` (§14.1) calls `POST /api/v2/link-shares/open` (§8.4), which yields a temporary principal `link:<share_id>` with the share's role. After the first open the server issues a short-lived access token for that principal, with no refresh token. Link passwords are checked against an Argon2id verifier kept server-side, and attempts are rate-limited (`OQ-M2-12`, decided 2026-12-16). Token lifetime and attempt limits are provisional (§11, `N8`).
-- **Grant** `[R31]`: creating a link share writes the `link_shares` row and one tuple `(resource, relation = role, subject_kind = link, subject_id = share_id)`, bumps the resource's `acl_version`, and writes the journal entry and `resources.link_share.created`, in one resources-domain transaction behind the §4.5 fence. The projection carries the tuple to `proj_tuples` like any other. Roles are limited to viewer, commenter and editor, and the schemas let `link` subjects hold only those relations (§8.7), so a link principal never gets `share`, `own`, `manage_inheritance`, `create_space` or admin permissions. A link on a container covers its subtree through `parent->` inheritance, as a share does.
+- **Grant** `[R31]`: creating a link share writes the `link_shares` row and one tuple `(resource, relation = role, subject_kind = link, subject_id = share_id)`, bumps the resource's `acl_version`, and writes the journal entry and `resources.link_share.created`, in one resources-domain transaction behind the §4.5 fence. The projection carries the tuple to `proj_tuples` like any other. Roles are limited to viewer, commenter and editor, and the schemas let `link` subjects hold only those relations (§8.7), so a link principal never gets `share`, `view_shares` (rev 33, §8.7), `own`, `manage_inheritance`, `create_space` or admin permissions. A link on a container covers its subtree through `parent->` inheritance, as a share does.
 - **Evaluation**: the ADS evaluates `link:<share_id>` like any principal: its `link` tuples on the target and on ancestors up to the first inheritance break, no group closure, no row in `proj_principals`. Cache entries carry `acl_version` as for any principal (§4.4).
 - **Revoke and expiry**: `DELETE …/link-shares/{id}` sets state `revoked`, deletes the tuple, bumps `acl_version`, and writes the journal entry and `resources.link_share.revoked`, in one resources-domain transaction; expiry does the same through the reconciler (§5.1). Both are resource-sourced revocations: the event is a revocation source for §2, and a write through an editor link holds the resource's ancestor chain `FOR SHARE` (§4.5), so it either commits before the revoke or sees the bumped `acl_version` and aborts. The next check with that link's access token finds no tuple and denies.
-- **Audience** `[R31]`: for `anyone`, opening needs no account. For `tenant`, `POST /link-shares/open` also requires a valid access token of a signed-in member of the link's tenant; without one, or for a guest or a user of another tenant, the response is `not_found`, the same as for an unknown token. The resulting principal is still `link:<share_id>`, not the member: the grant comes from the link, and the member's own grants are unchanged. The issued link token is bound to that member's user ID and session: the ADS refuses it once that session is revoked, the user is disabled, or the user stops being a member (identity-sourced revocations, through `proj_principals` and the decision-time head wait of §4.5). Audit records both the link principal and the member.
+- **Audience** `[R31]`: for `anyone`, opening needs no account. For `tenant`, `POST /link-shares/open` also requires a valid access token of a signed-in member of the link's tenant; without one, or for a guest or a user of another tenant, the response is `not_found`, the same as for an unknown token. The resulting principal is still `link:<share_id>`, not the member: the grant comes from the link, and the member's own grants are unchanged. The issued link token is bound to that member's user ID and session: the ADS refuses it once that session is revoked, the user is disabled, or the user stops being a member (identity-sourced revocations, through `proj_principals` and the decision-time head wait of §4.5). A request with it is also refused as `unauthenticated` when it arrives after the session has ended, like one with the member's own token, so nothing that takes no decision (`GET /operations/{id}`, a repeated request) answers it (rev 28). Audit records both the link principal and the member.
+
+### 5.3 Rules from building sharing (rev 20)
+
+Shares:
+- The tenant policy is read `FOR SHARE` in the resources transaction of the grant, so a change of the policy and a grant have an order.
+- Several active shares may give the same role to the same subject. The tuple exists as long as one of them does, and it expires with the last one. Each change bumps `acl_version` and writes one event, which names the tuples that were added and removed.
+- A resource has at most 1,000 active shares and 100 active link shares; one more is `quota_exceeded`. A share message has at most 4,096 bytes.
+- Giving or taking the Owner role needs `own` besides `share`. Removing a share or a link, and their expiry, also work while the resource or a folder above it is in the trash (rev 23); granting and changing inheritance do not.
+- Guests cannot create link shares (`permission_denied`). A share with a guest needs step-up and `external_sharing = allow`. The same holds for a share with a group that has a guest among its members, also through other groups, and for raising the role of such a share (rev 23). Lowering a role and revoking do not need them. The group is looked at before the transaction, since its members are in another domain. A guest who joins a group later is let in by an administrator with step-up, and only while `external_sharing = allow` (§8.6, rev 27).
+- Whoever uses a link that names a member counts as that member for idempotency keys and rate limits. Those who opened an `anyone` link without signing in have no identity, so they share both per link (rev 23, rev 27). What a member did directly is not the same request through a link, nor through another link: the link is part of the request digest, so using the key again in another way is `idempotency_mismatch` (rev 28). A repeat can thus not show through a link what the link does not reach.
+
+- A repeated creation of a share gets its first answer before anything else is looked at, also after the step-up window or when the subject is gone (rev 33). For a new one the order is: the caller's permissions, the subject, step-up. So whoever may not share learns nothing about who a user ID belongs to.
+- A request counts once against the write limits, a repeated one too (rev 33).
+
+Link shares:
+- A repeated creation (`Idempotency-Key`) returns the same token, but only to a caller who still has `share`: the token gives access by itself, unlike other stored answers (§8.1). For that, the token is kept sealed under identity's idempotency key for as long as the idempotency record. If the key version is gone, the answer is `outcome_unknown`, which says that the link exists and its token can no longer be shown.
+- Passwords are NFC-normalized, 1–1,024 bytes, and stored as Argon2id (19 MiB, t = 2, p = 1). At most four are computed at once per process. The digest of the request holds the password only as a slow hash, so the idempotency record is no fast way to guess it.
+- Wrong passwords count within 15 minutes, in one counter for the link and one for the source; right ones do not count. So someone who has the link can use up its attempts and keep others from opening it for up to 15 minutes. That is accepted: without a counter for the link alone, many sources could guess together. Whoever manages the link can replace it.
+- The access token of a link is a JWT with `typ: cs-link+jwt`, `sub: link:<share_id>` and, if a member opened it signed in, `member: {sub, sid}`. It lives 15 minutes, or until the link expires. It is bound to the DPoP key of the member's token, or to that of a proof sent with an anonymous open.
+- Opening writes nothing, so an `Idempotency-Key` is accepted and has no effect. An `anyone` link opens with or without an access token. That of a member of the tenant makes it name them, as for a `tenant` link and with the same binding to their session (rev 27); any other token is ignored. The opening waits for the projection to have the member's account, which may be new (rev 28). Opening a link to a resource in the trash is `not_found`.
+- Events of a write through a link have the share ID as `actor` and the member, if there is one, as `member`.
+- **Who creates something owns it** (owner decision `N10`, 2026-12-23, rev 27), in their own folder, in somebody else's, and through an editor link. Through a link the creator is the member who opened it: they become `owner_id` and `creator_id` and get the `owner` tuple, while the decision is taken for the link (`create_child` on the parent). So what they created stays theirs when the link ends. The answer lists the permissions of the link, not of the owner. Events have the share ID as `actor` and the member as `member`, as for every write through a link.
+- Where no member is known, nobody could be the owner, so creating is `permission_denied`: for an `anyone` link that was opened without signing in, by a guest, or by a user of another tenant. No link creates spaces or starts a bulk move.
+- `GET /operations/{id}` shows the user of a link only what they started through that link; the member themselves sees it too.
 
 ## 6. Listings and cursors (§19.3)
 
@@ -341,8 +398,14 @@ Any identity revocation committed before step 1 is therefore in the decision. A 
 - The folder itself: renamed or moved, the listing continues; trashed or purged, the next page returns `resource_trashed` or `not_found`; lost view: §19.3 says `permission_denied`, but App. D.3 says a caller without view gets `not_found`. `not_found` wins (`OQ-M2-15`, decided 2026-12-16); the erratum to §19.3 is C16 (§15.4).
 - Cursor (HMAC, 6.4-15): tenant_id, principal, folder ID, sort order, last sort key, last entry ID, filters, snapshot ID (empty), authorization snapshot handle or context, schema version, expiry. No bucket layout. Page size is 100 by default, range 1–1000; cursor lifetime, scan budget and the bucketing thresholds are provisional (§11, `N8`) (`OQ-M2-16`, decided 2026-12-16).
 - Cursor key `[R25]`: HMAC-SHA-256 with the key `listing-cursor` over the cursor's canonical CBOR, with the domain prefix `listing-cursor/v1`. The M0 KMS trait has no HMAC operation, and `generate_key` keeps the key inside the KMS without returning its bytes, so the active writer makes each key version as 32 bytes from the OS CSPRNG (`cs-crypto::rand`, rev 10), holds them only in a zeroizing buffer, wraps them at once (`wrap`, under the KMS key-encryption key `hmac-kek`, named in the M0 rev 7 entry `[R46]`) and stores only the wrapped form in `hmac_keys`; `api` processes `unwrap` it into a zeroizing buffer; the plaintext key is never logged or written. Every cursor carries its key version. A new version is created every rotation period (provisional 30 days, §11) and used for new cursors at once; an old version still verifies until the longest cursor lifetime has passed since it stopped signing, then it is deleted. An unknown or deleted version is `cursor_invalid`. The key name goes into the M0 rev 7 entry (§15.4).
+- Cursor confidentiality (rev 20, QA finding S45-F1): the payload is encrypted with XChaCha20-Poly1305 under a key derived from the same key version (HMAC-SHA-256 with the domain `listing-cursor-cipher/v1`), and the HMAC covers nonce and ciphertext. A page that ends at the scan budget ends at an entry the caller may not see, and the payload holds its name and ID.
 - Cursor rejection `[R4]`: an HMAC failure or a malformed cursor is `invalid_request` with `cursor_invalid`. A cursor that verifies but names another tenant, another principal or another folder than the request is `not_found`. An expired cursor of the same tenant, principal and folder is `invalid_request` with `cursor_invalid`; the client starts the listing again.
 - Bucketing (19.3-1, 4.3-3): B = 1 until either trigger fires, then the rebucket saga (§7.6.5) moves entries online in batches into `B_new` buckets, `B_new` = the next power of two at or above 4 × the `folder_entries` tablet count, capped at the configured bucket cap (default 64) until the M2 listing tests show more is affordable (§1.3, §11). The cap must itself be a power of two (2, 4, 8, 16, 32 or 64), so `B_new` is always one; `check-config` refuses any other value (rev 10). Listings merge B sorted streams, and during a rebucket they merge the streams of both layouts (each entry is in exactly one row at any time). The listing implementation bounds the rows fetched per stream per page, so a page reads at most B × (page size + 1) rows plus the scan budget.
+- Rules from building the listings (rev 19):
+  - A page reads the folder's layout and one step of every bucket in one statement, so one moment covers both layouts. If an entry's resource row has changed since, the entry is skipped: it is a changed entry, which §19.3 lets a listing show at most once.
+  - The cursor holds the consistency context of the listing's request, not the positions the page was decided at, and the next page merges it with that request's own context.
+  - A cursor for another sort order than the request's is `invalid_request` with `cursor_invalid`.
+  - An old key version still verifies for the longest cursor lifetime plus 2 minutes, because processes notice a new version only after up to 1 minute.
 - Triggers, both read from `folder_size_counters`:
   - **Size**: the summed estimate reaches the bucketing threshold (provisional 100,000 entries, §11).
   - **Write rate** `[R23]`: inserts into the folder over the rate window reach the write-rate threshold (provisional 1,000 inserts per second over a 10 s window, §11). Each insert's sub-row increment also counts `window_inserts` and restarts the count when `window_start` is older than the window, in the same statement; no extra row is written.
@@ -392,7 +455,7 @@ Why concurrent moves cannot form a cycle: two moves that would together create a
 
 ### 7.5 Rules common to these writes (rev 13)
 
-- **Order of errors** of a change to an existing resource, after the authorization decision (§9.1): `not_found` (missing, another tenant, or in `creating`, `purging` or `purged`); `resource_trashed` (an ancestor is trashed; for rename and move also the resource itself); `precondition_failed`; `invalid_transition`; `locked`; then for the destination `not_found`, `move_cycle`, `resource_trashed`, `type_not_accepted`, `cross_space_move_denied`, `depth_limit`. A restore checks its own parent only when no new parent is given, or the present one, so a resource can be restored out of a trashed folder. A space has no parent: moving one, or restoring it to a new parent, is `invalid_request` with no `errors[]` code, before any check of the destination (rev 15).
+- **Order of errors** of a change to an existing resource, after the authorization decision (§9.1): `not_found` (missing, another tenant, or in `creating`, `purging` or `purged`); `resource_trashed` (an ancestor is trashed; for rename and move also the resource itself); `precondition_failed`; `invalid_transition`; `locked`; then for the destination `not_found`, `move_cycle`, `resource_trashed`, `type_not_accepted`, `cross_space_move_denied`, `depth_limit`. A restore checks its own parent only when no new parent is given, or the present one, so a resource can be restored out of a trashed folder. A space has no parent: moving one, or restoring it to a new parent, is `invalid_request` with no `errors[]` code, before any check of the destination (rev 15). That is its place in the order: whatever comes before the checks of the destination is reported first, so with a wrong version the answer is `precondition_failed` (rev 31).
 - **Order of errors of a creation** (rev 15): the parent's `not_found` and `resource_trashed`, then `type_not_accepted` (also for an unknown type), then `depth_limit`.
 - **Trash and restore on the wrong state:** trashing a trashed resource and restoring an active one are `invalid_transition`.
 - **No-op writes:** a rename to the current name, a move to the current parent and a policy change to the current values succeed and write nothing: no new version, journal entry or event. The version check still applies.
@@ -461,6 +524,24 @@ First administrator: for new tenants, completing a first-admin setup link (M1, J
 
 Guests get no personal space (`OQ-M2-13`, decided 2026-12-16).
 
+#### 7.6.3a First administrator (`tenant.first_admin`) (rev 20)
+
+| Field | Specification |
+|---|---|
+| Trigger | `identity.setup_link.completed` with `grants_admin` (rev 23, M1 rev 20); the reconciler (§2.7) requests it again for a tenant that has no administrator, if the user is an active member |
+| Idempotency scope | `first-admin:<tenant_id>:<user_id>` |
+| Domains | operations (record), resources |
+| Steps | **P create** (resources, pivot): create the `core.tenant` resource if it is missing (§7.6.2), then the `admin` tuple with its journal entry and event, in one transaction. Under the lock of the tenant resource it first looks whether anybody holds the `admin` relation; then it writes nothing and completes (rev 23) |
+| Pivot | P |
+| Compensation | None |
+| Forward recovery | Retry P. No deadline, like the other provisioning |
+| Unknown result | Read the saga record and the tuple |
+| Retention | As for tenant bootstrap |
+| User-visible states | Until P commits, the user has no admin permission and the admin endpoints answer `permission_denied` or `unavailable` |
+| Fault injection | As for tenant bootstrap |
+
+Once per user: a repeated event does not give back a role that was taken since. A user who has completed a first-admin link is no longer `invited`, so there is no second link for the same user (M1 §1); an operator uses `cs admin tenant grant-admin` instead.
+
 #### 7.6.4 Bulk move (`resources.bulk_move`)
 
 | Field | Specification |
@@ -468,7 +549,7 @@ Guests get no personal space (`OQ-M2-13`, decided 2026-12-16).
 | Trigger | `POST /bulk/move` |
 | Idempotency scope | `(tenant, principal, Idempotency-Key)` |
 | Domains | operations (record), resources |
-| Steps | **P plan** (resources, pivot): check `create_child` on the destination and write the item list and empty per-item results to `bulk_operations`. **B1…Bn** (resources): each batch of up to 100 items runs one §7.4 move transaction per item (with its own fence, cycle and depth check) and records each item's result in `bulk_operations` in the same transaction |
+| Steps | **P plan** (resources, pivot): check `create_child` on the destination and write the item list and empty per-item results to `bulk_operations`. **B1…Bn** (resources): each batch of up to 100 items runs one §7.4 move transaction per item (with its own fence, cycle and depth check) and records each item's result in `bulk_operations` in the same transaction. A batch also ends after 1 s. Each item gets its own permission decision: `move` on the item and `create_child` on the destination. **F finish** (resources): once every item has a result. The batches are work before F (M0 §5.4, `advance`), not steps with receipts: the progress row, locked in each item's transaction, says which item is next, so a batch delivered twice moves nothing twice (rev 19) |
 | Pivot | P. The business operation is "move each listed item"; items move independently, so partial success is the defined result |
 | Compensation | None after P. Before P nothing is written |
 | Forward recovery | Continue from the first batch without a result. Items whose move fails with any error that is not retryable (§7.5, for example `not_found`, `permission_denied` with or without `cross_space_move_denied`, `resource_trashed`, `locked`, `move_cycle`, `type_not_accepted`, `depth_limit`) are recorded as failed and skipped; a retryable error repeats the batch (rev 15) |
@@ -485,7 +566,7 @@ Imports (§19.3) create object-backed resources and arrive in M3 with the same p
 | Trigger | The size or write-rate trigger of §6, read from `folder_size_counters`; a background task in the control role starts it `[R23]` |
 | Idempotency scope | `rebucket:<tenant_id>:<parent_id>:<B_new>` |
 | Domains | operations (record), resources |
-| Steps | **P switch** (resources, pivot): set `folder_layout` to dual layout (`B_old`, `B_new`), with `B_new` from the §6 rule (64 at 12 tablets). From then on, inserts go to the new layout, and a rename or move that rewrites an entry deletes its old row wherever it is and writes the new one in the new layout `[R34]`; listings merge both. **M1…Mn** (resources): each batch moves up to 1,000 entries from old buckets to new buckets, deleting and inserting each entry in one transaction. **F finish** (resources): when no entry is left in the old layout, set `B = B_new` and clear the dual state |
+| Steps | **P switch** (resources, pivot): set `folder_layout` to dual layout (`B_old`, `B_new`), with `B_new` from the §6 rule (64 at 12 tablets). From then on, inserts go to the new layout, and a rename or move that rewrites an entry deletes its old row wherever it is and writes the new one in the new layout `[R34]`; listings merge both. **M1…Mn** (resources): each batch moves up to 1,000 entries from old buckets to new buckets, deleting and inserting each entry in one transaction, and in one statement, so that no listing sees it twice or not at all. The batches are work before F (M0 §5.4, `advance`); the progress row holds the old bucket and the last key reached. One pass over the old buckets is enough, because after P nothing is added to the old layout (rev 19). **F finish** (resources): when no entry is left in the old layout, set `B = B_new` and clear the dual state |
 | Pivot | P |
 | Compensation | None after P; before P nothing is written |
 | Forward recovery | Continue moving batches from the old layout; F runs once it is empty |
@@ -507,6 +588,15 @@ Imports (§19.3) create object-backed resources and arrive in M3 with the same p
 - **Common errors** on every authenticated endpoint, not repeated in the table: `unauthenticated`, `rate_limited`, `unavailable` (with `revocation_stale` or `projection_behind`), `internal`, `timeout`. On every write: `idempotency_mismatch`, `outcome_unknown`. On every endpoint taking a body or query: `invalid_request`.
 - Existence hiding applies to every row (§9.1): where the table lists `permission_denied`, a caller who cannot view the resource gets `not_found` instead.
 
+- A problem with `projection_behind` carries the `Cs-Consistency-Token` of the request, if it had one: that is the state to wait for (rev 22).
+
+Rules from building the API (rev 20):
+- `If-Match` accepts `5` and `"5"`; without it the answer is `invalid_request` with `if_match_required`. Responses carry `version` in the body and no `ETag`.
+- A malformed ID in a path is `not_found`, as for a resource that does not exist.
+- A repeated request is recognized before it is authorized, so a caller gets the answer to what they did even if they could not do it any more. The outcome is stored in the transaction of the write. The consistency token is signed anew for each answer; if that fails after the commit, the answer is `outcome_unknown`.
+- The answer to a write shows the capabilities the caller has in the current projection; the answer to a creation shows those that the schema of the type gives the owner, or an editor if it was made through a link (§5.3; rev 28). If they cannot be read, the list is empty and the failure is logged: the resource exists, so the request has succeeded.
+- A saga endpoint waits 5 s for the outcome before it answers `202`. `POST /bulk/move` always answers `202`.
+
 ### 8.2 Types
 
 Field names are JSON. `id` fields are UUID text (M0 §1). Timestamps are RFC 3339 UTC strings set by the server.
@@ -520,10 +610,10 @@ Field names are JSON. `id` fields are UUID text (M0 §1). Timestamps are RFC 333
 | `Subject` | `{kind: "user" \| "group", id}`; a guest is a `user` whose directory entry has `kind: "guest"` |
 | `Share` | `id`, `resource_id`, `subject: Subject`, `role` (`viewer` \| `commenter` \| `editor` \| `manager` \| `owner`), `shared_by`, `message` (nullable), `expires_at` (nullable), `created_at`, `state` |
 | `LinkShare` | `id`, `resource_id`, `role`, `audience` (`tenant` \| `anyone`), `has_password`, `expires_at` (nullable), `created_at`, `state`. The token itself is returned only once, at creation |
-| `Operation` | `id`, `type`, `state` (`accepted` \| `committed` \| `completed` \| `failed`), `result` (the endpoint's success body, or a problem), `progress` (`{done, total}` for bulk operations) |
+| `Operation` | `id`, `type`, `state` (`accepted` \| `committed` \| `completed` \| `failed`), `result` (the endpoint's success body, or a problem; for a bulk move `{items: [{resource_id, problem}]}` in the order of the request, `problem` null for a moved item, rev 20), `progress` (`{done, total}` for bulk operations) |
 | `DirectoryUser` | `id`, `login`, `display_name` (nullable), `kind` (`member` \| `guest`) |
 | `DirectoryGroup` | `id`, `name` |
-| `AdminUser` | `DirectoryUser` fields plus `state`, `email` (nullable), `email_verified` |
+| `AdminUser` | `DirectoryUser` fields plus `state`, `email` (nullable), `email_verified`, `version` (for `If-Match`, rev 20) |
 | `CheckItem` | request `{resource_id, permission}`; result adds `allowed: bool` |
 
 Names: 1–255 Unicode scalar values after NFC normalization, no control characters, no leading or trailing white space. `sort_key` is the case-folded NFC name. Sibling names need not be unique: duplicates are allowed, as the spec permits (`N4`, decided 2026-12-16).
@@ -547,19 +637,21 @@ Names: 1–255 Unicode scalar values after NFC normalization, no control charact
 | `POST /bulk/move` | `{items: id[] (1–1000), parent_id}` | `202 {operation_id, state}` | per item as move | saga | `not_found` (destination), `permission_denied` (destination). Per-item failures are reported in `Operation.result`, not as the response |
 | `GET /operations/{id}` | — | `200 Operation` | the operation's actor | ctx | `not_found` |
 
+`GET /spaces` is ordered by space ID and leaves out application-private spaces (rev 20).
+
 No M2 read is marked eventual: each of them decides on authorization or returns data the caller must be allowed to see, so each honours the context (§3.4, 6.4-16) `[R30]`.
 
 ### 8.4 Sharing and check
 
 | Method and path | Request | Success | Permission | Flags | Specific errors |
 |---|---|---|---|---|---|
-| `GET /resources/{id}/shares` | `?cursor&page_size` | `200 Page<Share>` | `view_shares` | ctx | `not_found` |
-| `POST /resources/{id}/shares` | `{subject, role, message?, expires_at?}` | `201 Share`; ctx out | `share` (Owner role also needs `own`) | step-up when the subject is a guest | `not_found` (resource or subject), `permission_denied`, `resource_trashed`, `external_sharing_disabled` |
-| `PATCH /resources/{id}/shares/{share_id}` | `{role}` | `200 Share`; ctx out | `share` | — | `not_found`, `permission_denied` |
+| `GET /resources/{id}/shares` | `?cursor&page_size` | `200 Page<Share>` | `view_shares` | ctx | `not_found`, `permission_denied` |
+| `POST /resources/{id}/shares` | `{subject, role, message?, expires_at?}` | `201 Share`; ctx out | `share` (Owner role also needs `own`) | step-up when the subject is a guest or a group with one | `not_found` (resource or subject), `permission_denied`, `resource_trashed`, `external_sharing_disabled`, `quota_exceeded` (rev 20) |
+| `PATCH /resources/{id}/shares/{share_id}` | `{role}` | `200 Share`; ctx out | `share` (to or from the Owner role also `own`) | step-up when the role of a guest or of a group with one is raised (rev 23) | `not_found`, `permission_denied`, `external_sharing_disabled` |
 | `DELETE /resources/{id}/shares/{share_id}` | — | `200 {consistency_token}` | `share` | — | `not_found`, `permission_denied` |
 | `PUT /resources/{id}/inheritance` | `{inherit: bool}`, `If-Match` | `200 Resource`; ctx out | `manage_inheritance` | — | `not_found`, `permission_denied`, `precondition_failed` |
 | `GET /resources/{id}/link-shares` | — (bounded per resource, not paginated) | `200 {items: LinkShare[]}` | `share` | ctx | `not_found`, `permission_denied` |
-| `POST /resources/{id}/link-shares` | `{role (viewer\|commenter\|editor), audience, password?, expires_at?}` | `201 {link_share: LinkShare, token, url}`; ctx out | `share` | step-up when audience = `anyone` | `not_found`, `permission_denied`, `link_sharing_disabled` |
+| `POST /resources/{id}/link-shares` | `{role (viewer\|commenter\|editor), audience, password?, expires_at?}` | `201 {link_share: LinkShare, token, url}`; ctx out | `share` | step-up when audience = `anyone` | `not_found`, `permission_denied`, `resource_trashed`, `link_sharing_disabled`, `quota_exceeded` (rev 20) |
 | `DELETE /resources/{id}/link-shares/{link_share_id}` | — | `200 {consistency_token}` | `share` | — | `not_found`, `permission_denied` |
 | `POST /link-shares/open` | `{token, password?}` | `200 {resource: Resource, access_token, expires_at}` (short-lived, no refresh token, §5.2) | **public** for `anyone` links; a member's access token for `tenant` links (§5.2); rate-limited per source | — | `not_found` (unknown, revoked, expired or altered token; the same response for all), `unauthenticated` with `link_password_required` or wrong password, `rate_limited` |
 | `POST /authz/check` | `{checks: CheckItem[] (1–50)}` | `200 {results: CheckItem[]}` | none beyond authentication; a resource the caller cannot view is `allowed: false`, never an error | ctx | — |
@@ -573,6 +665,8 @@ No M2 read is marked eventual: each of them decides on authorization or returns 
 
 Profile fields come from M1. Presence is reserved for M6 realtime.
 
+`q` matches the beginning of the login or display name (of the name, for groups), case-insensitively, and has at most 254 bytes. Users are ordered by login, groups by name. Disabled users are left out. "People a guest shares resources with" are the users who hold a tuple directly on a resource that is shared directly with the guest or one of the guest's groups, at most 1,000 of them (rev 20).
+
 ### 8.6 Admin API (M1 §0, §6.8) `[R13]`
 
 All admin endpoints are authorized by tuples on the tenant's `core.tenant` resource. Reads need `admin_read` (granted to the `admin` and `auditor` relations); writes need `admin_write` (the `admin` relation) and **step-up**. A member without the needed permission gets `permission_denied` on every row below; a guest gets `not_found` `[R33]`. The user and group handlers call the same identity-domain functions as the `cs admin` CLI, one identity transaction each, with the same outbox events, behind the §4.5 head wait. The role endpoints (`/admin/roles`) instead write `admin` and `auditor` tuples on `core.tenant` in the resources domain, so they use the §4.5 same-domain fence like any other tuple write `[R46]`.
@@ -582,19 +676,32 @@ All admin endpoints are authorized by tuples on the tenant's `core.tenant` resou
 | `GET /admin/users` | `?q&kind&cursor&page_size` | `200 Page<AdminUser>` | — |
 | `POST /admin/users` | `{login, display_name?, kind (member \| guest)}` | `201 AdminUser` (state `invited`); a guest then gets a setup link (`N7`) | `conflict` (login exists) |
 | `GET /admin/users/{id}` | — | `200 AdminUser` | `not_found` |
-| `PATCH /admin/users/{id}` | `{display_name?, state? (active\|disabled), email?, email_verified?}`, `If-Match` | `200 AdminUser` | `not_found`, `precondition_failed`, `invalid_transition` |
+| `PATCH /admin/users/{id}` | `{display_name?, state? (active\|disabled), email?, email_verified?}`, `If-Match` | `200 AdminUser` with `consistency_token`; ctx out (rev 22) | `not_found`, `precondition_failed`, `invalid_transition` |
 | `POST /admin/users/{id}/setup-link` | — | `201 {token, expires_at}` (shown once) | `not_found`, `invalid_transition` |
 | `POST /admin/users/{id}/recovery` | — | `201 {token, available_at}` (shown once) | `not_found` |
 | `GET /admin/groups` | `?q&cursor&page_size` | `200 Page<DirectoryGroup>` | — |
 | `POST /admin/groups` | `{name}` | `201 DirectoryGroup` | `conflict` (name exists) |
 | `GET /admin/groups/{id}/members` | `?cursor&page_size` | `200 Page<Subject>` | `not_found` |
-| `PUT /admin/groups/{id}/members/{member_id}` | `{kind: user \| group}` | `204`; ctx out | `not_found`, `group_cycle`, `group_complexity_limit` |
+| `PUT /admin/groups/{id}/members/{member_id}` | `{kind: user \| group}` | `204`; ctx out | `not_found`, `group_cycle`, `group_complexity_limit`, `external_sharing_disabled` (rev 27) |
 | `DELETE /admin/groups/{id}/members/{member_id}` | — | `200 {consistency_token}` | `not_found` |
 | `GET /admin/roles` | — | `200 {items: [{role: admin \| auditor, subject}]}` | — |
 | `PUT /admin/roles/{role}/members/{subject_id}` | `{kind: user \| group}` | `204`; ctx out | `not_found` |
 | `DELETE /admin/roles/{role}/members/{subject_id}` | — | `200 {consistency_token}` | `not_found`, `conflict` (would remove the last direct admin) |
 | `GET /admin/policy` | — | `200 {external_sharing, link_sharing, …}` | — |
 | `PATCH /admin/policy` | changed policy fields, `If-Match` | `200` policy | `invalid_request` (outside the C13 range), `precondition_failed` |
+
+Rules from building it (rev 20):
+- An identity change is decided at the heads of both source domains and has to commit before the deadline D_w. Its transaction also locks the administrator's session and user row `FOR SHARE`, so signing out or disabling the administrator has an order with it.
+- A setup link from this API has the purpose `account`. Only a link that `cs admin setup-link` issues makes its user an administrator, and only the first one of the tenant (§7.6.3a).
+- `state: active` on a disabled user who never set up credentials returns them to `invited`; on an invited user it is `invalid_transition`.
+- Group names are unique without regard to case, for groups made through this API. Adding someone who is a member already is a `204` that changes nothing.
+- Guests cannot hold a tenant role (`not_found`). A guest in a group that holds one gets nothing from it: on `core.tenant` the ADS gives permissions only to members (rev 23).
+- A guest, or a group with a guest in it, joins no group while `external_sharing = deny`: `external_sharing_disabled` (owner decision `N12`, rev 27). Whoever is a member already stays, and repeating the request for them is still a `204`. The policy is read after the decision's deadline has started and before the identity transaction, since it is in another domain, so a change of the policy at the same moment can let one request through; the bound is D_w. Under `deny` the transaction itself looks for the membership and adds none, so a guest removed at the same moment does not come back (rev 28). `cs admin` is not affected: it reads only the identity domain (M1 §0).
+- The last direct administrator is the last user with the `admin` relation. A group with it does not count, since it can be empty (rev 23).
+- A repeated request returns the token of a setup link or a recovery only to someone who has `admin_write` and a fresh step-up now (rev 23).
+- Disabling a user revokes their active setup links (rev 23).
+- `TenantPolicy` carries `version` for `If-Match`. A `PATCH` with an unknown field is `invalid_request`.
+- While the tenant resource does not exist yet (§7.6.2), these endpoints answer `unavailable`.
 
 The last-admin check covers only direct removal of the last `admin` tuple in M2. Removing the last admin from a group that holds `admin`, or disabling that user, is not checked in M2; `cs admin tenant grant-admin` restores an admin (`[R46]`).
 
@@ -614,9 +721,11 @@ The endpoints use these permission names. Each type's schema maps the standard r
 | `share`, `manage_inheritance` | | | | ✓ | ✓ |
 | `own` | | | | | ✓ |
 
+A link gives the permissions of its role except `view_shares` (rev 33): who else has access, who gave it and the message of a share are for people with access of their own. `core.tenant` has none of these permissions; `share` and `view_shares` on it are `not_found`, for administrators too.
+
 **Schemas** `[R14]` (stored in `schemas`, §1.2, as CBOR; seeded by the M2 migration at schema version 1):
 - `core.space`: relations `owner`, `manager`, `editor`, `commenter`, `viewer`. Subjects: `user` and `group` for all five; `link` only for `editor`, `commenter` and `viewer`. Each permission is the union of the relations the table above gives it (for example `edit = editor | manager | owner`). A space is a root, so it has no `parent->` term. Share-role mapping: Viewer → `viewer`, Commenter → `commenter`, Editor → `editor`, Manager → `manager`, Owner → `owner`. Personal spaces get one `owner` tuple for their user (§7.6.3); shared spaces get one for their creator.
-- `drive.folder`, `drive.file` (`core-preview`, `OQ-M2-3`): the same relations, subjects and mapping, and each permission also includes `parent->` the same permission when `inherit` is true.
+- `drive.folder`, `drive.file` (`core-preview`, `OQ-M2-3`): the same relations, subjects and mapping, and each permission also includes `parent->` the same permission when `inherit` is true. `drive.file` is no container and has no `create_child` (rev 24): creating or moving something into a file is `permission_denied` for everybody who sees it.
 - `core.tenant`: relations `admin` and `auditor` (subjects `user` and `group`), and `member`, which is computed, not stored: an active principal of the tenant with kind `member` in `proj_principals`. Permissions: `admin_read = admin | auditor`, `admin_write = admin`, `create_space = member`. No share-role mapping: the sharing API refuses `core.tenant` with `not_found`, and its tuples are written only by the admin roles endpoints (§8.6), first-admin setup (§7.6.2) and `cs admin tenant grant-admin`. Not trashable, never listed.
 - Row 6.8-1 covers more roles than M2 builds (cluster admin, application admin, support roles); it is split into 6.8-1, the M2 part (tenant admin, auditor), and 6.8-4, the rest (`[R22]`).
 
@@ -630,11 +739,14 @@ The endpoints use these permission names. Each type's schema maps the standard r
 
 ### 8.9 The `av` claim (5.5-2)
 
-M1 reserved `av`. M2 defines it as the authorization epoch pair `(global, tenant)` at issuance (§2.6). An access token whose `av` is below the current epochs is refused with `unauthenticated`, so the client refreshes once (D.2) and receives a token at the new epochs. `av` carries only the epochs; per-group membership versions do not fit a bounded token and are enforced through the feed instead (`OQ-M2-19`, decided 2026-12-16). A small M1 revision aligns M1's wording (§15.4).
+M1 reserved `av`. M2 defines it as the authorization epoch pair `(global, tenant)` at issuance (§2.6). An access token whose `av` is below the current epochs is refused with `unauthenticated`, so the client refreshes once (D.2) and receives a token at the new epochs. `av` carries only the epochs; per-group membership versions do not fit a bounded token and are enforced through the feed instead (`OQ-M2-19`, decided 2026-12-16). On the wire it is `"av": [global, tenant]`, the epochs that were in force at the least. When they cannot be read, the token carries `[1, 1]`, the lowest there are, so that sign-in does not depend on the authz domain; if they are higher, the token is refused as soon as this is known, and refreshed. A process without an authz domain, such as an M1 deployment, issues tokens without `av`. The check uses the newest epochs the process knows, without waiting (rev 20). A small M1 revision aligns M1's wording (§15.4).
 
 ### 8.10 Metrics and rate limits
 
 - Authorization metrics (25.2-4): check latency, cache hit ratio, read-throughs to the authz database, revocation lag per consumer (delivery, application, denial separately), token and context rejections by reason, projection lag per source partition, heartbeat age, fence aborts and head waits on the write path.
+- Their names (rev 20): `cs_authz_check_seconds`, `cs_authz_decision_cache_total{result}`, `cs_authz_read_throughs_total`, `cs_authz_revocation_lag_seconds{stage}`, `cs_access_token_refusals_total{reason}`, `cs_authz_context_rejections_total{reason}`, `cs_authz_projection_lag_seconds{domain}`, `cs_authz_heartbeat_age_seconds`, `cs_authz_stale_write_decisions_total`, `cs_authz_head_wait_seconds` and `cs_authz_write_decision_seconds`. Projection lag is labelled by source domain, because one label per tenant partition has no bound. The stages of the revocation lag are `delivered` and `applied`, counted from the time in the source event's ID, so clock differences between hosts are part of it. A server cannot see when a revoked caller is first denied; the gate measures that from outside (§13).
+- `cs_access_token_refusals_total` counts by `reason`: `invalid` (form, signature or claims), `expired`, `epoch`, `session` (ended, or refreshed since) and `binding` (scheme or DPoP proof) (rev 29). An unreachable database or KMS is no refusal of a token.
+- **Violations** (I.3-2, rev 29): revocations have no error budget, so each record that a consumer applies later than S after its source event adds one to `cs_authz_revocation_violations_total` and is logged as an error with tenant and event. The counter exists with the value 0 from the start of the consumer, so that an alert on its increase sees the first violation too (rev 31). Any increase is an incident, also when the process refused its requests meanwhile (`cs_authz_consumer_stale`).
 - Rate limits (A.3-3) use the M1 limiter: per caller and per tenant on writes and listings, and per source on `POST /link-shares/open` so link tokens cannot be guessed at speed. Limit values are provisional (§11, `N8`) (`OQ-M2-16`).
 - Quotas (A.3-3) have nothing to count until objects exist (M3).
 
@@ -743,6 +855,8 @@ These rows stay open after M2, or close only partly. The gate report records eac
 
 The freeze commit split these rows in the matrix, as the matrix convention asks (`[R22]`): each keeps its M2 portion and the rest gets new rows. H.2-1 … 4 and H.2-10 → H.2-11 … 15 (M8); L.5-1 → L.5-6 (M3), L.5-7 (M5), L.5-8 (M6), L.5-9 (M7); L.5-2 → L.5-10 (M3), L.5-11 (M6), L.5-12 (M7); A.3-4 → A.3-11 (M5); 6.4-10 (tickets have no M2 portion, so the row moves to M3) → 6.4-17 (M6); 6.1-7 → 6.1-8 (M3), 6.1-9 (M5), 6.1-10 (M6), 6.1-11 (M7); I.2-6 → I.2-12 (M6); L.6-4 → L.6-18 (M3), L.6-19 (M6, realtime frames), L.6-20 (M8); 2.2-2 stays M8 and gets the M2 row 2.2-3; 6.6-18 → 6.6-19 (M8); 26-6 → 26-7 (M8), 26-8 (M9).
 
+The M2 gate split more rows, in the same way: each keeps its M2 portion and the rest gets new rows. 14.1-1 → 14.1-3 (M4), 14.1-4 (M5), 14.1-5 (M7), 14.1-6 (M8); 14.1-2 → 14.1-7 (M5); 14.3-2 → 14.3-4 (M3), 14.3-5 (M4), 14.3-6 (M5); 3.4-1 → 3.4-6 (M6); 3.5-1 → 3.5-5 (M8); 4.1-1 → 4.1-6 (M5); 4.1-3 → 4.1-7 (M3); 4.1-5 → 4.1-8 (M5); 4.3-1 → 4.3-10 (M5); 4.6-1 → 4.6-2 (M3); 5.7-1 → 5.7-3 (M6); 6.1-4 → 6.1-12 (M5); 6.2-1 → 6.2-5 (M5); 6.3-2 → 6.3-4 (M7); 6.5-1 → 6.5-8 (M5); 6.5-4 → 6.5-9 (M4); 6.6-2 → 6.6-20 (M5); 6.6-16 → 6.6-21 (M3); 6.8-2 → 6.8-5 (M5); 15.2-1 → 15.2-6 (M3), 15.2-7 (M5), 15.2-8 (M6), 15.2-9 (M7); 19.1-6 → 19.1-8 (M8, with archiving, 19.1-7); 19.3-3 → 19.3-8 (M3); A.3-3 → A.3-12 (M3); E-7 → E-16 (M3); F.1-3 → F.1-9 (M3), F.1-10 (M5). Three rows keep only their M2 portion, because rows for the rest exist: WEB.14.1-1 (14.1-3 to 14.1-5 and 14.1-7), 4.4-1 (F.1-5) and 6.6-12 (6.6-9 to 6.6-11). WEB.M2-18 is deferred to a later milestone (§15).
+
 Single-server facts that do not change any requirement: the dev host runs R=1 under `--dev` (OQ-11), and `control` and `api` share a process there. Neither is assumed by the protocol. The single active writer (§2.3) is a throughput limit of M2, not a placement assumption: it can run on any control machine, and M8 may split it by partition group.
 
 ## 13. M2 gate additions
@@ -787,7 +901,7 @@ From the QA review, each must fail closed:
 20. A writer that has lost a takeover deletes an activity row late, after a new append to that partition: the row survives and the new event is applied (§2.1) `[R38]`.
 21. Start the M2 control role against an identity domain that already holds M1 events: every partition is found and applied, and no tenant stays stale (§2.1) `[R39]`.
 22. `check-config` refuses h + p > 500 ms, D_w ≥ S, and a configuration that breaks 3q + T_t + c + p < S (§2.3, §4.5) `[R37]` `[R40]` `[R41]`.
-23. A read with no consistency token is answered at the current projection; the same read with the token of a just-committed revoke is denied (§3.4) `[R42]`.
+23. A read with no consistency token is answered at the current projection or from a decision kept under §4.4; the same read with the token of a just-committed revoke is denied (§3.4) `[R42]`.
 24. Set `moves_out = deny` on a space, or `moves_in = deny` on another, while moves between them are in flight: no move commits after the change; a restore to a parent in the other space and a bulk-move item are refused the same way, and a move inside one space is not (§7.4, rev 13).
 25. Trash a personal space, as its owner and as a manager: `invalid_transition`, and the space stays in `GET /spaces` (§7.3, rev 13).
 26. Change a share on a trashed resource, then restore it with the version read before: `precondition_failed` (§7.3, rev 13).
@@ -930,6 +1044,95 @@ QA reviewed revs 16 and M0 rev 11 and the slice 3 code on PR #14: approved with 
 | S3-F8 unknown fields of events | New `event_version` (§2.2) |
 | S3-F9 L_p below the updater's own rhythm | L_p ≥ h + p + 3q (§2.5) |
 
+### 15.9 Decisions from building sharing and the HTTP API (2026-12-22, rev 20)
+
+Decided by the TL under the owner's instruction of 2026-12-19 (§15.6), not yet reviewed by QA: the rules in §5.3, §8.1, §8.5, §8.6, §8.9 and §8.10 that are marked rev 20.
+
+- **D14**: the first administrator comes from the saga `tenant.first_admin` (key `first-admin:<tenant>:<user>`), which `identity.setup_link.completed` starts for a link that grants it (`grants_admin`, rev 23). It creates the tenant resource if that is missing, then the tuple. `cs admin tenant grant-admin --tenant --user` writes the tuple directly for an active member.
+- **D15**: an `api` process with `[domains.authz]` also needs `[domains.operations]`, for the sagas it starts.
+- **D16**: the new indexes come in plain `expand` migrations without a separate backfill. No release has the M2 tables yet. Migration `0105` also indexes the M1 tables `users` and `groups`; no release has been finalized with them either, and creating those indexes on a filled table only takes time.
+- **Rulings on the frontend's questions** (rev 20):
+  - `TenantPolicy` in answers has `capabilities`, the caller's permissions on `core.tenant`, so that a client can show or hide the administration without probing.
+  - A write takes the `Cs-Consistency-Token` of its request like a read does (§3.2), although `m2.yaml` lists the parameter only for reads.
+  - `POST /link-shares/open` may carry a DPoP proof without an access token (§5.3); `m2.yaml` now says so.
+  - There is no lookup of users and groups by ID in M2: a client that finds no name in the directory shows a part of the ID. A bulk move's result has no consistency token; the client reads again after it.
+  - "Shared with me" is not in the spec and has no operation. It would need a listing by subject; it is a proposal for a later milestone, not a part of M2.
+- **D18**: the payload of a listing cursor is encrypted (§6).
+- **D17**: `m2.yaml` gains `version` on `AdminUser` and `TenantPolicy`. Without it no client could send the `If-Match` that §8.6 requires.
+- **N10** (decided by the owner on 2026-12-23): the creator owns what they create, also through an editor link. The recommendation had been the owner of the parent folder. Rules in §5.3 (rev 27).
+
+### 15.10 QA review of slices 4 and 5 (2026-12-22, rev 20)
+
+QA reviewed M2 revs 18 to 20, M0 revs 13 and 14, M1 rev 19 and the code of slices 4 and 5 by reading: approved with changes.
+
+| Finding | Resolution |
+|---|---|
+| S45-F1 a cursor showed the name of a hidden entry | Encrypted payload (§6) |
+| S45-F2 a hidden resource answered faster than a missing one with Valkey | A missing resource is kept in the process cache too (§4.4) |
+| S45-F3 observations were lost during a long delay | Neighbours are merged so that a delay is never dated too late (§2.5) |
+| S45-F4 the trash could repeat entries | The position comes from the read that ordered the page (§6) |
+| S45-F5 contradicting epoch rules | Every repair bumps the tenant epoch; §2.6 and §2.7 agree |
+| S45-F6 `quota_exceeded` missing | Added to §8.4 and `m2.yaml` |
+| S45-F7 no specification of the first-admin saga | §7.6.3a |
+| S45-F8 tokens without `av` | `[1, 1]` instead (§8.9) |
+| S45-F9 batches without receipts differ from spec §18.4 | Erratum C19 (`N11`) |
+| S45-F10 keys and domains missing in M0 | M0 rev 15 |
+| S45-F11 missing negative tests | Slice 6 adds them (§13.1) |
+
+Notes: replaying a link token needs `share` again (§5.3); the password counter of a link is explained there. An entry whose projection is late is left out of a page (§4.3): App. C rule C8 wants that rather than an unchecked entry, and a reader who must see it sends the context of the write.
+
+- **N11** (approved by the owner on 2026-12-23): erratum C19 to spec §18.4 (spec v2.4.5). The batches before the finish step of a saga (§7.6.4, §7.6.5) have no receipts and, where nothing visible changes, no outbox event; a locked progress row makes a repeated batch harmless.
+
+### 15.11 QA review of slices 6 to 8 (2026-12-23, rev 23)
+
+QA reviewed the code of slices 6 to 8 by reading: changes needed. All findings are resolved.
+
+| Finding | Resolution |
+|---|---|
+| S68-F1 (blocker) every user set up in M1 would have become an administrator | `grants_admin` on links and events; only for a tenant without one, under its lock (§7.6.3a, M1 rev 20) |
+| S68-F2 a guest in a group of administrators got the administration | The ADS gives permissions on `core.tenant` only to members (§8.6) |
+| S68-F3 raising a guest's role and sharing with a guest's group needed neither policy nor step-up | They do now (§5.3); `N12` closes the rest (rev 27) |
+| S68-F4 shares below a trashed folder could not end and held up others | They end anywhere, and a pass reads past failures (§2.7, §5.3) |
+| S68-F5 `PATCH /admin/policy` could refuse after its commit | The answer no longer depends on a decision |
+| S68-F6 a setup link outlived the disabling of its user | Revoked with it (§8.6) |
+| S68-F7 a repeated request showed a token without a check | Needs `admin_write` and step-up (§8.6) |
+| S68-F8 "Setup link" was offered for active users | Only for invited ones |
+| S68-F9 one failing slice stopped the projection reconciler | It is left out until the next pass (§2.7) |
+| S68-F10 users of one link shared keys and limits | Members count for themselves (§5.3) |
+| S68-F11 a link token could reach a log or a `Referer` | `/s/…` is cut in logs; the shell sends no referrer |
+
+The run of the QA suite on rev 23 found more:
+
+| Finding | Resolution |
+|---|---|
+| GATE-F1 a stale node still created resources | Checked for every request with a token (§2.5) |
+| GATE-F2 a takeover made consumers stale through rule (e), since L_p is shorter than a takeover may take | The age of the tick counts between heartbeats (§2.5); no policy changes |
+| GATE-F3 moving something into a file is `permission_denied`, not `type_not_accepted` | As intended; the contract now says that a file has no `create_child` (§8.7) |
+| GATE-N1 an idle tenant was served for another L_p although a revocation had been stuck for longer | Stale until the heads of its first sample are applied (§2.5) |
+| GATE-N3 requests that wait for a stuck tenant could take all database connections | One sample at a time and one deadline per tenant (§2.5) |
+| GATE-N4 (blocker) both `0103` migrations were never applied, so the projection reconciler could not run | Registered; a lint finds a migration file that no list names (`cs-db/tests/lint.rs`) |
+| GATE-N2 the expiry pass skipped rows it had not read | The position is kept per bucket (§2.7) |
+| Q2 a guest who makes a link on a hidden resource gets `permission_denied`, not `not_found` | Confirmed: the answer is the same for a missing resource (§5.3) |
+
+- **N12** (decided by the owner on 2026-12-23): a guest joins no group while `external_sharing = deny` (§8.6, rev 27).
+
+QA's reading of rev 27 found (all resolved in rev 28):
+
+| Finding | Resolution |
+|---|---|
+| R27-1 after the member's session ended, a link token was still answered where no decision is taken | The session is checked with the token (§5.2) |
+| R27-2 a key used directly and through a link was one request, so a repeat could show what the link does not reach | The link is part of the digest (§5.3) |
+| R27-3 an `anyone` link did not open for a member whose account was not projected yet | The opening waits for it (§5.3) |
+| R27-4 the answer to creating a file listed `create_child` | The permissions come from the schema of the type (§8.1) |
+| R27-5 the time between reading the policy and adding a guest to a group had no bound | Read within D_w (§8.6) |
+| R28-1 a creation answered without permissions, when they could not be read, left no trace | Logged; the empty list is stated (§8.1) |
+| R27-6 repeating the request for a member could bring back a guest who was removed at that moment | Under `deny` nothing is added (§8.6) |
+
+- **N13** (decided by the owner, 2026-12-27; found by QA for the gate, G-2): spec §6.1 allows another resource's relation as the subject of a tuple (`folder#viewer`). M2 has only users, groups (`group#member`) and links as subjects. No type of M2 declares such a relation and no operation could create one. The spec stays as it is, and these subjects move to M5 (row 6.1-13), where applications bring their own types.
+- **N8, in part** (decided by the owner, 2026-12-27): the values of §11 that no measurement can confirm are kept and confirmed: the rate limits for writes, listings, opening links and link passwords, the lifetimes of cursors, contexts and link access tokens, the rotation of the cursor key, the retention of revocation records and of the trash, and `allow` as the default for external and link sharing. The others stay provisional until §13 is measured.
+
+Rulings of the TL for the gate (rev 29): the bound of §13.1 no. 6 is a write p99 of the other tenant of at most five times its p99 alone. `resources.resource.updated` has no source in M2, since every change has a more specific event; it comes with M3. The retention floor (19.1-6) comes with archiving; until then nothing is removed.
+
 ## 16. QA findings not yet resolved
 
 All blocking and must-fix findings (M2-R1 … R8, R29 … R31, R37 … R42) are addressed above, and so are the findings the re-review listed for rev 5 and the rest of the rev 5 check (R43 … R46). The freeze commit (rev 7) did the freeze items; what is left is at the gate or a TL review item:
@@ -1002,3 +1205,19 @@ Review items for the TL and QA:
 - 2026-12-20: **frozen rev 15**, from the QA review of revs 13 and 14 (S2-F1 … S2-F9, §16). A repeated creation returns the stored original answer, and retryable errors no longer fail a saga step (§7.6; M0 rev 10); D5 covers only the trash operation, and the removal sagas own the way to `purged` (§7.3); error order for creations and spaces (§7.5); bulk move skips every lasting error (§7.6.4); both bucketing triggers are reported apart and repeated while they hold (§6, §1.1); the creation deadline and the journal rule for resources in `creating` are written down (§7.6); tests 30–33 (§13.1). The owner approved D4 and D5 the same day; D5 is erratum C18 (spec v2.4.4).
 - 2026-12-20: **frozen rev 16**, D10–D13 (§15.7), from building the projection, the feed and the control role. New tables `proj_group_members`, `proj_groups` and `proj_revoked_sessions` (§1.2); turns, stops and provisioning triggers of the updater (§2.1); record kinds and signing (§2.2); one cluster per authz domain (§2.3); the role's configuration (§2.8). M0 rev 11 carries the configuration keys and the shared local key store. Not yet reviewed by QA.
 - 2026-12-22: **frozen rev 17**, from the QA review of rev 16 and slice 3 (S3-F1 … S3-F9, §15.8). New `check-config` inequality L_p ≥ h + p + 3q (§2.5); the policy ranges the owner approved do not change.
+- 2026-12-22: **frozen rev 18** (TL), from building the check and the write fence: the check reads the whole ancestor chain, and an incomplete chain is `projection_behind` (§4.2). The fence compares the whole chain, a new space is fenced by the tenant resource, the heads for the second decision are read after the abort, D_w includes the wait, and saga steps decide for themselves (§4.5). The consumer's rules for a tenant that catches up, for old samples and for the retention floor are exact now (§2.5), and so are the rules for issuing contexts and handles (§3.2, §3.3). Not yet reviewed by QA.
+- 2026-12-22: **frozen rev 19** (TL), from building the listings, cursors and the two batched sagas: the shared cache of permission data (§4.4); one statement per page step, the content of the cursor's context, and the overlap of key versions (§6); batches run before the finish step, continue from a locked progress row, and a bulk move decides every item for itself (§7.6.4, §7.6.5). M0 rev 14 carries the saga framework's part. Not yet reviewed by QA.
+- 2026-12-22: **frozen rev 20** (TL), from building sharing, link shares, the directory, the admin API and the rest of the HTTP surface: §5.3, the rules marked rev 20 in §8, and D14–D17 (§15.9). `openapi/m2.yaml` gains `version` on `AdminUser` and `TenantPolicy`; the pending list is deleted. Open question N10. It also resolves the QA review of revs 18 and 19 and of slices 4 and 5 (§15.10).
+- 2026-12-22: **frozen rev 21** (TL), from building the reconcilers: how a pass walks, when a difference counts, what a repair writes, the sweeps, and the tables of the reconcilers' user (§2.7). Migrations `0103_reconcilers` (authz) and `0103_expiry_indexes` (resources). Not yet reviewed by QA.
+- 2026-12-23: **frozen rev 22** (TL), from the QA suite and the traceability check: `PATCH /admin/users/{id}` returns the consistency context, as §8.1 asks of every write that changes authorization; a `projection_behind` problem names the context to wait for (D.1-11). Not yet reviewed by QA.
+- 2026-12-23: **frozen rev 23** (TL), from the QA review of slices 6 to 8 (S68-F1 … S68-F11, §15.11). New column `setup_links.grants_admin` in identity `0105` and field of `identity.setup_link.completed`. `openapi/m2.yaml`: step-up of `createShare` and `updateShare`. Open question N12.
+- 2026-12-23: **frozen rev 24** (TL), from the first run of the QA suite (GATE-F1 … GATE-F3, §15.11): what a protected request is and how the age of `updater_tick` counts (§2.5); `drive.file` has no `create_child` (§8.7).
+- 2026-12-23: **frozen rev 25** (TL), from QA's check of rev 24 (GATE-N1, GATE-N2, §15.11): the first sample of a tenant proves nothing until its heads are applied (§2.5).
+- 2026-12-23: **frozen rev 26** (TL), from QA's check of rev 25 (GATE-N3, §15.11): requests of an unproven tenant wait together (§2.5).
+- 2026-12-23: **frozen rev 27** (TL), owner decisions N10 to N12: the creator owns what is created, also through an editor link; an `anyone` link names the member who opens it, and without one nothing can be created (§5.3); erratum C19 for the batches of a saga step; no guest joins a group while external sharing is forbidden (§8.6). Not yet reviewed by QA.
+- 2026-12-23: **frozen rev 28** (TL), from QA's reading of rev 27 (R27-1 to R27-6, §15.11): the token of a link ends with its session everywhere (§5.2); a key belongs to the link it was used through (§5.3); the policy for guests in groups is read within D_w (§8.6).
+- 2026-12-24: **frozen rev 29** (TL), from QA's draft of the gate: reasons for refused tokens and a signal for each revocation applied too late (§8.10), rulings for the gate (§15.11), open question N13.
+- 2026-12-24: **frozen rev 30** (TL): the rows that M2 closes only in part are split (§12, proposal of QA for the gate); archiving of the journal is M8 (§1.4). No change of behaviour.
+- 2026-12-24: **frozen rev 31** (TL, QA findings G-10 and G-11): moving a space with a wrong version is `precondition_failed` (§7.5, no change of behaviour); the counter of late revocations starts at 0 (§8.10).
+- 2026-12-27: **frozen rev 32** (TL), decisions of the owner before the gate: N13 (`folder#viewer` subjects move to M5) and the values of §11 that cannot be measured (N8, §15.11). No change of code.
+- 2026-12-27: **frozen rev 33** (TL), from the QA review of the HTTP API: a link does not show who else has access (§5.2, §8.5, §8.7); order of the checks of a new share and its repeat, one count for each request (§5.3); `core.tenant` in the sharing API (§8.7); wording on reads without a context (§3.4, §13.1 no. 23).

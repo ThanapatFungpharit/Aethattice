@@ -65,10 +65,15 @@ fn pending_operations() -> BTreeSet<drift::OperationKey> {
     }
 }
 
+fn route_table() -> Vec<openapi::Route<cs_api::ApiState>> {
+    let mut routes = cs_identity::http::route_table();
+    routes.extend(cs_resources_http::route_table());
+    routes
+}
+
 /// The document `cs serve` serves.
 fn generated_document() -> Value {
-    let identity_routes = cs_identity::http::route_table();
-    openapi::api_document(identity_routes.iter().map(openapi::Route::operation))
+    openapi::api_document(route_table().iter().map(openapi::Route::operation))
 }
 
 #[test]
@@ -87,16 +92,14 @@ fn generated_document_matches_the_frozen_document() {
 
 #[test]
 fn route_table_is_consistent_and_builds_a_router() {
-    let identity_routes = cs_identity::http::route_table();
-    let operations: Vec<&openapi::Operation> = identity_routes
-        .iter()
-        .map(openapi::Route::operation)
-        .collect();
+    let routes = route_table();
+    let operations: Vec<&openapi::Operation> =
+        routes.iter().map(openapi::Route::operation).collect();
     let openapi_operation = openapi::openapi_operation();
     let problems = openapi::table_problems(operations.iter().copied().chain([&openapi_operation]));
     assert!(problems.is_empty(), "{problems:#?}");
     // Building the router panics on overlapping routes.
-    let _router = openapi::router(identity_routes);
+    let _router = openapi::router(routes);
 }
 
 #[test]

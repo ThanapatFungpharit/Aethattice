@@ -18,12 +18,14 @@ use cs_common::error::{Error, ErrorCode};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 /// Window length (rev 11: fixed 60 s windows).
 pub const WINDOW_SECS: i64 = 60;
 const VALKEY_TIMEOUT: Duration = Duration::from_millis(250);
+/// After a failed try to connect, attempts are counted locally for this long before the next one.
+const CONNECT_PAUSE: Duration = Duration::from_secs(1);
 /// Local buckets kept at most (older windows are dropped first).
 const LOCAL_MAX_KEYS: usize = 100_000;
 
@@ -92,6 +94,13 @@ pub enum Backend {
     Local,
 }
 
+/// Where and in which window an attempt was counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counted {
+    pub by: Backend,
+    window: i64,
+}
+
 /// One counter to bump: dimension, endpoint class and the identifying parts.
 #[derive(Debug, Clone)]
 pub struct Key {
@@ -131,39 +140,51 @@ impl Key {
 
 struct Valkey {
     client: redis::Client,
-    manager: Mutex<Option<redis::aio::ConnectionManager>>,
+    link: Mutex<Link>,
+}
+
+/// The connection of a node to Valkey. Once made, the manager renews it by itself.
+enum Link {
+    Made(redis::aio::ConnectionManager),
+    /// Not before this moment, if a try has failed.
+    Missing(Option<Instant>),
 }
 
 impl Valkey {
     async fn conn(&self) -> Option<redis::aio::ConnectionManager> {
-        let mut m = self.manager.lock().await;
-        if let Some(c) = m.as_ref() {
-            return Some(c.clone());
+        // Whoever waits here waits for one try to connect. If it fails, the others do not try again
+        // one after another, but count locally at once.
+        let mut link = self.link.lock().await;
+        match &*link {
+            Link::Made(connection) => return Some(connection.clone()),
+            Link::Missing(Some(next)) if Instant::now() < *next => return None,
+            Link::Missing(_) => {}
         }
         let cfg = redis::aio::ConnectionManagerConfig::new()
             .set_connection_timeout(Some(VALKEY_TIMEOUT))
             .set_response_timeout(Some(VALKEY_TIMEOUT))
             .set_number_of_retries(0);
-        let c = tokio::time::timeout(
+        let made = tokio::time::timeout(
             VALKEY_TIMEOUT,
             redis::aio::ConnectionManager::new_with_config(self.client.clone(), cfg),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        *m = Some(c.clone());
-        Some(c)
+        );
+        if let Ok(Ok(connection)) = made.await {
+            *link = Link::Made(connection.clone());
+            return Some(connection);
+        }
+        *link = Link::Missing(Some(Instant::now() + CONNECT_PAUSE));
+        None
     }
 
     /// `INCR` the window counters and set their expiry; `None` when Valkey is unavailable.
-    async fn incr(&self, keys: &[String]) -> Option<Vec<i64>> {
+    async fn incr(&self, keys: &[String], window_secs: i64) -> Option<Vec<i64>> {
         let mut c = self.conn().await?;
         let mut pipe = redis::pipe();
         for k in keys {
             pipe.cmd("INCR").arg(k);
             pipe.cmd("EXPIRE")
                 .arg(k)
-                .arg(2 * WINDOW_SECS)
+                .arg(2 * window_secs)
                 .arg("NX")
                 .ignore();
         }
@@ -171,6 +192,26 @@ impl Valkey {
             .await
             .ok()?;
         r.ok()
+    }
+
+    /// A failure leaves the attempts counted.
+    async fn decr(&self, keys: &[String], window_secs: i64) {
+        let Some(mut connection) = self.conn().await else {
+            return;
+        };
+        let mut pipe = redis::pipe();
+        for key in keys {
+            pipe.cmd("DECR").arg(key).ignore();
+            pipe.cmd("EXPIRE")
+                .arg(key)
+                .arg(2 * window_secs)
+                .arg("NX")
+                .ignore();
+        }
+        let sent = pipe.query_async::<()>(&mut connection);
+        if !matches!(tokio::time::timeout(VALKEY_TIMEOUT, sent).await, Ok(Ok(()))) {
+            tracing::debug!("an attempt could not be taken back");
+        }
     }
 }
 
@@ -182,6 +223,7 @@ pub type UnixMsClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// The limiter (one per node).
 pub struct RateLimiter {
     limits: RateLimits,
+    window_secs: i64,
     valkey: Option<Valkey>,
     local: StdMutex<HashMap<String, i64>>,
     clock_unix_ms: UnixMsClock,
@@ -209,12 +251,13 @@ impl RateLimiter {
         let valkey = match valkey_url {
             Some(u) => Some(Valkey {
                 client: redis::Client::open(u).map_err(Error::internal)?,
-                manager: Mutex::new(None),
+                link: Mutex::new(Link::Missing(None)),
             }),
             None => None,
         };
         Ok(Self {
             limits,
+            window_secs: WINDOW_SECS,
             valkey,
             local: StdMutex::new(HashMap::new()),
             clock_unix_ms: Arc::new(unix_ms),
@@ -225,6 +268,7 @@ impl RateLimiter {
     pub fn local_only(limits: RateLimits) -> Self {
         Self {
             limits,
+            window_secs: WINDOW_SECS,
             valkey: None,
             local: StdMutex::new(HashMap::new()),
             clock_unix_ms: Arc::new(unix_ms),
@@ -240,6 +284,32 @@ impl RateLimiter {
         self
     }
 
+    /// Count over windows of another length (default: [`WINDOW_SECS`]).
+    pub fn with_window(mut self, window_secs: i64) -> Self {
+        self.window_secs = window_secs.max(1);
+        self
+    }
+
+    /// Take back one attempt that [`Self::check`] counted, for limits on failures only. Counting
+    /// first keeps attempts made at the same time within the limit.
+    pub async fn forgive(&self, keys: &[Key], counted: Counted) {
+        let keys = keys.iter().map(|key| key.redis_key(counted.window));
+        match (counted.by, &self.valkey) {
+            (Backend::Valkey, Some(valkey)) => {
+                valkey
+                    .decr(&keys.collect::<Vec<_>>(), self.window_secs)
+                    .await;
+            }
+            _ => {
+                if let Ok(mut local) = self.local.lock() {
+                    for key in keys {
+                        local.entry(key).and_modify(|count| *count -= 1);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn limits(&self) -> RateLimits {
         self.limits
     }
@@ -247,18 +317,19 @@ impl RateLimiter {
     /// Count one attempt against every key; `rate_limited` when any limit is exceeded.
     /// Every key is counted even when an earlier one is over its limit, so the response does
     /// not depend on which dimension tripped first.
-    pub async fn check(&self, keys: &[Key]) -> AuthResult<Backend> {
+    pub async fn check(&self, keys: &[Key]) -> AuthResult<Counted> {
         self.check_at(keys, (self.clock_unix_ms)()).await
     }
 
-    async fn check_at(&self, keys: &[Key], now_ms: i64) -> AuthResult<Backend> {
-        let window = now_ms.div_euclid(WINDOW_SECS * 1000);
-        let retry = u64::try_from((window + 1) * WINDOW_SECS * 1000 - now_ms)
+    async fn check_at(&self, keys: &[Key], now_ms: i64) -> AuthResult<Counted> {
+        let millis = self.window_secs * 1000;
+        let window = now_ms.div_euclid(millis);
+        let retry = u64::try_from((window + 1) * millis - now_ms)
             .unwrap_or(1000)
             .max(1);
         let rkeys: Vec<String> = keys.iter().map(|k| k.redis_key(window)).collect();
         if let Some(v) = &self.valkey
-            && let Some(counts) = v.incr(&rkeys).await
+            && let Some(counts) = v.incr(&rkeys, self.window_secs).await
             && counts.len() == keys.len()
         {
             let over = keys
@@ -268,7 +339,10 @@ impl RateLimiter {
             return if over {
                 Err(rate_limited(retry))
             } else {
-                Ok(Backend::Valkey)
+                Ok(Counted {
+                    by: Backend::Valkey,
+                    window,
+                })
             };
         }
         // Fallback: local buckets at limit/N (contract §5).
@@ -295,7 +369,10 @@ impl RateLimiter {
         if over {
             Err(rate_limited(retry))
         } else {
-            Ok(Backend::Local)
+            Ok(Counted {
+                by: Backend::Local,
+                window,
+            })
         }
     }
 }
@@ -333,7 +410,8 @@ mod tests {
         let r = RateLimiter::local_only(lim(1000, 9, 1000, 3));
         let t0 = 1_000_000 * 60_000;
         for _ in 0..3 {
-            assert_eq!(r.check_at(&keys("a"), t0).await.unwrap(), Backend::Local);
+            let counted = r.check_at(&keys("a"), t0).await.unwrap();
+            assert_eq!(counted.by, Backend::Local);
         }
         let e = r.check_at(&keys("a"), t0 + 10_000).await.unwrap_err();
         assert_eq!(*e.code(), Code::Core(ErrorCode::RateLimited));
@@ -341,6 +419,35 @@ mod tests {
         // Other accounts are unaffected; the next window starts fresh.
         assert!(r.check_at(&keys("b"), t0).await.is_ok());
         assert!(r.check_at(&keys("a"), t0 + 60_000).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_attempt_is_taken_back_from_the_window_that_counted_it() {
+        let r = RateLimiter::local_only(lim(1000, 2, 1000, 1));
+        let (t0, k) = (1_000_000 * 60_000, keys("a"));
+        let early = r.check_at(&k, t0).await.unwrap();
+        for _ in 0..2 {
+            r.check_at(&k, t0 + 60_000).await.unwrap();
+        }
+        r.forgive(&k, early).await;
+        assert!(r.check_at(&k, t0 + 60_000).await.is_err());
+    }
+
+    /// Something listens and takes the connections, but never answers.
+    #[tokio::test]
+    async fn callers_share_one_try_to_reach_a_silent_valkey() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", silent.local_addr().unwrap());
+        let r = RateLimiter::new(lim(1000, 1000, 1000, 1), Some(&url)).unwrap();
+        let k = keys("a");
+        let began = Instant::now();
+        let all = futures::future::join_all((0..20).map(|_| r.check(&k))).await;
+        assert!(all.into_iter().all(|one| one.unwrap().by == Backend::Local));
+        assert!(
+            began.elapsed() < 4 * VALKEY_TIMEOUT,
+            "{:?}",
+            began.elapsed()
+        );
     }
 
     #[tokio::test]

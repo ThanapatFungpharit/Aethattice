@@ -1,4 +1,4 @@
-# M1 Contracts: Identity (FROZEN rev 18)
+# M1 Contracts: Identity (FROZEN rev 22)
 
 - Status: **frozen for M1**, revision 3 (owner approval 2026-11-24, after the M0 gate passed and QA reviewed rev 1). Changes require Team Leader approval and a changelog entry at the bottom of this file.
 - Spec: §5 (all), §3.5, §6.8, §15.4, §21.3, App. A, D, E, J.4. Errata: C8, C11, C13 (spec v2.4.3).
@@ -294,7 +294,7 @@ The refresh token is set as a cookie: `__Secure-cs_rt` (not `__Host-`: that pref
 ## 5. Rate limiting (§5.2, §18.5, §21.3)
 
 - Per account (tenant+login) and per source, for login, recovery and registration. `[R12]` Source is the IPv4 /32 or the IPv6 /64.
-- Counters live in Valkey. If Valkey is unavailable, nodes fall back to local buckets at limit/N, where N is the node count from config (cluster membership arrives in M8). `check-config` rejects N < 1. It never falls back to unlimited.
+- Counters live in Valkey. If Valkey is unavailable, nodes fall back to local buckets at limit/N, where N is the node count from config (cluster membership arrives in M8). `check-config` rejects N < 1. It never falls back to unlimited. Requests that come while a node connects to Valkey wait together for that one try (at most 250 ms); after a failed one the node counts locally for 1 s before it tries again (rev 21).
 - Exceeding a limit returns `rate_limited` (429) with Retry-After. Unknown accounts are rate limited identically.
 
 ## 6. Error mapping
@@ -327,7 +327,9 @@ Every M1 endpoint publishes its possible codes in the OpenAPI document (App. G.5
   - uses the refresh cookie;
   - serializes refreshes;
   - implements the "unauthenticated → refresh once → retry once" hook from M0, skipping the refresh for `step_up_required` (§2.3);
-  - serializes refreshes across tabs (§3 `[R1]`).
+  - serializes refreshes across tabs (§3 `[R1]`);
+  - (rev 22) goes on with the browser's session after a page load, because the access token does not survive one: it refreshes once if the browser holds a DPoP key for the session, and without a key it asks the server nothing;
+  - (rev 22) notes the `Idempotency-Key` of a refresh in `localStorage` before sending it and removes it when the answer is known. The next refresh, by whichever page or tab, repeats an unanswered one with its key, so that a reload in the middle of a refresh is a lost response (§3 `[R1]`) and not reuse. The key is no secret: it is of use only together with the refresh cookie and the DPoP key.
 
 ## 8. Policy ranges (owner-approved, erratum C13) `[R11]`
 
@@ -373,3 +375,7 @@ These ranges were not in the spec. The owner approved them on 2026-11-24 togethe
 - 2026-11-26 rev 16 addendum (TL, backend P4): a logout with the same `Idempotency-Key` replays its `204` after the session is revoked; no other route is exempt from the rev 14 order.
 - 2026-12-17 rev 17 (M2 freeze; owner decision `OQ-M2-19` 2026-12-16; `disable_user` and the setup-link event were M2 TL review items, M2 §8.6, §7.6.2): `av` is the authorization epoch pair only, not membership versions (§3); new identity function `disable_user`, writing `identity.user.disabled` (§1); new additive event `identity.setup_link.completed` (§1). Builds on M0 contract rev 7 and spec v2.4.3. The M1 HTTP surface is now in `docs/contracts/openapi/m2.yaml` together with M2's.
 - 2026-12-17 rev 18 (TL rulings on the first M2 slice PRs; owner decision D2 2026-12-17; M2 rev 10): `disable_user` also revokes every session and refresh family of the user and writes `identity.session.revoked` per session, in the same identity transaction (§1); refresh refuses a user or tenant that is not `active` with `unauthenticated` (§3); `identity.setup_link.completed` carries tenant, user and `purpose`, never the token hash, and M2 writes the `admin` tuple only for `purpose = first_admin` (§1). Builds on M0 rev 8.
+- 2026-12-22 rev 19 (TL, from building the M2 admin API; M2 rev 20 §8.6, §8.9): a setup link has a purpose. `first_admin` is the link of `cs admin setup-link` and makes its user the first administrator; `account` is the link an administrator issues over HTTP and gives no role. `identity.setup_link.completed` carries the purpose. Access tokens carry `av` as `[global, tenant]`, and a token with older epochs than the server knows is refused with `unauthenticated`. Links with the purpose `account` have their own table `account_links` (as `setup_links`, without `purpose`): the migration stays additive, and a process of the version before finds no such link instead of taking it for one that makes an administrator. A user has at most one active link in both tables together. Migration `0105_directory` adds the table and the indexes of the directory. Not yet reviewed by QA.
+- 2026-12-23 rev 20 (TL, from the QA review of M2, S68-F1; M2 rev 23): M1 gave every setup link the purpose `first_admin`, so the purpose alone does not say that its user becomes an administrator. `setup_links` gets `grants_admin` (default false), true only for links that `cs admin setup-link` issues from M2 on, and `identity.setup_link.completed` carries it; events without it grant nothing. Disabling a user also revokes their active setup links.
+- 2026-12-24 rev 21 (TL, QA findings G-8 and G-9 for the M2 gate): with a Valkey that accepts connections but does not answer, requests waited for one try to connect after another; now they share one (§5). A link password attempt that is taken back is taken from the window in which it was counted (M2 §5.2).
+- 2026-12-24 rev 22 (TL, from the browser test of M2): the SDK stays signed in after a reload and in a new tab, and a refresh cut off by a reload is repeated with its key (§7). No change of the server.

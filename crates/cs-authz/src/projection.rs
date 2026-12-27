@@ -79,7 +79,10 @@ pub async fn plan(
     event: &Event,
 ) -> Result<Plan, AuthzError> {
     match event {
-        Event::NoEffect | Event::TenantCreated => Ok(Plan::default()),
+        Event::NoEffect
+        | Event::TenantCreated
+        | Event::SetupCompleted(_)
+        | Event::BucketingCandidate { .. } => Ok(Plan::default()),
         Event::Resource(after) => plan_resource(tx, position, after).await,
         Event::UserCreated(created) => {
             let id = created.user_id.into_uuid();
@@ -138,18 +141,23 @@ pub async fn plan(
     }
 }
 
+/// The version of a type's schema that new projected rows get.
+pub(crate) async fn schema_version(
+    tx: &mut DomainTx,
+    type_name: &str,
+) -> Result<Option<i32>, DbError> {
+    let sql = "SELECT max(schema_version) FROM schemas WHERE type_name = $1";
+    let found = sqlx::query_scalar(sql).bind(type_name);
+    Ok(found.fetch_one(tx.conn()).await?)
+}
+
 async fn plan_resource(
     tx: &mut DomainTx,
     position: Position,
     after: &ResourceChange,
 ) -> Result<Plan, AuthzError> {
-    let schema_version: Option<i32> =
-        sqlx::query_scalar("SELECT max(schema_version) FROM schemas WHERE type_name = $1")
-            .bind(&after.type_name)
-            .fetch_one(tx.conn())
-            .await
-            .map_err(DbError::from)?;
-    let schema_version = schema_version
+    let schema_version = schema_version(tx, &after.type_name)
+        .await?
         .ok_or_else(|| inapplicable(format!("type {} has no schema", after.type_name)))?;
     let before: Option<(i64, i64, i64)> = sqlx::query_as(
         "SELECT source_version, generation, acl_version FROM proj_resources \
@@ -328,7 +336,7 @@ async fn plan_membership(
 /// Every group that contains `member`, directly or not. `without` leaves out the direct edge from
 /// that group. Source partitions interleave, so the edges may form a cycle for a moment; the walk
 /// visits a group once.
-async fn groups_above(
+pub(crate) async fn groups_above(
     tx: &mut DomainTx,
     tenant: Uuid,
     member: Uuid,
@@ -424,6 +432,51 @@ fn reachable_users(group: Uuid, edges: &Edges) -> BTreeSet<Uuid> {
 
 // ----- writes -----
 
+const ADD_TO_CLOSURE: &str = "INSERT INTO proj_group_closure (tenant_id, group_id, member_id) \
+     SELECT $1, $2, member FROM unnest($3::uuid[]) AS member \
+     ON CONFLICT (tenant_id, group_id, member_id) DO NOTHING";
+const REMOVE_FROM_CLOSURE: &str = "DELETE FROM proj_group_closure \
+     WHERE tenant_id = $1 AND group_id = $2 AND member_id = ANY($3)";
+
+/// Compare the stored closure of `groups` with what the direct members give; with `write`, store it
+/// and raise the generation of each group. True when all of them were right.
+pub(crate) async fn rebuild_closures(
+    tx: &mut DomainTx,
+    tenant: Uuid,
+    groups: &BTreeSet<Uuid>,
+    write: bool,
+) -> Result<bool, DbError> {
+    let edges = edges_below(tx, tenant, groups).await?;
+    let mut fits = true;
+    for group in groups {
+        let wanted = reachable_users(*group, &edges);
+        let stored = closure(tx, tenant, *group).await?;
+        fits &= wanted == stored;
+        if !write {
+            continue;
+        }
+        let gone: Vec<Uuid> = stored.difference(&wanted).copied().collect();
+        let new: Vec<Uuid> = wanted.difference(&stored).copied().collect();
+        for (statement, users) in [(REMOVE_FROM_CLOSURE, gone), (ADD_TO_CLOSURE, new)] {
+            sqlx::query(statement)
+                .bind(tenant)
+                .bind(group)
+                .bind(users)
+                .execute(tx.conn())
+                .await?;
+        }
+        sqlx::query(
+            "UPDATE proj_groups SET closure_generation = closure_generation + 1 \
+             WHERE tenant_id = $1 AND group_id = $2",
+        )
+        .bind(tenant)
+        .bind(group)
+        .execute(tx.conn())
+        .await?;
+    }
+    Ok(fits)
+}
+
 impl Plan {
     /// Write the rows. The caller has run the writer's fence and advances the applied position in the
     /// same transaction.
@@ -507,19 +560,7 @@ impl Plan {
                     .execute(tx.conn())
                     .await?;
                 }
-                for (groups, statement) in [
-                    (
-                        gained,
-                        "INSERT INTO proj_group_closure (tenant_id, group_id, member_id) \
-                         SELECT $1, $2, member FROM unnest($3::uuid[]) AS member \
-                         ON CONFLICT (tenant_id, group_id, member_id) DO NOTHING",
-                    ),
-                    (
-                        lost,
-                        "DELETE FROM proj_group_closure \
-                         WHERE tenant_id = $1 AND group_id = $2 AND member_id = ANY($3)",
-                    ),
-                ] {
+                for (groups, statement) in [(gained, ADD_TO_CLOSURE), (lost, REMOVE_FROM_CLOSURE)] {
                     for (group, users) in groups {
                         sqlx::query(statement)
                             .bind(tenant)
@@ -572,11 +613,25 @@ async fn write_resource(
             .await?;
         return Ok(());
     }
+    for tuple in &after.tuples_removed {
+        sqlx::query(
+            "DELETE FROM proj_tuples WHERE tenant_id = $1 AND resource_id = $2 AND relation = $3 \
+             AND subject_kind = $4 AND subject_id = $5 AND subject_relation = $6",
+        )
+        .bind(position.tenant)
+        .bind(after.resource_id)
+        .bind(&tuple.relation)
+        .bind(&tuple.subject_kind)
+        .bind(tuple.subject_id)
+        .bind(&tuple.subject_relation)
+        .execute(tx.conn())
+        .await?;
+    }
     for tuple in &after.tuples_added {
         sqlx::query(
             "INSERT INTO proj_tuples (tenant_id, resource_id, relation, subject_kind, subject_id, \
-             subject_relation, expires_at) VALUES ($1, $2, $3, $4, $5, $6, \
-             timestamptz 'epoch' + $7 * interval '1 microsecond') \
+             subject_relation, expires_at, on_space) VALUES ($1, $2, $3, $4, $5, $6, \
+             timestamptz 'epoch' + $7 * interval '1 microsecond', $8) \
              ON CONFLICT (tenant_id, resource_id, relation, subject_kind, subject_id, subject_relation) \
              DO UPDATE SET expires_at = EXCLUDED.expires_at",
         )
@@ -587,6 +642,7 @@ async fn write_resource(
         .bind(tuple.subject_id)
         .bind(&tuple.subject_relation)
         .bind(tuple.expires_at_us)
+        .bind(after.type_name == "core.space")
         .execute(tx.conn())
         .await?;
     }

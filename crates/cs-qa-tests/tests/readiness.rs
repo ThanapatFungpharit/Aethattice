@@ -192,7 +192,8 @@ async fn readyz_200_when_all_domains_reachable_and_migrated() {
     let state = tempfile::tempdir().unwrap();
     let port = free_port();
     let cfg = c::config_toml(port, &["api"], &|d| urls[d].clone(), state.path());
-    let s = Server::start(&cfg, port).await;
+    // An api process is ready only with the heartbeats of a control role (M2 contract §2.5).
+    let s = Server::start_dev(&cfg, port).await;
     let cl = http();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {

@@ -12,7 +12,7 @@ use cs_db::outbox::{NewEvent, Outbox};
 use cs_db::testing::TestDomains;
 use cs_db::{DbError, DomainPool, DomainTx};
 use cs_ops::saga::{
-    CrashHook, OpsError, ReconcileContext, ReconcileVerdict, Reconciler, SagaDefinition,
+    Advance, CrashHook, OpsError, ReconcileContext, ReconcileVerdict, Reconciler, SagaDefinition,
     SagaExecutor, SagaState, StartSaga, StepContext, StepDef, StepDone,
 };
 use futures::future::BoxFuture;
@@ -36,6 +36,9 @@ struct Input {
 struct TransferSaga {
     unavailable_pivots: AtomicU32,
     transient_post_failures: AtomicU32,
+    /// Batches before `finalize`, and how often each fails first.
+    batches: AtomicU32,
+    batch_failures: AtomicU32,
 }
 
 fn input(ctx: &StepContext) -> Input {
@@ -85,6 +88,24 @@ impl SagaDefinition for TransferSaga {
     }
     fn pivot(&self) -> &'static str {
         "commit"
+    }
+    fn advance<'c>(
+        &'c self,
+        ctx: &'c StepContext,
+        pool: &'c DomainPool,
+    ) -> BoxFuture<'c, Result<Advance, DbError>> {
+        Box::pin(async move {
+            assert_eq!((ctx.step, pool.domain()), ("finalize", &A));
+            let left = self.batches.load(Ordering::SeqCst);
+            if left == 0 {
+                return Ok(Advance::Ready);
+            }
+            if self.batch_failures.fetch_add(1, Ordering::SeqCst) % 3 < 2 {
+                return Err(DbError::app(ErrorCode::Unavailable));
+            }
+            self.batches.store(left - 1, Ordering::SeqCst);
+            Ok(Advance::More)
+        })
     }
     fn apply<'c>(
         &'c self,
@@ -277,6 +298,8 @@ fn saga() -> Arc<TransferSaga> {
     Arc::new(TransferSaga {
         unavailable_pivots: AtomicU32::new(0),
         transient_post_failures: AtomicU32::new(0),
+        batches: AtomicU32::new(0),
+        batch_failures: AtomicU32::new(0),
     })
 }
 
@@ -528,10 +551,8 @@ async fn post_pivot_permanent_failure_blocks_without_compensation() {
 async fn post_pivot_transient_failures_retry_forward_then_block() {
     let Some(env) = Env::new().await else { return };
     // two transient failures (< 3 allowed): completes on later reconciler passes
-    let def = Arc::new(TransferSaga {
-        unavailable_pivots: AtomicU32::new(0),
-        transient_post_failures: AtomicU32::new(2),
-    });
+    let def = saga();
+    def.transient_post_failures.store(2, Ordering::SeqCst);
     let exec = Arc::new(env.executor(def.clone(), None));
     let op = exec
         .start(start_req(&Input::default(), "transient"))
@@ -772,5 +793,34 @@ async fn transitions_outside_the_table_are_rejected() {
             .await
             .is_err()
     );
+    env.t.cleanup().await;
+}
+
+#[tokio::test]
+async fn batches_come_before_their_step_and_progress_forgives_failures() {
+    let Some(env) = Env::new().await else { return };
+    let def = saga();
+    def.batches.store(4, Ordering::SeqCst);
+    let exec = Arc::new(env.executor(def.clone(), None));
+    let long = start_req(&Input::default(), "batches");
+    let long = exec.start(long).await.unwrap();
+    let reconciler = Reconciler::new(exec.clone());
+    // Three failures in a row would block it. Each of the four batches fails twice.
+    for left in (0..4).rev() {
+        for _ in 0..2 {
+            assert_eq!(reconciler.run_once().await.unwrap().errors, 1);
+        }
+        let report = reconciler.run_once().await.unwrap();
+        assert_eq!(
+            (report.errors, report.unfinished, report.terminal),
+            (0, 1, 0)
+        );
+        assert_eq!(def.batches.load(Ordering::SeqCst), left);
+        let held = "SELECT count(*) FROM reservations WHERE state = 'held'";
+        assert_eq!(env.count(&A, held).await, 1);
+    }
+    assert_eq!(reconciler.run_once().await.unwrap().terminal, 1);
+    let record = exec.load(t(), long).await.unwrap();
+    assert_eq!(record.state, SagaState::Completed);
     env.t.cleanup().await;
 }

@@ -117,6 +117,17 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Give a problem that has the field error `code` the token of the state it depends on (App. D.1).
+/// The problem must not have been rendered yet.
+pub fn attach_consistency_token(response: &mut Response, code: &str, token: &str) {
+    let pending = response.extensions_mut().get_mut::<PendingProblem>();
+    if let Some(error) = pending.and_then(|pending| Arc::get_mut(&mut pending.0))
+        && error.field_errors().iter().any(|field| field.code == code)
+    {
+        error.set_consistency_token(token);
+    }
+}
+
 /// Render a problem response (also usable outside the middleware, e.g. by tests or adapters).
 pub fn problem_response(
     err: &CsError,
@@ -179,6 +190,15 @@ impl opentelemetry::propagation::Extractor for HeaderExtractor<'_> {
     }
 }
 
+/// A path without the token of a link share, which a proxy may send here by mistake.
+fn loggable(path: &str) -> &str {
+    if path.starts_with("/s/") {
+        "/s/…"
+    } else {
+        path
+    }
+}
+
 /// Outermost middleware: request ID, trace context, metrics, problem finalization.
 async fn request_middleware(
     State(state): State<ApiState>,
@@ -205,7 +225,7 @@ async fn request_middleware(
         "http_request",
         %request_id,
         %method,
-        path = %path,
+        path = %loggable(&path),
         trace_id = tracing::field::Empty,
         span_id = tracing::field::Empty,
     );

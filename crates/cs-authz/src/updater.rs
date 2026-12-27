@@ -3,10 +3,10 @@
 
 use crate::error::{AuthzError, WriterError};
 use crate::event::{self, Event};
-use crate::feed::{self, Sequencer, Source as RecordSource};
+use crate::feed::{self, Sequencer, Source as RecordSource, seconds_since};
 use crate::projection::{self, Plan, Position};
 use crate::writer::Writer;
-use cs_common::id::{TenantId, UserId};
+use cs_common::id::{ResourceId, TenantId, UserId};
 use cs_common::vector::DomainId;
 use cs_db::outbox::{Outbox, OutboxActivity, OutboxRecord};
 use cs_db::{DbError, DomainPool};
@@ -30,11 +30,15 @@ pub struct SourceDomain {
     pub pool: DomainPool,
 }
 
-/// What the control role creates when the identity domain announces a tenant or a user (§7.6).
+/// Work of the control role that an event asks for (§7.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provision {
     TenantResource(TenantId),
+    /// The user completed the setup link of a first administrator.
+    FirstAdmin(TenantId, UserId),
     PersonalSpace(TenantId, UserId),
+    /// The folder may need more buckets (§6).
+    MoreBuckets(TenantId, ResourceId),
 }
 
 /// Records the work durably and returns; doing it is the saga driver's part. Called at least once per
@@ -68,6 +72,7 @@ pub struct Updater {
     stopped: BTreeMap<PartitionKey, String>,
     /// The partition that had the last turn; the next cycle starts after it.
     last_turn: Option<PartitionKey>,
+    gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for Updater {
@@ -101,7 +106,14 @@ impl Updater {
             },
             stopped: BTreeMap::new(),
             last_turn: None,
+            gate: Arc::default(),
         }
+    }
+
+    /// Held while a change of the projection is planned and written. Whoever else changes it, which
+    /// is the reconciler, has to hold it as well.
+    pub fn gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.gate.clone()
     }
 
     /// Partitions that are stopped, with the reason.
@@ -121,15 +133,15 @@ impl Updater {
     pub async fn cycle(&mut self, budget: Duration) -> Result<Cycle, WriterError> {
         let mut partitions = BTreeMap::new();
         let mut polled = true;
-        for index in 0..self.sources.len() {
-            match OutboxActivity::poll_all_shards(&self.sources[index].pool).await {
+        for (index, source) in self.sources.iter().enumerate() {
+            match OutboxActivity::poll_all_shards(&source.pool).await {
                 Ok(rows) => partitions.extend(rows.into_iter().map(|row| {
                     let key = (index, row.tenant_id, row.partition);
                     (key, row.last_sequence)
                 })),
                 Err(error) => {
                     polled = false;
-                    tracing::warn!(domain = %self.sources[index].domain, %error, "cannot poll source domain");
+                    tracing::warn!(domain = %source.domain, %error, "cannot poll source domain");
                 }
             }
         }
@@ -207,6 +219,13 @@ impl Updater {
             self.apply(source, record).await?;
             applied = record.sequence;
             cycle.applied += 1;
+            if let Some(seconds) = seconds_since(record.event_id) {
+                metrics::histogram!(
+                    "cs_authz_projection_lag_seconds",
+                    "domain" => source.domain.to_string()
+                )
+                .record(seconds);
+            }
             if Instant::now() >= end && applied < last_sequence {
                 cycle.more = true;
                 return Ok(());
@@ -268,6 +287,8 @@ impl Updater {
             partition: record.partition,
             sequence: record.sequence,
         };
+        let gate = self.gate.clone();
+        let _gate = gate.lock().await;
         let plan = self.plan(position, event.clone()).await?;
         let records = if plan.revocations.is_empty() {
             Vec::new()
@@ -331,6 +352,14 @@ impl Updater {
             Event::TenantCreated => Provision::TenantResource(event::tenant_of(record)?),
             Event::UserCreated(user) if user.kind == "member" => {
                 Provision::PersonalSpace(event::tenant_of(record)?, user.user_id)
+            }
+            Event::SetupCompleted(setup) if setup.grants_admin => {
+                Provision::FirstAdmin(event::tenant_of(record)?, setup.user_id)
+            }
+            Event::BucketingCandidate { folder } => {
+                let folder = ResourceId::from_uuid(*folder)
+                    .map_err(|error| AuthzError::Event(error.to_string()))?;
+                Provision::MoreBuckets(event::tenant_of(record)?, folder)
             }
             _ => return Ok(()),
         };

@@ -102,7 +102,7 @@ async fn measure(api: &dyn ExistenceApi, probe: &ProbeSpec, mode: Mode, seed: u6
 
 /// Method §6: every probe passes in hot mode, and P1 to P3 also in cold mode.
 #[tokio::test]
-#[ignore = "M2 endpoints not implemented yet: bind tests/m2/fixture.rs (docs/qa/M2-existence-timing.md §10)"]
+#[ignore = "timing measurement: needs an idle host and the release binary (docs/qa/M2-existence-timing.md §10)"]
 async fn existence_hiding_timing() {
     let api = fixture::bind()
         .await
@@ -133,6 +133,7 @@ async fn existence_hiding_timing() {
             failed.push(format!("{}: {:?}", report.probe, report.verdict));
         }
     }
+    api.finish().await;
     assert!(
         failed.is_empty(),
         "existence-hiding timing not shown for {} probe(s):\n{}",

@@ -8,11 +8,16 @@ import {
   errorCodeInfo,
   noAuthChannel,
   noCrossTabLock,
+  type AdminClient,
+  type AuthChannel,
+  type AuthChannelMessage,
+  type AuthResult,
   type Clock,
   type CoreErrorCode,
   type IdentityDeps,
   type OpaqueEngine,
   type RefreshLock,
+  type ResourcesClient,
 } from "@cs/sdk";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { CsAccountPage, CsRegisterPage, CsSignInPage, CsStepUpDialog } from "./auth-pages";
@@ -89,7 +94,7 @@ function setup(lock: RefreshLock = noCrossTabLock, overrides: Record<string, () 
   const session = new AuthSession({ transport: { refresh: () => Promise.reject(new Error("none")) }, lock, channel: noAuthChannel, clock });
   const identity: IdentityDeps = { client, engine, session };
   const authedClient = new ApiClient({ baseUrl: "https://shell.test", fetch: fetchFn, clock, auth: session });
-  return { paths, auths, identity, session, authedClient, client };
+  return { paths, auths, fetchFn, identity, session, authedClient, client };
 }
 
 async function mount(s: ReturnType<typeof setup>, hash: string): Promise<CsShellApp> {
@@ -160,7 +165,7 @@ describe("sign-in page", () => {
     await account.updateComplete;
     expect(q(account, "dd.login").textContent).toBe("alice");
     expect(account.shadowRoot?.textContent).toContain("s1");
-    expect(q(shell, 'a[href="#/account"]')).toBeTruthy();
+    expect(q(shell, 'a[href="/#/account"]')).toBeTruthy();
   });
 
   it("shows one inline message for wrong credentials and clears the password", async () => {
@@ -217,6 +222,33 @@ describe("registration page", () => {
       "/api/v2/me",
     ]);
     expect(location.hash).toBe("#/account");
+  });
+
+  it("offers the administration pages once the server has made the new user an administrator", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const s = setup();
+      let administrator = false;
+      const access = vi.fn(() => Promise.resolve({ read: administrator, write: administrator }));
+      const shell = await mount(s, `#/register/${GRANT}`);
+      shell.admin = { access } as unknown as AdminClient;
+      shell.resources = { listSpaces: () => Promise.resolve({ items: [] }) } as unknown as ResourcesClient;
+      const page = q<CsRegisterPage>(shell, "cs-register-page");
+      await page.updateComplete;
+      fill(page, { login: "alice", password: "right", confirm: "right" });
+      await page.submit();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(shell.adminAccess?.read).toBe(false);
+      administrator = true;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(shell.adminAccess?.read).toBe(true);
+      // It asks no more, and never for ever: a user who is no administrator causes a few requests once.
+      const asked = access.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(access).toHaveBeenCalledTimes(asked);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("checks that both passwords match before any request", async () => {
@@ -306,6 +338,87 @@ describe("account page", () => {
     await account.updateComplete;
     expect(s.session.state.authenticated).toBe(true);
     expect(q<HTMLElement & { problem?: { code: string } }>(account, "cs-error-banner").problem?.code).toBe("internal");
+  });
+});
+
+describe("after a page load, and a sign-in in another tab (M1 §7)", () => {
+  const jwt = (claims: object): string => `h.${base64urlEncode(new TextEncoder().encode(JSON.stringify(claims)))}.s`;
+  /** A browser whose refresh cookie is answered by `refresh`. Other tabs speak through `tab`. */
+  function reloaded(refresh: () => Promise<AuthResult>, overrides: Record<string, () => Response> = {}) {
+    const s = setup(noCrossTabLock, overrides);
+    let deliver: (m: AuthChannelMessage) => void = () => undefined;
+    const channel: AuthChannel = {
+      post: () => undefined,
+      subscribe: (h) => {
+        deliver = h;
+        return () => undefined;
+      },
+    };
+    const session = new AuthSession({ transport: { refresh }, lock: noCrossTabLock, channel, clock });
+    const { client, fetchFn } = s;
+    const authedClient = new ApiClient({ baseUrl: "https://shell.test", fetch: fetchFn, clock, auth: session });
+    return { ...s, session, authedClient, identity: { client, engine, session }, tab: (m: AuthChannelMessage) => { deliver(m); } };
+  }
+  const issued = (sid: string, access_token = `at-${sid}`): AuthResult => ({ state: "authenticated", access_token, expires_in: 600, session_id: sid });
+  const me = (login: string, sid: string) => (): Response =>
+    json({ user_id: "u-1", tenant_id: TENANT, login, display_name: null, state: "active", amr: ["pwd"], auth_time: 1_700_000_000, sid });
+
+  it("waits, and then shows the page the user was on, signed in", async () => {
+    let answer: (r: AuthResult) => void = () => undefined;
+    const s = reloaded(() => new Promise((r) => (answer = r)), { "/api/v2/me": me("alice", "s-1") });
+    const shell = await mount(s, "#/account");
+    const resumed = shell.resume();
+    await settle(shell);
+    // Neither the sign-in form nor its link flashes up.
+    expect(shell.shadowRoot!.querySelector("cs-sign-in-page")).toBeNull();
+    expect(shell.shadowRoot!.querySelector('a[href="/#/sign-in"]')).toBeNull();
+    expect(q(shell, "main cs-spinner")).toBeTruthy();
+    answer(issued("s-1"));
+    await resumed;
+    expect(location.hash).toBe("#/account");
+    expect(shell.user).toEqual({ tenant: TENANT, login: "alice" });
+    expect(q(shell, "cs-account-page")).toBeTruthy();
+  });
+
+  it("asks to sign in when there is no session to go on with", async () => {
+    const shell = await mount(reloaded(() => Promise.reject(new Error("offline"))), "#/account");
+    await shell.resume();
+    expect(shell.user).toBeUndefined();
+    expect(q(shell, "cs-sign-in-page")).toBeTruthy();
+    expect(q(shell, 'a[href="/#/sign-in"]')).toBeTruthy();
+  });
+
+  it("takes an enrolment-only session back to enrolment, also when /me does not answer it", async () => {
+    const s = reloaded(() => Promise.resolve(issued("s-1", jwt({ scp: "mfa_enrolment", tid: TENANT }))), { "/api/v2/me": () => problem(403, "permission_denied") });
+    const shell = await mount(s, "#/account");
+    await shell.resume();
+    expect(location.hash).toBe("#/enrol");
+    expect(shell.user).toEqual({ tenant: TENANT, login: "" });
+    expect(q(shell, "cs-enrolment-page")).toBeTruthy();
+  });
+
+  it("follows a sign-in, a sign-out and another user in another tab", async () => {
+    let who = me("alice", "s-1");
+    const s = reloaded(() => Promise.reject(new Error("none")), { "/api/v2/me": () => who() });
+    const shell = await mount(s, "#/sign-in");
+    const token = (sid: string): AuthChannelMessage => ({ type: "token", access_token: `at-${sid}`, expires_at: clock.now() + 600_000, session_id: sid });
+    s.tab(token("s-1"));
+    await settle(shell);
+    await settle(shell);
+    expect(shell.user?.login).toBe("alice");
+    // A refresh of the same session changes nothing.
+    const asked = s.paths.length;
+    s.tab(token("s-1"));
+    await settle(shell);
+    expect(s.paths).toHaveLength(asked);
+
+    s.tab({ type: "signed_out" });
+    expect(shell.user).toBeUndefined();
+    who = me("bob", "s-2");
+    s.tab(token("s-2"));
+    await settle(shell);
+    await settle(shell);
+    expect(shell.user?.login).toBe("bob");
   });
 });
 

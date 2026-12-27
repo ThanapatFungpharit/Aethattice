@@ -60,14 +60,18 @@ pub(crate) fn open<T: DeserializeOwned>(
     Ok(verified.payload)
 }
 
-/// The public halves of every version of both keys, each valid for its own context only.
+/// The public halves of every version of both keys, each valid for its own context only. A key that
+/// the writer has not created yet is left out.
 pub async fn feed_keys(kms: &dyn Kms) -> Result<StaticKeyResolver, AuthzError> {
     let mut keys = StaticKeyResolver::new();
     for (name, context) in [
         (REVOCATION_KEY, Context::RevocationRecord),
         (HEARTBEAT_KEY, Context::WatermarkHeartbeat),
     ] {
-        let current = signing_key(kms, name).await?;
+        let current = match kms.current(name).await {
+            Err(KmsError::UnknownKey(_)) => continue,
+            found => found?,
+        };
         for version in 1..=current.version() {
             let key = KeyId::new(name, version).map_err(artifact)?;
             let public = kms.public_key(&key).await?;

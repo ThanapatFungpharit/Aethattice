@@ -10,6 +10,9 @@ use cs_common::id::{ResourceId, TenantId};
 use cs_db::{DbError, DomainTx};
 use serde::{Deserialize, Serialize};
 
+/// Most buckets a folder can have (§6, §11).
+pub const MAX_BUCKETS: i32 = 64;
+
 /// When an insert reports its folder as a candidate for more buckets (§6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BucketingPolicy {
@@ -19,6 +22,8 @@ pub struct BucketingPolicy {
     /// One sub-row's share of the inserts in a rate window.
     inserts_per_sub_row: i64,
     window_secs: i64,
+    entries: i64,
+    inserts_per_window: i64,
 }
 
 impl BucketingPolicy {
@@ -40,7 +45,32 @@ impl BucketingPolicy {
             entries_per_sub_row: share(entries),
             inserts_per_sub_row: share(inserts_per_window),
             window_secs,
+            entries,
+            inserts_per_window,
         }
+    }
+
+    /// Whether the folder as a whole has reached a threshold (§6).
+    pub(crate) async fn is_reached(
+        &self,
+        tx: &mut DomainTx,
+        tenant: TenantId,
+        folder: ResourceId,
+    ) -> Result<bool, DbError> {
+        let (entries, inserts): (i64, i64) = sqlx::query_as(
+            "SELECT coalesce(sum(entry_count), 0)::bigint, coalesce(sum(window_inserts) \
+             FILTER (WHERE window_start > now() - make_interval(secs => $4)), 0)::bigint \
+             FROM folder_size_counters \
+             WHERE tenant_id = $1 AND parent_id = $2 AND sub_row = ANY($3)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(folder.as_uuid())
+        // Every sub-row a policy allows, as the number may have been changed.
+        .bind((0..64).collect::<Vec<i32>>())
+        .bind(self.window_secs as f64)
+        .fetch_one(tx.conn())
+        .await?;
+        Ok(entries >= self.entries || inserts >= self.inserts_per_window)
     }
 
     /// Thresholds below the policy ranges, so tests reach them with few inserts.

@@ -48,6 +48,9 @@ pub struct SessionPolicy {
     pub recovery_wait_secs: i64,
     /// Idempotency record retention (M0 policy), for idempotent recovery completion.
     pub idempotency_retention_hours: i64,
+    /// The epochs that tokens issued now carry (M2 contract §8.9). Not a policy: it is read for
+    /// each issuance.
+    pub av: Option<(i64, i64)>,
 }
 
 impl SessionPolicy {
@@ -61,6 +64,7 @@ impl SessionPolicy {
             dpop_required: p.get(PolicyKey::DpopFirstPartyRequired) == 1,
             recovery_wait_secs: p.get(PolicyKey::RecoveryWaitingPeriodSecs),
             idempotency_retention_hours: p.get(PolicyKey::IdempotencyRetentionHours),
+            av: None,
         }
     }
 }
@@ -147,6 +151,7 @@ fn claims(
             jkt: URL_SAFE_NO_PAD.encode(j),
         }),
         scp: scope,
+        av: policy.av,
     })
 }
 
