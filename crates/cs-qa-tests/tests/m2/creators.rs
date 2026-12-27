@@ -583,6 +583,8 @@ async fn a_key_is_the_members_with_and_without_the_link() {
 
         // Made without the link, here and where the link does not reach.
         let private = own(&w.space(bob, &fx::uniq("Private")).await);
+        // The requests below carry no context.
+        w.settle(o.tenant).await;
         for parent in [&parent, &private] {
             let make = new_folder(parent, "directly", &new_id());
             let made = ask(&bob.token, &make).await.expect(201);
@@ -674,9 +676,17 @@ async fn an_anyone_link_serves_its_members_like_everybody() {
     };
     let at = |rest: &str| get(&format!("/resources/{}{rest}", o.folder));
     for reader in [&anybody, &guest.token, &o.alice.token] {
-        for request in [resource(&o.file), at(""), at("/children"), at("/shares")] {
+        for request in [resource(&o.file), at(""), at("/children")] {
             unnamed(w.with_token(0, reader, request).await);
         }
+    }
+    for reader in [&guest.token, &o.alice.token] {
+        unnamed(w.with_token(0, reader, at("/shares")).await);
+    }
+    // A link does not show who else has access (rev 33).
+    for reader in [&anybody, &visitor] {
+        let shares = w.with_token(0, reader, at("/shares")).await;
+        shares.refused(403, "permission_denied", "");
     }
     unnamed(w.by(&o.alice, at("/link-shares")).await);
     // Tokens that name no member are ignored, whatever is wrong with them.
