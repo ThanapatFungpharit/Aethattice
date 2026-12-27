@@ -65,6 +65,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
   - On 2026-12-24 the host crashed during a run. The outbox counter of one partition was at 22, but events 21 and 22 were gone. The control role reported `authz.projection.gap` and the api refused requests, as it should.
   - Test databases in that state have to be made anew: `CS_E2E_RESET=1 scripts/e2e.sh` for the e2e ones.
   - A real installation needs `--durable_wal_write=true` on every tserver, at least while all replicas share a failure domain. This belongs in the operations guide and the start-up checks (open, not decided).
+- **The dev database holds at most 1,245 tablets.** Each worktree in which `scripts/e2e.sh` ran keeps its own set of databases, about 125 tablets, and the database tests need several hundred for a while. The error "would cause the total running tablet replica count … to exceed the safe system maximum" means that old sets have to go: `cs_e2e_<domain>_<key>`, where the key belongs to a worktree that is gone or finished (`sha256sum target/e2e/kms/root.key`, first 12 digits).
 - **The browser test** `scripts/e2e.sh --browser` is not part of `ci.sh`. It accepts no 5xx answer, so a busy host fails its last check: the writer misses its heartbeat budget and the api refuses requests.
 - **Memory-constrained host:** use `CARGO_BUILD_JOBS=2` and `--test-threads=2`.
 - **wasm-bindgen-cli 0.2.130** is needed locally for the opaque-wasm freshness check, which is otherwise skipped locally. GitHub Actions always runs it.
@@ -88,7 +89,7 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 
 **State (2026-12-20).** The slices and what each takes from the older local code are in `docs/design/M2-local-code-gap.md`.
 
-- Left: the run of the QA suite, the measurements of M2 §13, the QA review of slices 6 to 8, and the gate. The shell has not been tried in a real browser against the server.
+- Left: the measurements of M2 §13 on an idle host with a release build, the owner's decisions (N13, the provisional values), CI on GitHub, and the gate. The functional QA suite, the database tests and the browser test passed on 2026-12-27 (docs/qa/M2-gate.md §9).
 - **Open owner question:** `N13`, subjects of the form `folder#viewer` (M2 §15.11). `N10` to `N12` were decided on 2026-12-23 (rev 27; QA's findings on it are fixed in rev 28).
 - The web page of an opened link only shows the resource. Creating through an editor link works in the API, but has no button there yet.
 - A migration of the class `expand` cannot loosen a constraint: the migrator refuses it. Links for accounts have their own table for that reason.
