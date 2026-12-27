@@ -707,14 +707,19 @@ async fn rename(
     let name = Arc::new(name(&body.name)?);
     let writer = caller.writer(&services);
     let done = services
-        .write(&caller, idem, &[Need::new(id, "edit")], move |tx, fence| {
-            let name = name.clone();
-            Box::pin(async move {
-                let ctx = writer.context(&fence);
-                let written = hierarchy::rename(tx, &ctx, id, &name, Some(version)).await?;
-                Ok(Done::resource(written))
-            })
-        })
+        .write(
+            &caller,
+            idem,
+            &[Need::in_trash(id, "edit")],
+            move |tx, fence| {
+                let name = name.clone();
+                Box::pin(async move {
+                    let ctx = writer.context(&fence);
+                    let written = hierarchy::rename(tx, &ctx, id, &name, Some(version)).await?;
+                    Ok(Done::resource(written))
+                })
+            },
+        )
         .await?;
     services.changed(&caller, &done, false).await
 }
@@ -735,7 +740,10 @@ async fn move_resource(
     IdemJson(body, idem): IdemJson<Move>,
 ) -> Result<Response, ApiError> {
     let (id, parent) = (resource_id(id)?, resource_id(body.parent_id)?);
-    let needs = [Need::new(id, "move"), Need::new(parent, "create_child")];
+    let needs = [
+        Need::in_trash(id, "move"),
+        Need::in_trash(parent, "create_child"),
+    ];
     let writer = caller.writer(&services);
     let done = services
         .write(&caller, idem, &needs, move |tx, fence| {
@@ -763,7 +771,7 @@ async fn trash(
         .write(
             &caller,
             idem,
-            &[Need::new(id, "trash")],
+            &[Need::in_trash(id, "trash")],
             move |tx, fence| {
                 Box::pin(async move {
                     let ctx = writer.context(&fence);
@@ -794,10 +802,8 @@ async fn restore(
 ) -> Result<Response, ApiError> {
     let id = resource_id(id)?;
     let parent = body.parent_id.map(resource_id).transpose()?;
-    let mut target = Need::new(id, "trash");
-    target.in_trash = true;
-    let mut needs = vec![target];
-    needs.extend(parent.map(|parent| Need::new(parent, "create_child")));
+    let mut needs = vec![Need::in_trash(id, "trash")];
+    needs.extend(parent.map(|parent| Need::in_trash(parent, "create_child")));
     let writer = caller.writer(&services);
     let done = services
         .write(&caller, idem, &needs, move |tx, fence| {

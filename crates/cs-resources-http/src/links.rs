@@ -3,7 +3,7 @@
 use crate::request::{Bearer, Caller, Ids, RawJson, failed, invalid, resource as resource_id};
 use crate::resources::id_parameter;
 use crate::services::Services;
-use crate::sharing::{consistency_only, in_trash};
+use crate::sharing::consistency_only;
 use crate::wire::{AudienceBody, LinkRole, LinkShareBody, ResourceBody, expiry, timestamp};
 use crate::write::{Done, Outcome, json, with_token};
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
@@ -281,7 +281,7 @@ async fn revoke_link(
     let id = resource_id(id)?;
     let idem = idem.absent_body()?;
     let writer = caller.writer(&services);
-    let needs = [in_trash(Need::new(id, "share"))];
+    let needs = [Need::in_trash(id, "share")];
     let done = services
         .write(&caller, idem, &needs, move |tx, fence| {
             Box::pin(async move {
