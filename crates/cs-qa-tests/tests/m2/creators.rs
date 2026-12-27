@@ -147,7 +147,10 @@ async fn who_creates_through_a_link_owns_it() {
 
         w.unlink(alice, parent, &share).await.expect(200);
         w.settle(o.tenant).await;
-        w.with_token(0, &visitor, resource(&item)).await.not_found();
+        // Without the context of the revocation, access may last up to S (§2.5).
+        let revoked = alice.context().unwrap();
+        let read = after(resource(&item), &revoked);
+        w.with_token(0, &visitor, read).await.not_found();
         let late = new_folder(parent, "late", &new_id());
         w.with_token(0, &visitor, late).await.not_found();
         w.read(bob, &item).await.expect(200);
@@ -496,7 +499,9 @@ async fn a_link_token_ends_with_the_session_it_was_opened_in() {
         ];
         if cause == "link revoked" {
             w.settle(o.tenant).await;
-            w.with_token(0, &visitor, resource(&item)).await.not_found();
+            // Without the context of the revocation, access may last up to S (§2.5).
+            let read = after(resource(&item), &o.alice.context().unwrap());
+            w.with_token(0, &visitor, read).await.not_found();
             for (request, status) in asked.iter().zip([200, 201, 200]) {
                 let got = w.with_token(0, &visitor, request.1.clone()).await;
                 assert_eq!(got.status, status, "{what}: {}: {}", request.0, got.text());

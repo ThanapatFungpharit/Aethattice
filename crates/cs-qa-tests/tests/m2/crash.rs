@@ -104,8 +104,14 @@ async fn a_creation_survives_a_crash_after_every_step() {
                 let path = format!("/operations/{}", first.s("operation_id"));
                 let state = w.by(&o.alice, get(&path)).await.expect(200).s("state");
                 assert_eq!(state, first.s("state"), "{point}");
-                // Nothing half done can be seen (§7.2).
-                if state == "accepted" {
+                // Nothing half done can be seen (§7.2). The pivot makes it visible, also while the
+                // record of the operation does not say so yet.
+                let active = format!(
+                    "SELECT count(*) FROM resources WHERE tenant_id = '{}' \
+                     AND name = '{name}' AND state = 'active'",
+                    o.tenant
+                );
+                if w.count(DomainId::Resources, &active).await == 0 {
                     let listed = w.list(&o.alice, &o.folder, "", 100).await;
                     assert!(!listed.iter().any(|(_, one)| *one == name), "{point}");
                 }
@@ -529,7 +535,8 @@ async fn an_operation_outlives_the_access_of_its_actor() {
     let end = delete(&format!("/resources/{}/shares/{share}", o.folder));
     w.by(&o.alice, end).await.expect(200);
     w.settle(o.tenant).await;
-    w.read(&o.bob, &o.folder).await.not_found();
+    let read = w.read_after(0, &o.bob, &o.alice, &o.folder).await;
+    read.not_found();
     // A repeated request is recognized before it is authorized (§8.1).
     let again = w.by(&o.bob, creation(&o.folder, "by bob", &key)).await;
     assert_eq!(again.expect(201).id(), made.id());
