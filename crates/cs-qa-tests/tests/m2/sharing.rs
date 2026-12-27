@@ -6,6 +6,7 @@ use crate::fx::{
 use crate::m1fx::Req;
 use crate::scn::{self, Ids, every_request, own};
 use cs_common::config::PolicyKey;
+use cs_common::vector::DomainId;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -58,7 +59,11 @@ async fn links_open_only_for_whom_they_are() {
         listed.iter().filter_map(Value::as_str).collect()
     };
     can.sort();
-    assert_eq!(can, ["view", "view_shares"]);
+    assert_eq!(can, ["view"]);
+    // Who else has access, and what they were told, is not for the holder of a link (rev 33).
+    let shares = get(&format!("/resources/{}/shares", o.file));
+    let shares = w.with_token(0, &link_token, shares).await;
+    shares.refused(403, "permission_denied", "");
 
     // `anyone`: needs step-up to make, and nothing to open.
     let for_all = json!({ "role": "editor", "audience": "anyone" });
@@ -80,6 +85,12 @@ async fn links_open_only_for_whom_they_are() {
         leaf.version(),
     );
     w.with_token(0, &visitor, rename).await.expect(200);
+    let shares = get(&format!("/resources/{}/shares", o.sub));
+    let shares = w.with_token(0, &visitor, shares).await;
+    shares.refused(403, "permission_denied", "");
+    let check = json!({ "checks": [{ "resource_id": o.sub, "permission": "view_shares" }] });
+    let check = w.with_token(0, &visitor, post("/authz/check", check)).await;
+    assert_eq!(check.expect(200).body["results"][0]["allowed"], false);
     // What a link never gives, whatever its role (§5.2, §5.3).
     let file = json!({ "parent_id": o.sub, "type": "drive.file", "name": "n" });
     let bulk = json!({ "items": [o.leaf], "parent_id": o.sub });
@@ -365,5 +376,62 @@ async fn access_lasts_as_long_as_one_share_does() {
     w.read(bob, &o.folder).await.not_found();
     w.unshare(alice, &o.sub, &forever).await.expect(200);
     w.read_after(0, bob, alice, &o.leaf).await.not_found();
+    w.finish().await;
+}
+
+/// §8.1 and §5.3 (rev 33): a repeated share gets its first answer, whatever has become of the fresh
+/// authentication or of the subject since. Whoever may not share learns nothing about a subject, and
+/// the tenant's own resource cannot be shared (§8.7).
+#[tokio::test]
+async fn a_repeated_share_gets_the_first_answer() {
+    let Some(w) = World::new(Opts::default()).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    let guest = w.user(o.tenant, &fx::uniq("guest"), GUEST).await;
+    w.settle(o.tenant).await;
+    let to = |id: &str, subject: Value, role: &str| {
+        let body = json!({ "subject": subject, "role": role });
+        post(&format!("/resources/{id}/shares"), body)
+    };
+    let alice = w.session(o.tenant, o.alice.id).await;
+    let key = new_id();
+    let share = || to(&o.folder, guest.subject(), "viewer").idem(&key);
+    let first = w.by(&alice, share()).await.expect(201).id();
+    w.forget_strong_auth(&alice).await;
+    assert_eq!(w.by(&alice, share()).await.expect(201).id(), first);
+    // Another request with the key is no repeat, and a new share is asked for authentication.
+    let other = to(&o.folder, guest.subject(), "editor");
+    let got = w.by(&alice, other.clone().idem(&key)).await;
+    got.refused(422, "idempotency_mismatch", "");
+    let got = w.by(&alice, other).await;
+    got.refused(401, "unauthenticated", "step_up_required");
+    let gone = w.admin.disable_user(o.tenant, guest.id, None).await;
+    gone.unwrap();
+    assert_eq!(w.by(&alice, share()).await.expect(201).id(), first);
+    let listed = get(&format!("/resources/{}/shares?page_size=100", o.folder));
+    let listed = w.by(&alice, listed).await.expect(200).items();
+    assert_eq!(listed.iter().filter(|one| own(one) == first).count(), 1);
+
+    // Bob may see the folder and not share it: a guest, a member and nobody are all the same.
+    w.share(&alice, &o.folder, &o.bob, "viewer").await;
+    w.settle(o.tenant).await;
+    let nobody = json!({ "kind": "user", "id": new_id() });
+    for subject in [guest.subject(), o.admin.subject(), nobody] {
+        let got = w.by(&o.bob, to(&o.folder, subject, "viewer")).await;
+        got.refused(403, "permission_denied", "");
+    }
+    let tenant = format!(
+        "SELECT resource_id::text FROM resources WHERE tenant_id = '{}' \
+         AND type_name = 'core.tenant'",
+        o.tenant
+    );
+    let tenant = w.texts(DomainId::Resources, &tenant).await.remove(0);
+    for who in [&o.admin, &o.bob] {
+        let got = w.by(who, to(&tenant, o.alice.subject(), "viewer")).await;
+        got.not_found();
+        let got = w.by(who, get(&format!("/resources/{tenant}/shares"))).await;
+        got.not_found();
+    }
     w.finish().await;
 }

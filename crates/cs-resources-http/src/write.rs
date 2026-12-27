@@ -137,9 +137,27 @@ impl Services {
     where
         F: for<'c> Fn(&'c mut DomainTx, Arc<Fence>) -> TxFuture<'c, Done> + Send + Sync + 'static,
     {
-        self.limits
-            .write(caller.tenant, caller.accountable())
-            .await?;
+        self.count_write(caller).await?;
+        self.write_counted(caller, idem, needs, effect).await
+    }
+
+    /// Count a write of `caller` against the limits. Once for each request.
+    pub async fn count_write(&self, caller: &Caller) -> Result<(), ApiError> {
+        let (tenant, who) = (caller.tenant, caller.accountable());
+        self.limits.write(tenant, who).await
+    }
+
+    /// [`Self::write`] for a request that [`Self::count_write`] has counted.
+    pub async fn write_counted<F>(
+        &self,
+        caller: &Caller,
+        idem: Option<IdemRequest>,
+        needs: &[Need],
+        effect: F,
+    ) -> Result<Done, ApiError>
+    where
+        F: for<'c> Fn(&'c mut DomainTx, Arc<Fence>) -> TxFuture<'c, Done> + Send + Sync + 'static,
+    {
         if let Some(done) = self.earlier(caller, idem.as_ref()).await? {
             return Ok(done);
         }

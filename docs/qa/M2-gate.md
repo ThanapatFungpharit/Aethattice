@@ -1,6 +1,6 @@
 # M2 QA Gate — Resources, authorization and sharing
 
-Owner: QA Engineer. Decision: Team Leader. Sources: spec §2.6, §4, §6, §7.6, §18.3, §19, App. C, D, F.1, H.2, L.5, L.6; docs/SPEC_ERRATA.md (C1–C19); docs/contracts/M2-resources-authz.md (FROZEN rev 32, in particular §13 and §13.1); docs/IMPLEMENTATION_PLAN.md §5 (M2); docs/qa/M2-test-plan.md; docs/qa/M2-existence-timing.md.
+Owner: QA Engineer. Decision: Team Leader. Sources: spec §2.6, §4, §6, §7.6, §18.3, §19, App. C, D, F.1, H.2, L.5, L.6; docs/SPEC_ERRATA.md (C1–C19); docs/contracts/M2-resources-authz.md (FROZEN rev 33, in particular §13 and §13.1); docs/IMPLEMENTATION_PLAN.md §5 (M2); docs/qa/M2-test-plan.md; docs/qa/M2-existence-timing.md.
 
 **State of this document: draft, 2026-12-27. The functional suites, CI and the browser test have passed on the slice branches. The gate itself has not been run: the measurements of §4, the repetitions of §6 and the decisions of §5 are open.** §9 holds what has a result. Everything else is marked "not run".
 
@@ -46,7 +46,7 @@ cargo clippy -p cs-qa-tests --features m2-contract --tests -- -D warnings
 cargo test -p cs-qa-tests --features m2-contract --no-fail-fast -- --test-threads=2
 ```
 
-`m2-contract` implies `m1-contract` and `m0-contract`, so this also repeats the suites of the earlier gates. The M2 suite is one binary, `--test m2`, with 94 tests: 81 functional ones, and 13 that are ignored here and run in §4. 24 of them, and 5 in the suite of M0, were written on 2026-12-24 and first run on 2026-12-27. `clocks::*` starts the `cs` binary, so `cargo build -p cs` comes first.
+`m2-contract` implies `m1-contract` and `m0-contract`, so this also repeats the suites of the earlier gates. The M2 suite is one binary, `--test m2`, with 96 tests: 83 functional ones (two since G-18), and 13 that are ignored here and run in §4. 24 of them, and 5 in the suite of M0, were written on 2026-12-24 and first run on 2026-12-27. `clocks::*` starts the `cs` binary, so `cargo build -p cs` comes first.
 
 ### 3.3 Contract §13, point by point
 
@@ -211,7 +211,7 @@ Dev host, one NVMe, one failure domain. "not run" means that there is no complet
 | Item | Status | Evidence |
 |---|---|---|
 | 1 Preconditions | not run | — |
-| 2 CI | in part | By the TL, 2026-12-27, stage by stage, not on one commit and not by QA. **e4b1303**: fmt, clippy, web, trace-lint passed; wasm skipped (no `wasm-bindgen` 0.2.130). **0debc9e**: 408 tests of the workspace with the database passed, `--test-threads=4`. **725523f**: unit, e2e and the QA suite (below). Between 725523f and 0debc9e the server differs by a time limit that only a test changes. No GitHub Actions run (§9.3, G-1, G-14) |
+| 2 CI | passed on the pull request, not on the gate commit | **GitHub Actions, PR #15, 8aa1a33, 2026-12-27: all four jobs passed**, with rustc 1.99.1: fmt, clippy, unit, wasm, web, trace-lint; e2e; database tests; the QA suite with M2 81 passed, 0 failed, 13 ignored (54 min for the job). The code has changed since (G-18), so the final commit needs its own run |
 | 3.1 Self-check | passed | 725523f, as part of the QA stage |
 | 3.2 QA suite, M2 | passed, not on the gate commit | **725523f** (rev 31), debug build, 2 threads, 2026-12-27, run by the TL: **81 passed, 0 failed**, 13 ignored (§4), 4,451 s |
 | 3.2 QA suite, M0 and M1 | passed, not on the gate commit | 725523f. `readiness` failed 2 of 5 because the database was full (G-14), and passed 5 of 5 on the same commit after old test databases were removed |
@@ -266,7 +266,7 @@ Dev host, one NVMe, one failure domain. "not run" means that there is no complet
 
 | ID | Finding | Needed |
 |---|---|---|
-| G-1 | There was no complete CI run on the code with the HTTP API | Every stage has a complete result since 2026-12-27 (§9, item 2). **Still open:** one run of §2 on the final commit, by QA, and GitHub Actions |
+| G-1 | There was no complete CI run on the code with the HTTP API | Closed for the pull request: GitHub Actions passed on 8aa1a33. The merged commit needs its own run (§2) |
 | G-2 | **`folder#viewer` subjects are neither implemented nor excepted.** Spec §6.1 and row 6.1-1 include them; `tuples.subject_kind` allows only `user`, `group` and `link` (contract §1.1) | Closed: moved to M5 as row 6.1-13 (owner, N13, 2026-12-27) |
 | G-3 | §13.1 no. 7 was tested only with the fastest heartbeat | Closed: passed on 725523f |
 | G-4 | §13.1 no. 6 had no bound | Confirmed by the TL and asserted; §4.4 not run |
@@ -283,6 +283,7 @@ Dev host, one NVMe, one failure domain. "not run" means that there is no complet
 | G-15 | **A resource in the trash was reported before errors that come first in §7.5** (rename, move, trash, restore, deletion of a link): the decision refused it before the version, the state and the cycle were checked | Fixed in 5c94cd9; `order::of_two_errors_the_first_in_the_order_is_returned` passed on 725523f |
 | G-16 | The engineers' test of the shared permission cache failed under load: it expected entries that the server does not keep when Valkey takes longer than 20 ms (§4.4) | The test waits longer; the server keeps the 20 ms. Passed on 0debc9e |
 | G-17 | Two tests failed in the first run on GitHub (PR #15, 2026-12-27), and then here on a quieter host. `creators::a_link_token_ends_with_the_session_it_was_opened_in` read without a context right after a revocation and expected a refusal; measured, the refusal came within 235 ms, and S allows 2 s. `crash::a_creation_survives_a_crash_after_every_step` expected a resource to be hidden after its pivot had committed | Mistakes of the tests, not of the product. The reads carry the context of the revocation, also at two more places, and the crash test asks whether the pivot has committed. Each passed three times in a row |
+| G-18 | QA review of the HTTP layer, the reconcilers and the TL's corrections of tests, by reading (2026-12-27, 8aa1a33). No fault was hidden by a corrected test; the order of errors (G-15) is clean. Found: (a) **whoever opened a link could list the shares of the resource**, with subjects and messages; (b) a repeated share was refused after the step-up window or when its subject was gone, and a caller without `share` could tell whether a user ID exists; (c) a new link counted twice against the write limit; (d) sharing `core.tenant` was `permission_denied`, not `not_found`; (e) no test for the limits of writes and of a tenant. Not read: `wire.rs`, the internals of listings, most of the bulk move saga, the provisioning reconcilers | Fixed with contract rev 33. `sharing::links_open_only_for_whom_they_are`, `sharing::a_repeated_share_gets_the_first_answer`, `valkey::writes_are_limited_and_count_once` and a unit test of the limits |
 
 ### 9.4 Recommendation
 

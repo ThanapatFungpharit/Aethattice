@@ -478,3 +478,49 @@ async fn an_attempt_goes_back_to_its_own_window() {
         assert!(more.is_none(), "{what}: a new window began below zero");
     }
 }
+
+/// The limits of writes, for a caller, at the lowest value it can have (§8.10). Each request counts once, also those that do more before the write, like a new link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_are_limited_and_count_once() {
+    const EACH: usize = 60;
+    let limit = i64::try_from(EACH).unwrap();
+    let opts = Opts::default().with(PolicyKey::RateLimitWritesPerCallerPerMin, limit);
+    let Some(w) = World::new(opts).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    // The same request each time: a repeat counts too, and leaves one link.
+    let link = json!({ "role": "viewer", "audience": "tenant" });
+    let link = post(&format!("/resources/{}/link-shares", o.folder), link);
+    let share = json!({ "subject": o.bob.subject(), "role": "viewer" });
+    let share = post(&format!("/resources/{}/shares", o.folder), share);
+    for (what, request) in [("links", link), ("shares", share)] {
+        let mut tries = 0;
+        let allowed = loop {
+            let caller = w.user(o.tenant, &fx::uniq("caller"), MEMBER).await;
+            w.share(&o.alice, &o.folder, &caller, "manager").await;
+            w.settle(o.tenant).await;
+            let request = request.clone().idem(&fx::new_id());
+            let left = 60 - m1fx::now().rem_euclid(60);
+            if left < 45 {
+                tokio::time::sleep(Duration::from_secs(left.unsigned_abs() + 1)).await;
+            }
+            let window = m1fx::now().div_euclid(60);
+            let mut allowed = 0;
+            for _ in 0..EACH + 5 {
+                let got = w.with_token(0, &caller.token, request.clone()).await;
+                match got.status {
+                    201 => allowed += 1,
+                    _ => assert_eq!((got.status, got.code()), (429, "rate_limited")),
+                }
+            }
+            if m1fx::now().div_euclid(60) == window {
+                break allowed;
+            }
+            tries += 1;
+            assert!(tries < 4, "{} {what} take longer than a window", EACH + 5);
+        };
+        assert_eq!(allowed, EACH, "{what}");
+    }
+    w.finish().await;
+}

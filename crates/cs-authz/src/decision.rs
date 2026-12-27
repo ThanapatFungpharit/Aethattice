@@ -252,6 +252,11 @@ struct Loaded {
     schema: (String, i32),
 }
 
+/// Whoever opens a link does not see who else has access, whatever the role of the link (§5.2).
+const NOT_BY_LINK: &str = "view_shares";
+/// The sharing API does not know `core.tenant` (§8.7).
+const SHARING: [&str; 2] = ["share", "view_shares"];
+
 /// What every decision of one snapshot shares.
 struct Base {
     vector: ConsistencyVector,
@@ -306,7 +311,7 @@ impl Base {
         // A guest has no part in the administration, also not through a group that has (§8.6).
         let closed = target.schema.type_name == CORE_TENANT && !self.member;
         let mut held = |name| {
-            if closed {
+            if closed || (self.link && name == NOT_BY_LINK) {
                 return None;
             }
             grant(&nodes, 0, name, self.member, known)
@@ -319,7 +324,7 @@ impl Base {
         decision.visible = if target.schema.permissions.contains_key("view") {
             held("view").is_some()
         } else {
-            !self.link
+            !self.link && !SHARING.contains(&permission)
         };
         for (place, name) in PERMISSIONS.into_iter().enumerate() {
             let defined = target.schema.permissions.contains_key(name);
@@ -573,12 +578,13 @@ impl Decisions {
         })
     }
 
-    /// What `role` gives on a resource of `type_name`. For the answer about one that is too new to be
-    /// in the projection.
+    /// What `role` gives on a resource of `type_name`, held directly or by a link. For the answer
+    /// about one that is too new to be in the projection.
     pub async fn capabilities_of(
         &self,
         type_name: &str,
         role: Role,
+        by_link: bool,
     ) -> Result<Capabilities, Box<Error>> {
         let (decisions, name) = (self.clone(), type_name.to_owned());
         let read = self.authz.read_snapshot(move |tx| {
@@ -592,7 +598,9 @@ impl Decisions {
         });
         let schema = read.await.map_err(|error| Box::new(error.into()))?;
         let granted = schema::role_permissions(&schema, role);
-        Ok(Capabilities::new(|name| granted.contains(name)))
+        Ok(Capabilities::new(|name| {
+            granted.contains(name) && !(by_link && name == NOT_BY_LINK)
+        }))
     }
 
     /// Wait until the projection has `context`, with a proof that it is recent.

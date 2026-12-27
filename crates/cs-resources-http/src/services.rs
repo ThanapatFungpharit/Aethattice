@@ -136,3 +136,50 @@ async fn count(
     limiter.check(&keys).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn minute() -> u64 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.unwrap().as_secs() / 60
+    }
+
+    /// How many of `limit + 5` requests from as many callers of one tenant are let through.
+    async fn allowed(limit: usize, count: impl AsyncFn(&Limits, TenantId, Uuid) -> bool) -> usize {
+        let policy = Policy::default()
+            .with_value(PolicyKey::RateLimitWritesPerTenantPerMin, 600)
+            .and_then(|it| it.with_value(PolicyKey::RateLimitListingsPerTenantPerMin, 1_200))
+            .unwrap();
+        loop {
+            let limits = Limits::new(&policy, 1, None).unwrap();
+            let (tenant, other) = (TenantId::generate().unwrap(), TenantId::generate().unwrap());
+            let window = minute();
+            let mut passed = 0;
+            for _ in 0..limit + 5 {
+                passed += usize::from(count(&limits, tenant, Uuid::new_v4()).await);
+            }
+            assert!(
+                count(&limits, other, Uuid::new_v4()).await,
+                "another tenant"
+            );
+            // All of it in one window.
+            if minute() == window {
+                return passed;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tenant_is_limited_whoever_asks_and_others_are_not() {
+        let write =
+            async |limits: &Limits, tenant, caller| limits.write(tenant, caller).await.is_ok();
+        assert_eq!(allowed(600, write).await, 600);
+        let list =
+            async |limits: &Limits, tenant, caller| limits.listing(tenant, caller).await.is_ok();
+        assert_eq!(allowed(1_200, list).await, 1_200);
+    }
+}

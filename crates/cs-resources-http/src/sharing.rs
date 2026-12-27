@@ -49,7 +49,7 @@ pub(crate) fn routes() -> Vec<Route<ApiState>> {
                 .response(RouteResponse::json::<Page<ShareBody>>("200"))
                 .permission("view_shares")
                 .consistency_in()
-                .errors(&["not_found"]),
+                .errors(&["not_found", "permission_denied"]),
             list_shares,
         ),
         endpoint(
@@ -292,17 +292,30 @@ async fn create_share(
 ) -> Result<Response, ApiError> {
     let id = resource_id(id)?;
     let member = caller.member()?;
-    let expires_at_us = expiry(body.expires_at.as_deref())?;
     let too_long = |message: &String| message.len() > MAX_MESSAGE_BYTES;
     if body.message.as_ref().is_some_and(too_long) {
         let detail = "A message has at most 4096 bytes.";
         return Err(invalid("/message", "invalid", detail));
     }
+    services.count_write(&caller).await?;
+    // A repeat gets its first answer, whatever has become of the subject or of the fresh
+    // authentication since (§8.1).
+    if let Some(done) = services.earlier(&caller, idem.as_ref()).await? {
+        return services.shared(&caller, StatusCode::CREATED, &done).await;
+    }
+    let expires_at_us = expiry(body.expires_at.as_deref())?;
+    let role = Role::from(body.role);
+    let needs = needs(id, role == Role::Owner);
+    // Whoever may not share learns nothing about who the share is for.
+    for need in &needs {
+        services
+            .require(&caller, need.resource, need.permission)
+            .await?;
+    }
     let to_guest = services.is_external(caller.tenant, body.subject).await?;
     if to_guest {
         services.auth.require_step_up(member.claims).await?;
     }
-    let role = Role::from(body.role);
     let new = Arc::new(NewShare {
         share_id: new_v7().map_err(Error::internal)?,
         subject: body.subject.into(),
@@ -312,9 +325,8 @@ async fn create_share(
         expires_at_us,
     });
     let writer = caller.writer(&services);
-    let needs = needs(id, role == Role::Owner);
     let done = services
-        .write(&caller, idem, &needs, move |tx, fence| {
+        .write_counted(&caller, idem, &needs, move |tx, fence| {
             let new = new.clone();
             Box::pin(async move {
                 let ctx = writer.context(&fence);

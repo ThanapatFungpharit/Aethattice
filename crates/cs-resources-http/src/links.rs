@@ -190,10 +190,7 @@ async fn create_link(
     if request.audience == AudienceBody::Anyone {
         services.auth.require_step_up(member.claims).await?;
     }
-    services
-        .limits
-        .write(caller.tenant, caller.accountable())
-        .await?;
+    services.count_write(&caller).await?;
     // Also for a repeat, which gives the token out again.
     services.require(&caller, id, "share").await?;
     let idem = digest(&caller, idem, &body, password.as_ref()).await?;
@@ -221,7 +218,7 @@ async fn create_link(
     ));
     let writer = caller.writer(&services);
     let done = services
-        .write(
+        .write_counted(
             &caller,
             idem,
             &[Need::new(id, "share")],

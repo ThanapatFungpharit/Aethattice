@@ -579,7 +579,9 @@ async fn created_body(services: &Services, caller: &Caller, done: &Done) -> Resu
     let role = creator.link.map_or(Role::Owner, |_| Role::Editor);
     let capabilities = if owner {
         let type_name = &resource.type_name;
-        let found = services.decisions.capabilities_of(type_name, role).await;
+        let by_link = creator.link.is_some();
+        let decisions = &services.decisions;
+        let found = decisions.capabilities_of(type_name, role, by_link).await;
         // It exists, so the answer must not fail.
         found.unwrap_or_else(|error| {
             tracing::warn!(%error, type_name, "a creation is answered without permissions");
