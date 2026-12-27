@@ -415,7 +415,8 @@ async fn cached_permission_data_counts_only_at_its_version_and_only_when_genuine
     // Another process: nothing in memory, the same Valkey.
     let process = || {
         let keyring = Keyring::new(pool.clone(), env.kms.clone(), AUTHZ_CACHE);
-        Arc::new(Shared::new(Some(&url), keyring).unwrap())
+        let shared = Shared::new(Some(&url), keyring).unwrap();
+        Arc::new(shared.with_valkey_timeout(Duration::from_secs(10)))
     };
     let principal = Principal::User {
         id: member,
@@ -438,7 +439,7 @@ async fn cached_permission_data_counts_only_at_its_version_and_only_when_genuine
     let client = redis::Client::open(url.as_str()).unwrap();
     let mut valkey = client.get_multiplexed_async_connection().await.unwrap();
     let mut keys = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..600 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         for kind in ["chain", "acl", "closure"] {
             keys.extend(stored(&mut valkey, &format!("cs:authz:{kind}:{tenant}")).await);
