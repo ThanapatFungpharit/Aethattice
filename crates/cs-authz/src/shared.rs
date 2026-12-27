@@ -125,6 +125,7 @@ impl Found {
 
 struct Valkey {
     client: redis::Client,
+    timeout: Duration,
     manager: tokio::sync::Mutex<Option<redis::aio::ConnectionManager>>,
     failed_at: Mutex<Option<Instant>>,
 }
@@ -134,8 +135,8 @@ impl Valkey {
         let mut manager = self.manager.lock().await;
         if manager.is_none() {
             let config = redis::aio::ConnectionManagerConfig::new()
-                .set_connection_timeout(Some(VALKEY_TIMEOUT))
-                .set_response_timeout(Some(VALKEY_TIMEOUT))
+                .set_connection_timeout(Some(self.timeout))
+                .set_response_timeout(Some(self.timeout))
                 .set_number_of_retries(0);
             let client = self.client.clone();
             let made = redis::aio::ConnectionManager::new_with_config(client, config);
@@ -153,7 +154,7 @@ impl Valkey {
             let mut connection = self.connection().await?;
             commands.query_async(&mut connection).await.ok()
         };
-        let done = timeout(VALKEY_TIMEOUT, run).await.ok().flatten();
+        let done = timeout(self.timeout, run).await.ok().flatten();
         if done.is_none() {
             metrics::counter!("cs_authz_shared_cache_errors_total").increment(1);
             *lock(&self.failed_at) = Some(Instant::now());
@@ -190,6 +191,7 @@ impl Shared {
             None => None,
             Some(url) => Some(Valkey {
                 client: redis::Client::open(url).map_err(|e| Box::new(Error::internal(e)))?,
+                timeout: VALKEY_TIMEOUT,
                 manager: tokio::sync::Mutex::default(),
                 failed_at: Mutex::default(),
             }),
@@ -200,6 +202,16 @@ impl Shared {
             local: Mutex::new(Halves::new(LOCAL_CAPACITY)),
             filling: Mutex::default(),
         })
+    }
+
+    /// Wait up to `timeout` for Valkey. For tests of what it keeps, which a slow host would
+    /// otherwise make this process do without.
+    #[must_use]
+    pub fn with_valkey_timeout(mut self, timeout: Duration) -> Self {
+        if let Some(valkey) = &mut self.valkey {
+            valkey.timeout = timeout;
+        }
+        self
     }
 
     /// Everything known about `target`. Asks Valkey as often for a resource that does not exist as
