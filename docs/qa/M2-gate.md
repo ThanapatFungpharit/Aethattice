@@ -1,6 +1,6 @@
 # M2 QA Gate — Resources, authorization and sharing
 
-Owner: QA Engineer. Decision: Team Leader. Sources: spec §2.6, §4, §6, §7.6, §18.3, §19, App. C, D, F.1, H.2, L.5, L.6; docs/SPEC_ERRATA.md (C1–C19); docs/contracts/M2-resources-authz.md (FROZEN rev 31, in particular §13 and §13.1); docs/IMPLEMENTATION_PLAN.md §5 (M2); docs/qa/M2-test-plan.md; docs/qa/M2-existence-timing.md.
+Owner: QA Engineer. Decision: Team Leader. Sources: spec §2.6, §4, §6, §7.6, §18.3, §19, App. C, D, F.1, H.2, L.5, L.6; docs/SPEC_ERRATA.md (C1–C19); docs/contracts/M2-resources-authz.md (FROZEN rev 32, in particular §13 and §13.1); docs/IMPLEMENTATION_PLAN.md §5 (M2); docs/qa/M2-test-plan.md; docs/qa/M2-existence-timing.md.
 
 **State of this document: draft, 2026-12-27. The functional suites, CI and the browser test have passed on the slice branches. The gate itself has not been run: the measurements of §4, the repetitions of §6 and the decisions of §5 are open.** §9 holds what has a result. Everything else is marked "not run".
 
@@ -173,7 +173,7 @@ Contract §13: "each is confirmed or changed by erratum with the measurement beh
 | Share and link expiry period 1 s | §4.1 (share and link expiry) | not run | open |
 | Projection reconciler pass 24 h | §4.8 | not run | proposal: keep. The test gives the number of resources that fit into the half of the period a pass may use; that number goes into the operations guide |
 
-No measurement can confirm the values below: they are choices, not limits of the system. QA proposes to keep each of them, for the reason given. The owner decides them together with the gate (G-6).
+No measurement can confirm the values below: they are choices, not limits of the system. QA proposed to keep each of them, for the reason given. **The owner confirmed all of them on 2026-12-27.**
 
 | Value | Reason to keep it |
 |---|---|
@@ -225,7 +225,7 @@ Dev host, one NVMe, one failure domain. "not run" means that there is no complet
 | 4.6 Stuck tenant, depth | not run | — |
 | 4.7 Evidence for row 26-6 | not run | — |
 | 4.8 Folder at the threshold, scan budget, reconciler pass | not run | — |
-| 5 Provisional values | not run | 0 confirmed; a proposal for each value without a measurement so far |
+| 5 Provisional values | in part | The values that no measurement can confirm are confirmed by the owner (2026-12-27); the others wait for §4 |
 | 6 Repeatability ×3 | not run | — |
 | 6 CI run by QA | not run | — |
 | 7 Traceability | not passed | trace-lint clean; open rows in §9.2 |
@@ -235,7 +235,6 @@ Dev host, one NVMe, one failure domain. "not run" means that there is no complet
 
 | Point | What is missing |
 |---|---|
-| §13 provisional values | Values that no measurement can confirm need a decision by the owner (§5) |
 | §13.1 no. 8, "stops serving that range" | The test reads the journal through the crate. M2 has no endpoint that does |
 | §13.1 no. 11 | The locks are set with SQL. M2 has no endpoint for them |
 | §13.1 no. 32 | The last pair of errors, moving a space with a wrong version, has its case since the ruling on G-10 (§9.3) and passed on 725523f |
@@ -261,22 +260,18 @@ Dev host, one NVMe, one failure domain. "not run" means that there is no complet
 | D.3-1 | §4.2 |
 | L.6-4 | §4.1 |
 
-**B. A decision is missing (1).**
-
-| Row | Missing for `tested` |
-|---|---|
-| 6.1-1 | The owner's decision N13 on subjects of the form `folder#viewer` (spec §6.1, §9.3, G-2) |
+6.1-1 was split by the owner's decision N13 and is `tested`; the rest is 6.1-13 (M5).
 
 ### 9.3 Findings
 
 | ID | Finding | Needed |
 |---|---|---|
 | G-1 | There was no complete CI run on the code with the HTTP API | Every stage has a complete result since 2026-12-27 (§9, item 2). **Still open:** one run of §2 on the final commit, by QA, and GitHub Actions |
-| G-2 | **`folder#viewer` subjects are neither implemented nor excepted.** Spec §6.1 and row 6.1-1 include them; `tuples.subject_kind` allows only `user`, `group` and `link` (contract §1.1) | The owner's decision, N13. The TL recommends M5, where a type can first declare such a relation |
+| G-2 | **`folder#viewer` subjects are neither implemented nor excepted.** Spec §6.1 and row 6.1-1 include them; `tuples.subject_kind` allows only `user`, `group` and `link` (contract §1.1) | Closed: moved to M5 as row 6.1-13 (owner, N13, 2026-12-27) |
 | G-3 | §13.1 no. 7 was tested only with the fastest heartbeat | Closed: passed on 725523f |
 | G-4 | §13.1 no. 6 had no bound | Confirmed by the TL and asserted; §4.4 not run |
 | G-5 | H.2-1, half of H.2-3, most of 26-6, 25.2-4, the loss of Valkey and the clock part of L.6-4 had no test | The functional ones passed on 725523f; those of §4 are not run |
-| G-6 | Provisional values without a measurement | Proposals in §5. The owner decides with the gate |
+| G-6 | Provisional values without a measurement | Closed for the values that no measurement can confirm (owner, 2026-12-27). The others wait for §4 |
 | G-7 | There is no M3 contract to review (§8) | Closed: not blocking (TL, 2026-12-24) |
 | G-8 | **Callers queued for a Valkey that accepts connections and does not answer.** `Valkey::conn` in `crates/cs-identity/src/ratelimit.rs` held its lock while it connected, for up to 250 ms, so each request waited for all those before it | Fixed in 0770696 (M1 rev 21 §5): requests share one try, then the node counts locally for 1 s. A connection that falls silent still costs each request up to 250 ms, as intended by the TL. `valkey::callers_do_not_queue_for_a_silent_valkey` covers both and passed on 725523f |
 | G-9 | **A right link password at the end of a window left one attempt too many in the next one.** `RateLimiter::forgive` computed the window when it gave the attempt back | Fixed in 0770696. `valkey::an_attempt_goes_back_to_its_own_window` passed on 725523f |
@@ -290,7 +285,7 @@ Dev host, one NVMe, one failure domain. "not run" means that there is no complet
 
 ### 9.4 Recommendation
 
-**Do not pass the M2 gate yet.** Every functional test has passed. Still to do: the measurements of §4 on an idle host with a release build; the values of §5 and N13, which the owner decides; then, on the merged commit, §2 by QA and on GitHub Actions, and the suite three times (§6).
+**Do not pass the M2 gate yet.** Every functional test has passed. Still to do: the measurements of §4 on an idle host with a release build; the measured values of §5, which the owner decides; then, on the merged commit, §2 by QA and on GitHub Actions, and the suite three times (§6).
 
 ### 9.5 Team Leader closure
 

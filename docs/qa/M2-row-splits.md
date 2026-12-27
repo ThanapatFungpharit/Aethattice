@@ -48,7 +48,7 @@ The text in the second column goes into the requirement of the row as "(M2 porti
 | F.1-3 | trashed by a user | F.1-9 (M3), F.1-10 (M5) |
 
 Rows of group C that are not split:
-- **6.1-1** waits for the owner's decision N13 (`folder#viewer` subjects).
+- **6.1-1** `folder#viewer` subjects moved to 6.1-13 (M5) by the owner's decision N13, 2026-12-27.
 - **WEB.M2-18** is deferred as a whole. This is already in the matrix.
 - **6.5-5** has no part in a later milestone, see §1.
 

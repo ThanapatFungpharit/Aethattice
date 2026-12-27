@@ -89,8 +89,8 @@ Read this first in a new session, then `CLAUDE.md`, `docs/IMPLEMENTATION_PLAN.md
 
 **State (2026-12-20).** The slices and what each takes from the older local code are in `docs/design/M2-local-code-gap.md`.
 
-- Left: the measurements of M2 §13 on an idle host with a release build, the owner's decisions (N13, the provisional values), CI on GitHub, and the gate. The functional QA suite, the database tests and the browser test passed on 2026-12-27 (docs/qa/M2-gate.md §9).
-- **Open owner question:** `N13`, subjects of the form `folder#viewer` (M2 §15.11). `N10` to `N12` were decided on 2026-12-23 (rev 27; QA's findings on it are fixed in rev 28).
+- Left: the measurements of M2 §13 on an idle host with a release build, the owner's decision on the measured values, CI on GitHub, and the gate. The functional QA suite, the database tests and the browser test passed on 2026-12-27 (docs/qa/M2-gate.md §9).
+- `N10` to `N13` are decided (M2 §15.11); `folder#viewer` subjects come with M5 (row 6.1-13). Still open for the owner: the provisional values that need the measurements.
 - The web page of an opened link only shows the resource. Creating through an editor link works in the API, but has no button there yet.
 - A migration of the class `expand` cannot loosen a constraint: the migrator refuses it. Links for accounts have their own table for that reason.
 - API routes call the resources code only through `Writes::run` or a saga with an `Authorizer` (§4.5); `Authority::System` is for the system's own work.
