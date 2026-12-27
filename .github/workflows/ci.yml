@@ -80,7 +80,8 @@ jobs:
   qa:
     name: Independent QA suite (cs-qa-tests)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The M2 suite takes about an hour with two test threads. A job that is stopped prints no reasons for its failures.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/dev-services
