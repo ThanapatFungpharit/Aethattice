@@ -38,6 +38,17 @@ async fn every_metric_of_the_contract_is_emitted() {
     let read = get(&format!("/resources/{}", o.file));
     let share = w.share(alice, &o.file, bob, "viewer").await;
     w.settle(o.tenant).await;
+    // The share came with a record. Until the node has it, it would end what is cached below.
+    let sql = format!(
+        "SELECT max(tenant_sequence)::text FROM revocation_records WHERE tenant_id = '{}'",
+        o.tenant
+    );
+    let last: i64 = w.texts(DomainId::Authz, &sql).await[0].parse().unwrap();
+    w.until("the record of the share is applied", 60, || async {
+        w.with_token(0, &alice.token, read.clone()).await;
+        w.nodes[0].applied(o.tenant) == Some(last)
+    })
+    .await;
     let mut missing = Vec::new();
     // Compares with the value before a step; later steps may add to it as well.
     let mut grew = |what: &str, before: f64, name: &str, label: &str| {
@@ -75,8 +86,9 @@ async fn every_metric_of_the_contract_is_emitted() {
         "cs_authz_write_decision_seconds_count",
         "",
     );
-    // A share does change access, above the file here, and gives a context; a rename does not.
-    w.share(alice, &o.folder, &o.admin, "viewer").await;
+    // A creation gives a context and ends nobody's cached decisions. A rename gives none, and a
+    // share comes with a record that ends them all.
+    w.file(alice, &o.folder, &fx::uniq("later")).await;
     let context = alice.context().unwrap();
     let later = after(read.clone(), &context);
     w.with_token(0, &bob.token, later).await.expect(200);
