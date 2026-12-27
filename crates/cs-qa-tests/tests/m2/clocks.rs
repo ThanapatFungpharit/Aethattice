@@ -149,12 +149,19 @@ async fn with_a_wrong_clock(skew: i64) {
     let rename = patch(&format!("/resources/{}", o.file), body);
     let rename = if_match(rename.idem(&fx::new_id()), version);
     let done = far.call(&alice.token, rename).await.expect(200);
-    let context = done.context().expect("the context of a write");
+    // A rename changes nobody's access and gives no context (contract §8.4). A share does.
+    let version = done.version();
+    let body = json!({ "subject": o.admin.subject(), "role": "viewer" });
+    let share = post(&format!("/resources/{}/shares", o.file), body);
+    let share = far.call(&alice.token, share.idem(&fx::new_id())).await;
+    let context = share.expect(201).context().expect("the context of a write");
     let read = w.by(alice, after(reading(&o.file), &context)).await;
     assert_eq!(name(&read.expect(200)), "by the other");
-    w.rename(alice, &o.file, done.version(), "by this one")
+    let version = w.current(alice, &o.file).await.max(version);
+    w.rename(alice, &o.file, version, "by this one")
         .await
         .expect(200);
+    w.share(alice, &o.folder, &o.admin, "viewer").await;
     let context = alice.context().unwrap();
     let read = far.call(&alice.token, after(reading(&o.file), &context));
     assert_eq!(name(&read.await.expect(200)), "by this one");

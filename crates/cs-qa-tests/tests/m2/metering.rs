@@ -75,6 +75,8 @@ async fn every_metric_of_the_contract_is_emitted() {
         "cs_authz_write_decision_seconds_count",
         "",
     );
+    // A share does change access, above the file here, and gives a context; a rename does not.
+    w.share(alice, &o.folder, &o.admin, "viewer").await;
     let context = alice.context().unwrap();
     let later = after(read.clone(), &context);
     w.with_token(0, &bob.token, later).await.expect(200);
@@ -127,13 +129,14 @@ async fn every_metric_of_the_contract_is_emitted() {
     let stale = value(&metrics, "cs_authz_stale_write_decisions_total", "");
     let waits = value(&metrics, "cs_authz_head_wait_seconds_count", "");
     let version = w.current(alice, &o.file).await;
+    w.settle(o.tenant).await;
     w.updater.stop().await;
-    let changed = w.rename(alice, &o.file, version, "newer").await.expect(200);
+    w.share(alice, &o.file, &o.admin, "viewer").await;
     let again = patch(
         &format!("/resources/{}", o.file),
         json!({ "name": "newest" }),
     );
-    let again = if_match(again.idem(&new_id()), changed.version());
+    let again = if_match(again.idem(&new_id()), version + 1);
     let restart = async {
         tokio::time::sleep(Duration::from_millis(300)).await;
         w.updater.start();
