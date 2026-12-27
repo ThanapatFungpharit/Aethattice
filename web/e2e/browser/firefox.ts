@@ -146,6 +146,8 @@ export interface FirefoxOptions {
 export class Firefox {
   readonly problems: PageProblem[] = [];
   readonly pages: Page[] = [];
+  /** The tab that was brought to the front last; unknown after a tab was opened or closed. */
+  front: Page | undefined;
   private readonly child: ChildProcess;
   private readonly screenshots: string;
   private bidi: Bidi | undefined;
@@ -292,6 +294,7 @@ export class Person {
     this.opened++;
     const page = new Page(this.browser, context, this.opened === 1 ? this.name : `${this.name} (tab ${this.opened})`);
     this.browser.pages.push(page);
+    this.browser.front = undefined;
     await page.resize(1280, 860);
     if (url !== undefined) await page.goto(url);
     return page;
@@ -350,6 +353,7 @@ export class Page {
   async close(): Promise<void> {
     await this.browser.send("browsingContext.close", { context: this.context });
     this.browser.pages.splice(this.browser.pages.indexOf(this), 1);
+    this.browser.front = undefined;
   }
 
   // ---- what the page shows ----
@@ -461,7 +465,15 @@ export class Page {
     ]);
   }
 
+  /** Brings the tab to the front: only the active window gets keys, and a person types into nothing else. */
+  private async activate(): Promise<void> {
+    if (this.browser.front === this) return;
+    await this.browser.send("browsingContext.activate", { context: this.context });
+    this.browser.front = this;
+  }
+
   private async actions(actions: readonly Params[]): Promise<void> {
+    await this.activate();
     await this.browser.send("input.performActions", { context: this.context, actions });
   }
 
@@ -504,6 +516,7 @@ export class Page {
 
   /** Chooses an option of a select with the arrow keys. */
   async choose(target: Target, option: string): Promise<void> {
+    await this.activate();
     await this.find(target);
     if (!(await this.run({ op: "focus", target }))) throw new Error(`${this.name}: ${label(target)} did not take the focus`);
     await this.press("Home");
@@ -516,6 +529,7 @@ export class Page {
 
   /** Gives `target` the focus, as Tab would. */
   async focus(target: Target): Promise<void> {
+    await this.activate();
     await this.find(target);
     if (!(await this.run({ op: "focus", target }))) throw new Error(`${this.name}: ${label(target)} did not take the focus`);
   }

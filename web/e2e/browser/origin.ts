@@ -28,6 +28,8 @@ export interface ApiRequest {
   readonly method: string;
   readonly path: string;
   readonly status: number;
+  /** Its Idempotency-Key. */
+  readonly key?: string;
 }
 
 /** An answer the server has given and the browser has not received yet. */
@@ -88,7 +90,7 @@ function certificate(domain: string, tmp: string): { key: Buffer; cert: Buffer }
 export class Origin {
   /** Port of the CONNECT proxy, for the browser's HTTPS proxy setting. */
   readonly proxyPort: number;
-  /** Every API request that was answered, in order. Paths only: neither headers nor bodies are kept. */
+  /** Every API request that was answered, in order. Of the headers only the Idempotency-Key is kept, and no body. */
   readonly requests: ApiRequest[];
   /** Hosts the browser asked for besides the domain. They were refused. */
   readonly refused: ReadonlySet<string>;
@@ -123,7 +125,8 @@ export class Origin {
         return;
       }
       forward(o, req, res, async (status) => {
-        requests.push({ at: Date.now(), method: req.method ?? "", path, status });
+        const key = req.headers["idempotency-key"];
+        requests.push({ at: Date.now(), method: req.method ?? "", path, status, ...(typeof key === "string" && { key }) });
         const i = holds.findIndex((h) => h.path === path);
         const [hold] = i >= 0 ? holds.splice(i, 1) : [];
         hold?.answered();

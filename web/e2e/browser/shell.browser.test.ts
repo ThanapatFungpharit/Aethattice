@@ -202,11 +202,14 @@ describe("the first administrator", () => {
     // The server has rotated the cookie; this browser never hears of it.
     await held.answered;
     await page.reload("none");
-    await page.until("the second refresh", () => Promise.resolve(origin.count(REFRESH_PATH, from) === 2 ? true : undefined));
+    await page.until("the second refresh", () => Promise.resolve(origin.count(REFRESH_PATH, from) >= 2 ? true : undefined));
     held.release();
     await page.find(heading("Account"));
     await page.sees(E2E.login);
-    expect(origin.requests.slice(from).filter((r) => r.path === REFRESH_PATH).map((r) => r.status)).toEqual([200, 200]);
+    // The page that goes away may still have tried again itself. Whoever tries, it is the same refresh.
+    const refreshes = origin.requests.slice(from).filter((r) => r.path === REFRESH_PATH);
+    expect(refreshes.map((r) => r.status)).toEqual(refreshes.map(() => 200));
+    expect(new Set(refreshes.map((r) => r.key)).size).toBe(1);
   });
 
   it("is signed in in a second tab too, also after a token refresh in either", async () => {
@@ -409,9 +412,15 @@ describe("sharing", () => {
     await member.reload();
     await member.find(heading("Docs"));
     await member.find(cell("Plans"));
-    // The member may add things, but neither share nor see what lies above.
     await newFolder(member, "From the member");
-    expect(await member.peek(button("Share", FOLDER_ACTIONS))).toBeUndefined();
+    // An editor sees who has access (`view_shares`), and changes nothing about it.
+    await share(member);
+    await member.sees("The member");
+    expect(await member.peek(PEOPLE)).toBeUndefined();
+    expect(await member.peek({ role: "combobox", within: SHARE })).toBeUndefined();
+    expect(await member.peek({ role: "checkbox", within: SHARE })).toBeUndefined();
+    await member.shoot("14b-share-dialog-read-only");
+    await closeShare(member);
   });
 
   it("refuses what the member may no longer do, on the page they have open", async () => {
@@ -470,7 +479,8 @@ describe("sharing", () => {
     await page.sees("Access is inherited again.");
     await closeShare(page);
     await page.find(heading("Plans"));
-    expect(await page.text()).not.toContain("Inheritance off");
+    // The page behind the dialog follows by itself.
+    await page.until("the notice to go away", async () => ((await page.text()).includes("Inheritance off") ? undefined : true));
     await member.goto(url(plans));
     await member.until("the folder to be open again", async () => {
       if ((await member.peek(heading("Plans"))) !== undefined) return true;
@@ -499,7 +509,7 @@ describe("sharing", () => {
 
 /** A resource page has an answer, whichever. */
 async function settledOrGone(p: Page): Promise<void> {
-  await p.until("an answer", () => p.peek({ role: "heading" }).then((h) => (h ? true : undefined)));
+  await p.until("an answer", () => p.peek({ role: "heading", within: { role: "main" } }).then((h) => (h ? true : undefined)));
 }
 
 describe("links", () => {
@@ -682,6 +692,8 @@ interface Expected {
   readonly page: RegExp;
   readonly text: RegExp;
   readonly why: string;
+  /** It depends on timing, so a run without it is fine too. */
+  readonly sometimes?: true;
 }
 
 const RESOURCE = String.raw`/api/v2/resources/[0-9a-f-]{36}`;
@@ -693,14 +705,18 @@ const status = (page: RegExp, method: string, path: string, code: number, why: s
 });
 
 const EXPECTED: readonly Expected[] = [
+  { kind: "failed-request", page: /./, text: /: NS_BINDING_ABORTED$/, why: "a page that was left or reloaded before the answer", sometimes: true },
+  { ...status(/^admin/, "GET", "/api/v2/admin/policy", 403, "the first user, before the server has made them an administrator"), sometimes: true },
+  status(/^member/, "GET", "/api/v2/admin/policy", 403, "the shell asks whether to offer the administration pages"),
+  status(/^visitor/, "GET", RESOURCE, 404, "a folder opened through a link that was deleted meanwhile"),
   status(/^admin/, "GET", RESOURCE, 409, "opening a folder that is in the trash"),
   status(/^admin/, "GET", RESOURCE, 404, "opening a folder that does not exist"),
   status(/^admin/, "POST", "/api/v2/admin/users", 401, "an administrative change after the step-up window"),
   status(/^member/, "GET", RESOURCE, 404, "a folder that is not shared with the member, or no longer"),
   status(/^member/, "GET", `${RESOURCE}/children`, 404, "sorting a folder after the share was removed"),
   status(/^member/, "POST", "/api/v2/resources", 403, "creating a folder after the role was lowered"),
-  status(/^visitor/, "POST", "/api/v2/link-access", 401, "a link that needs a password, without it and with a wrong one"),
-  status(/^(visitor|stranger)/, "POST", "/api/v2/link-access", 404, "a deleted link, and a member's link without being signed in"),
+  status(/^visitor/, "POST", "/api/v2/link-shares/open", 401, "a link that needs a password, without it and with a wrong one"),
+  status(/^(visitor|stranger)/, "POST", "/api/v2/link-shares/open", 404, "a deleted link, and a member's link without being signed in"),
 ];
 
 const show = (p: PageProblem): string => `${p.page}: ${p.kind}: ${p.text}`;
@@ -710,7 +726,7 @@ describe("the whole run", () => {
   it("had no page error, console error or refused request that is not explained above", () => {
     expect(firefox.problems.filter((p) => !EXPECTED.some((e) => covers(e, p))).map(show)).toEqual([]);
     // Every explanation is still needed.
-    expect(EXPECTED.filter((e) => !firefox.problems.some((p) => covers(e, p))).map((e) => e.why)).toEqual([]);
+    expect(EXPECTED.filter((e) => e.sometimes !== true && !firefox.problems.some((p) => covers(e, p))).map((e) => e.why)).toEqual([]);
     expect(origin.requests.filter((r) => r.status >= 500)).toEqual([]);
   });
 });
