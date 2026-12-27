@@ -16,7 +16,8 @@ const stack: CsDialog[] = [];
  * - role="dialog", aria-modal="true", labelled by its heading.
  * - On open, focus moves to the first slotted element with `autofocus`, else the first tabbable
  *   element in the body/footer, else the dialog itself. Tab/Shift+Tab cycle inside the dialog;
- *   focus that escapes (e.g. via pointer) is pulled back.
+ *   focus that escapes (e.g. via pointer) is pulled back, and so is focus that is lost because the element that had it
+ *   was removed (a button that is replaced by its result).
  * - Escape, the close button and a backdrop click request closing: a cancelable `cs-request-close`
  *   event is dispatched first; if not cancelled the dialog closes and fires `cs-close`.
  * - A dialog opened while another one is open (a step-up over the share dialog) lies above it and alone holds the
@@ -105,6 +106,14 @@ export class CsDialog extends LitElement {
     if (!this.open) return;
     if (stack.at(-1) === this && !e.composedPath().includes(this)) this.focusInitial();
   };
+  /** Keys pressed while nothing has the focus go to the document, past the listener on the host. */
+  private readonly onDocKeydown = (e: KeyboardEvent): void => {
+    if (stack.at(-1) === this && !e.composedPath().includes(this)) this.onKeydown(e);
+  };
+  /** Browsers tell nobody when the focused element is removed: the focus is then on the body. */
+  private readonly content = new MutationObserver(() => {
+    if (this.open && stack.at(-1) === this && document.activeElement === document.body) this.panel?.focus();
+  });
 
   constructor() {
     super();
@@ -116,6 +125,8 @@ export class CsDialog extends LitElement {
   override connectedCallback(): void {
     super.connectedCallback();
     document.addEventListener("focusin", this.onDocFocusIn);
+    document.addEventListener("keydown", this.onDocKeydown);
+    this.content.observe(this, { childList: true, subtree: true });
     if (this.open) this.enterStack();
     // Listening on the host catches keydown from both shadow content and slotted light-DOM content.
     this.addEventListener("keydown", this.onKeydown);
@@ -123,6 +134,8 @@ export class CsDialog extends LitElement {
 
   override disconnectedCallback(): void {
     document.removeEventListener("focusin", this.onDocFocusIn);
+    document.removeEventListener("keydown", this.onDocKeydown);
+    this.content.disconnect();
     this.leaveStack();
     this.removeEventListener("keydown", this.onKeydown);
     super.disconnectedCallback();

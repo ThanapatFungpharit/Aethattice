@@ -154,6 +154,7 @@ export class CsTextField extends LitElement {
         aria-errormessage=${this.error ? "error" : nothing}
         @input=${this.onInput}
         @change=${this.onChange}
+        @keydown=${this.onKeydown}
       />
       <div id="error" class="error" part="error" aria-live="polite">${this.error
           ? html`<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1L8 1Zm-.75 5v4h1.5V6h-1.5Zm0 5v1.5h1.5V11h-1.5Z" /></svg><span>${this.error}</span>`
@@ -163,6 +164,20 @@ export class CsTextField extends LitElement {
 
   private onInput(e: Event): void {
     this.value = (e.target as HTMLInputElement).value;
+  }
+
+  /**
+   * Enter submits the form, as in a native field: the inner input is in a shadow tree and belongs to no form.
+   * As with a native form, nothing happens while its submit button is disabled (or busy).
+   */
+  private onKeydown(e: KeyboardEvent): void {
+    if (e.key !== "Enter" || e.repeat || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+    const form = this.closest("form");
+    if (!form) return;
+    e.preventDefault();
+    const submit = form.querySelector<HTMLElement & { disabled: boolean; busy?: boolean }>('cs-button[type="submit"], button[type="submit"]');
+    if (submit?.disabled === true || submit?.busy === true) return;
+    form.requestSubmit();
   }
 
   private onChange(): void {
