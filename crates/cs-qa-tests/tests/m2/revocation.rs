@@ -290,10 +290,12 @@ async fn measure_role(w: &World, who: &U, ask: &Req, by: &U, lower: Req) -> Samp
             let answer = w.with_token(1, &who.token, ask.clone()).await;
             match answer.status {
                 200 => allowed += 1,
+                // Without a pause, these requests use up the limit of listings.
                 403 | 503 => return (t0.elapsed(), allowed, answer.status == 503),
                 _ => panic!("{}", answer.text()),
             }
             assert!(t0.elapsed() < limit, "never refused");
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
     let (delivery, application, (denial, allowed_after, stale)) =

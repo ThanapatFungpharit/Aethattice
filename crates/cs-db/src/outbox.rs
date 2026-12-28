@@ -388,7 +388,8 @@ impl OutboxActivity {
             let rows = rows.clone();
             Box::pin(async move {
                 sqlx::query(
-                    "DELETE FROM outbox_activity a \
+                    "/*+ Leading((p a)) YbBatchedNL(p a) IndexScan(a outbox_activity_pkey) */ \
+                     DELETE FROM outbox_activity a \
                      USING unnest($1::uuid[], $2::int[], $3::bigint[]) AS p (tenant, part, applied) \
                      WHERE a.tenant_id = p.tenant AND a.partition = p.part \
                      AND a.last_sequence <= p.applied",

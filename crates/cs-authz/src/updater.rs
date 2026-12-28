@@ -175,7 +175,7 @@ impl Updater {
             // Half of the time that is left belongs to what cannot be applied together, which is
             // where the revocations are.
             let half = Instant::now() + end.saturating_duration_since(Instant::now()) / 2;
-            let done = match self.together(group, half, &mut cycle).await {
+            let done = match self.together(group, half, end, &mut cycle).await {
                 Err(AuthzError::Writer(WriterError::Lost)) => return Err(WriterError::Lost),
                 Err(error) => {
                     // The turns find out whose trouble it is.
@@ -185,6 +185,8 @@ impl Updater {
                 Ok(done) => done,
             };
             worked |= done.alone.len() < done.reached;
+            // What follows the event that needs the turn can be applied together again.
+            let most = if group.len() > 1 { 1 } else { EVENTS_PER_TURN };
             let mut reached = done.reached;
             for (turn, place) in done.alone.into_iter().enumerate() {
                 if turn > 0 && Instant::now() >= end {
@@ -192,7 +194,7 @@ impl Updater {
                     break;
                 }
                 let (key, last_sequence) = group[place];
-                match self.turn(key, last_sequence, end, &mut cycle).await {
+                match self.turn(key, last_sequence, most, end, &mut cycle).await {
                     Ok(()) => {
                         worked = true;
                         self.stopped.remove(&key);
@@ -223,10 +225,11 @@ impl Updater {
     }
 
     /// Apply what can be applied together of the partitions in `group`, at least one event if there
-    /// is such, and begin nothing after `end`.
+    /// is such, and begin nothing after `end`, or after `half` when a partition needs a turn.
     async fn together(
         &mut self,
         group: &[(PartitionKey, i64)],
+        half: Instant,
         end: Instant,
         cycle: &mut Cycle,
     ) -> Result<Together, AuthzError> {
@@ -247,7 +250,12 @@ impl Updater {
                 events.extend(waiting.into_iter().map(|waiting| (number, waiting)));
             }
             let mut events = events.into_iter().peekable();
-            while events.peek().is_some() && (cycle.applied == 0 || Instant::now() < end) {
+            while events.peek().is_some() {
+                let alone = !done.alone.is_empty() || queues.iter().any(|queue| queue.alone);
+                let end = if alone { half } else { end };
+                if cycle.applied > 0 && Instant::now() >= end {
+                    break;
+                }
                 let batch: Vec<_> = events
                     .by_ref()
                     .filter(|(number, _)| !queues[*number].alone)
@@ -447,9 +455,8 @@ impl Updater {
                         outcomes.push(Outcome::Applied);
                     }
                     several.flush(tx).await?;
-                    for (position, count) in reached.into_values() {
-                        advance(tx, &domain, position, count).await?;
-                    }
+                    let reached: Vec<_> = reached.into_values().collect();
+                    advance(tx, &domain, &reached).await?;
                     outcomes.resize(events.len(), Outcome::NotTried);
                     Ok(outcomes)
                 })
@@ -458,33 +465,35 @@ impl Updater {
             .map_err(given_up)
     }
 
-    /// Apply up to [`EVENTS_PER_TURN`] events of one partition, at least one and no more after `end`,
+    /// Apply up to `most` events of one partition, at least one and no more after `end`,
     /// and drop its activity row when all are applied.
     async fn turn(
         &mut self,
         key: PartitionKey,
         last_sequence: i64,
+        most: i64,
         end: Instant,
         cycle: &mut Cycle,
     ) -> Result<(), AuthzError> {
         let (index, tenant, partition) = key;
         let source = &self.sources[index].clone();
         let mut applied = self.applied(source, tenant, partition).await?;
-        let (records, gap) = match next_events(source, tenant, partition, applied).await {
-            // The events before the gap are good.
-            Err(DbError::OutboxGap { expected, .. }) if expected > applied + 1 => {
-                let before = expected - applied - 1;
-                let records = Outbox::read(&source.pool, tenant, partition, applied, before)
-                    .await
-                    .inspect_err(|_| cycle.polled = false)?;
-                (records, Some(expected))
-            }
-            Err(error) => {
-                cycle.polled &= matches!(error, DbError::OutboxGap { .. });
-                return Err(error.into());
-            }
-            Ok(records) => (records, None),
-        };
+        let (records, gap) =
+            match Outbox::read(&source.pool, tenant, partition, applied, most).await {
+                // The events before the gap are good.
+                Err(DbError::OutboxGap { expected, .. }) if expected > applied + 1 => {
+                    let before = expected - applied - 1;
+                    let records = Outbox::read(&source.pool, tenant, partition, applied, before)
+                        .await
+                        .inspect_err(|_| cycle.polled = false)?;
+                    (records, Some(expected))
+                }
+                Err(error) => {
+                    cycle.polled &= matches!(error, DbError::OutboxGap { .. });
+                    return Err(error.into());
+                }
+                Ok(records) => (records, None),
+            };
         for record in &records {
             self.apply(source, record).await?;
             applied = record.sequence;
@@ -577,7 +586,7 @@ impl Updater {
                 Box::pin(async move {
                     let (plan, records, domain) = writes.as_ref();
                     writer.fence(tx).await?;
-                    advance(tx, domain, position, 1).await?;
+                    advance(tx, domain, &[(position, 1)]).await?;
                     plan.write(tx, position).await?;
                     feed::append(tx, records).await
                 })
@@ -768,42 +777,54 @@ impl Provisioning {
     }
 }
 
-async fn next_events(
-    source: &SourceDomain,
-    tenant: Uuid,
-    partition: i32,
-    applied: i64,
-) -> Result<Vec<OutboxRecord>, DbError> {
-    Outbox::read(&source.pool, tenant, partition, applied, EVENTS_PER_TURN).await
-}
-
-/// Move the partition's applied position to `position`, which must be `count` after the present one.
+/// Move applied positions to those given, each of which must be so many after the present one of its
+/// partition. No partition is given twice.
 async fn advance(
     tx: &mut cs_db::DomainTx,
     domain: &str,
-    position: Position,
-    count: i64,
+    positions: &[(Position, i64)],
 ) -> Result<(), DbError> {
-    let before = position.sequence - count;
-    let mut query = sqlx::query(if before == 0 {
-        "INSERT INTO applied_positions (tenant_id, source_domain, source_cluster, partition, \
-         sequence) VALUES ($1, $2, $3, $4, $5) \
-         ON CONFLICT (tenant_id, source_domain, source_cluster, partition) DO NOTHING"
-    } else {
-        "UPDATE applied_positions SET sequence = $5 WHERE tenant_id = $1 AND source_domain = $2 \
-         AND source_cluster = $3 AND partition = $4 AND sequence = $6"
-    })
-    .bind(position.tenant)
-    .bind(domain)
-    .bind(position.cluster)
-    .bind(position.partition)
-    .bind(position.sequence);
-    if before != 0 {
-        query = query.bind(before);
-    }
-    let advanced = query.execute(tx.conn()).await?.rows_affected();
-    if advanced != 1 {
-        return Err(WriterError::Superseded.into());
+    let is_first = |one: &&(Position, i64)| one.0.sequence == one.1;
+    let (first, later): (Vec<&(Position, i64)>, Vec<_>) = positions.iter().partition(is_first);
+    for (rows, statement) in [
+        (
+            first,
+            "INSERT INTO applied_positions (tenant_id, source_domain, source_cluster, partition, \
+             sequence) SELECT p.tenant, $1, p.cluster, p.part, p.after \
+             FROM unnest($2::uuid[], $3::uuid[], $4::int[], $5::bigint[], $6::bigint[]) \
+             AS p (tenant, cluster, part, before, after) \
+             ON CONFLICT (tenant_id, source_domain, source_cluster, partition) DO NOTHING",
+        ),
+        (
+            later,
+            "/*+ Leading((p a)) YbBatchedNL(p a) IndexScan(a applied_positions_pkey) */ \
+             UPDATE applied_positions a SET sequence = p.after \
+             FROM unnest($2::uuid[], $3::uuid[], $4::int[], $5::bigint[], $6::bigint[]) \
+             AS p (tenant, cluster, part, before, after) \
+             WHERE a.tenant_id = p.tenant AND a.source_domain = $1 \
+             AND a.source_cluster = p.cluster AND a.partition = p.part AND a.sequence = p.before",
+        ),
+    ] {
+        if rows.is_empty() {
+            continue;
+        }
+        let tenants: Vec<Uuid> = rows.iter().map(|row| row.0.tenant).collect();
+        let clusters: Vec<Uuid> = rows.iter().map(|row| row.0.cluster).collect();
+        let before: Vec<i64> = rows.iter().map(|row| row.0.sequence - row.1).collect();
+        let after: Vec<i64> = rows.iter().map(|row| row.0.sequence).collect();
+        let advanced = sqlx::query(statement)
+            .bind(domain)
+            .bind(tenants)
+            .bind(clusters)
+            .bind(rows.iter().map(|row| row.0.partition).collect::<Vec<_>>())
+            .bind(before)
+            .bind(after)
+            .execute(tx.conn())
+            .await?
+            .rows_affected();
+        if advanced != rows.len() as u64 {
+            return Err(WriterError::Superseded.into());
+        }
     }
     Ok(())
 }

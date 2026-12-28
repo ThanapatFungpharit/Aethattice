@@ -276,7 +276,8 @@ pub fn unlimited(opts: Opts) -> Opts {
         .with(PolicyKey::RateLimitLinkOpenPerSourcePerMin, 1_000)
 }
 
-/// Create files for `time` with `writers` at once; each has its folder from `folders`.
+/// Create files for `time` with `writers` at once; each has its folder from `folders`. What is refused
+/// because the projection is behind goes on record.
 async fn write_for(
     w: &World,
     user: &U,
@@ -284,22 +285,35 @@ async fn write_for(
     writers: usize,
     time: Duration,
 ) -> Vec<Duration> {
-    let times = Mutex::new(Vec::new());
-    let end = Instant::now() + time;
+    let (times, refused) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+    let began = Instant::now();
+    let end = began + time;
     let one = async |n: usize| {
         while Instant::now() < end {
             let parent = &folders[n % folders.len()];
             let body = json!({ "parent_id": parent, "type": "drive.file", "name": "n" });
-            let began = Instant::now();
+            let asked = Instant::now();
             let request = post("/resources", body).idem(&new_id());
             let made: R = w.with_token(n % w.nodes.len(), &user.token, request).await;
-            assert!([201, 202, 429].contains(&made.status), "{}", made.text());
-            if made.status == 201 {
-                fx::lock(&times).push(began.elapsed());
+            match made.status {
+                201 => fx::lock(&times).push(asked.elapsed()),
+                202 | 429 => {}
+                503 => {
+                    fx::lock(&refused).push(ms(began.elapsed()));
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                _ => panic!("{}", made.text()),
             }
         }
     };
     join_all((0..writers).map(one)).await;
+    let refused = refused.into_inner().unwrap();
+    if let (Some(first), Some(last)) = (refused.first(), refused.last()) {
+        record(&format!(
+            "refused while writing: {} of {writers} writers, from {first:.0} to {last:.0} ms",
+            refused.len()
+        ));
+    }
     times.into_inner().unwrap()
 }
 
@@ -474,12 +488,90 @@ async fn one_folder_against_many() {
     assert!(kept, "a budget was missed, see the lines above");
 }
 
+/// How long a change of a folder waits for `CS_QA_WRITERS` (default 16) who create files in it:
+/// taking back a share must not wait for a gap between them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "load measurement; command in the module documentation"]
+async fn changes_of_a_busy_folder() {
+    let Some(w) = World::new(unlimited(Opts::timed(1))).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    let writers = from_env("CS_QA_WRITERS", 16);
+    let folders = [o.folder.clone()];
+    let mut shares = Vec::new();
+    for _ in 0..20 {
+        let user = w.user(o.tenant, &fx::uniq("user"), MEMBER).await;
+        shares.push(w.share(&o.alice, &o.folder, &user, "viewer").await);
+    }
+    w.settle(o.tenant).await;
+    let changing = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let began = Instant::now();
+        let mut revokes = Vec::new();
+        for share in &shares {
+            let path = format!("/resources/{}/shares/{share}", o.folder);
+            let asked = Instant::now();
+            w.by(&o.alice, delete(&path)).await.expect(200);
+            revokes.push(asked.elapsed());
+            if began.elapsed() > Duration::from_secs(50) {
+                break;
+            }
+        }
+        revokes
+    };
+    let began = Instant::now();
+    let watching = async {
+        let positions = |table: &str, column: &str, only: &str| {
+            format!(
+                "SELECT partition || ':' || {column} FROM {table} WHERE tenant_id = '{}' {only}",
+                o.tenant
+            )
+        };
+        let heads = positions("outbox_counters", "(next_sequence - 1)", "");
+        let applied = positions(
+            "applied_positions",
+            "sequence",
+            "AND source_domain = 'resources'",
+        );
+        let parse = |rows: Vec<String>| -> HashMap<i32, i64> {
+            let one = |row: &String| {
+                let (partition, at) = row.split_once(':').unwrap();
+                (partition.parse().unwrap(), at.parse().unwrap())
+            };
+            rows.iter().map(one).collect()
+        };
+        while began.elapsed() < Duration::from_secs(20) {
+            let head = parse(w.texts(DomainId::Resources, &heads).await);
+            let applied = parse(w.texts(DomainId::Authz, &applied).await);
+            let mut behind: Vec<(i64, i32)> = head
+                .iter()
+                .map(|(p, at)| (at - applied.get(p).copied().unwrap_or(0), *p))
+                .collect();
+            behind.sort_unstable();
+            eprintln!("BEHIND {:.0} {behind:?}", ms(began.elapsed()));
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    };
+    let writing = write_for(&w, &o.alice, &folders, writers, Duration::from_secs(20));
+    let (mut revokes, mut writes, ()) = tokio::join!(changing, writing, watching);
+    report(
+        &format!("busy_folder writers={writers} creations"),
+        &mut writes,
+    );
+    report(
+        &format!("busy_folder writers={writers} revoke_share"),
+        &mut revokes,
+    );
+    w.finish().await;
+}
+
 /// Number 6: a tenant takes back many shares while another one writes. The p99 of the other one
 /// stays within the bound of row 26-3: five times its p99 alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "load measurement; command in the module documentation"]
 async fn mass_revocation_beside_another_tenant() {
-    let Some(w) = World::new(Opts::timed(2)).await else {
+    let Some(w) = World::new(unlimited(Opts::timed(2))).await else {
         return;
     };
     let (a, b) = (scn::org(&w).await, scn::org(&w).await);
@@ -520,6 +612,8 @@ async fn mass_revocation_beside_another_tenant() {
     ));
     report("mass_revocation other_tenant_beside", &mut beside);
     let [alone, beside] = [&mut alone, &mut beside].map(|times| ms(percentile(times, 0.99)));
+    let refused = refused.load(Ordering::SeqCst);
+    assert_eq!(refused, 0, "not a mass revocation");
     let kept = judge(
         "mass revocation: the other tenant's p99 / its p99 alone",
         beside / alone,

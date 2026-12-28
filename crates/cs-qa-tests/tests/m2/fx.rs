@@ -2059,15 +2059,20 @@ pub fn scan_text(log: &str) -> Vec<String> {
     let mut secrets = m1fx::secrets_snapshot();
     secrets.sort_by(|a, b| a.1.cmp(&b.1));
     secrets.dedup_by(|a, b| a.1 == b.1);
-    // In parts: one expression over tens of thousands of secrets takes too much memory.
+    // In parts, and of long ones only the end: one expression over tens of thousands of secrets takes
+    // too much memory. The end of a token is its signature, which no other one has.
+    let end = |secret: &str| {
+        let from = secret.len().saturating_sub(100);
+        secret.get(from..).unwrap_or(secret).to_owned()
+    };
     for some in secrets.chunks(2_000) {
-        let any: Vec<String> = some.iter().map(|(_, v)| regex::escape(v)).collect();
+        let any: Vec<String> = some.iter().map(|(_, v)| regex::escape(&end(v))).collect();
         let any = regex::RegexBuilder::new(&any.join("|"))
             .size_limit(1 << 28)
             .build()
             .unwrap();
         for hit in any.find_iter(log).take(20) {
-            let kind = some.iter().find(|(_, value)| value == hit.as_str());
+            let kind = some.iter().find(|(_, value)| end(value) == hit.as_str());
             let kind = kind.map_or("a secret", |(kind, _)| kind);
             found.push(format!("{kind} after {:?}", before(hit.start())));
         }
