@@ -247,9 +247,15 @@ async fn a_change_of_a_busy_folder_goes_first() {
     let change = async {
         let mut worst = Duration::ZERO;
         for _ in 0..3 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let before = written.load(Ordering::SeqCst);
-            assert!(before > 0, "nobody writes");
+            // Everybody is at it, however slow the host is.
+            let goal = written.load(Ordering::SeqCst) + below.len();
+            let busy = async {
+                while written.load(Ordering::SeqCst) < goal {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let busy = tokio::time::timeout(3 * PLENTY, busy).await;
+            busy.expect("nobody writes");
             let began = Instant::now();
             write(folder, Duration::ZERO).await;
             worst = worst.max(began.elapsed());
@@ -290,7 +296,17 @@ async fn a_change_of_a_busy_folder_goes_first() {
         let waits = waiting::others_wait(resources, tenant, &folder, me);
         waits.await.unwrap()
     };
-    assert!(!waits(Uuid::nil()).await, "the change is done");
+    let nobody_waits = async || {
+        let gone = async {
+            while waits(Uuid::nil()).await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        // Less than a note lasts by itself.
+        let gone = tokio::time::timeout(Duration::from_millis(2_500), gone).await;
+        gone.expect("a note outlives its change");
+    };
+    nobody_waits().await;
     waiting::announce(resources, tenant, &[folder.into_uuid()], dead, lasts)
         .await
         .unwrap();
@@ -323,8 +339,7 @@ async fn a_change_of_a_busy_folder_goes_first() {
         })
     });
     assert!(given_up.await.is_err());
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!waits(Uuid::nil()).await, "nobody waits any more");
+    nobody_waits().await;
     env.domains.cleanup().await;
 }
 
@@ -444,11 +459,10 @@ async fn a_revocation_waits_for_a_write_that_already_holds_its_rows() {
     let writes = env.impatient();
     let (tenant, owner) = (env.tenant, env.owner);
     let (locked, mut is_locked) = tokio::sync::mpsc::unbounded_channel();
-    let committed = AtomicUsize::new(0);
     let needs = [Need::new(nested, "edit")];
     let none = ConsistencyVector::new();
     let write = async {
-        let result = writes
+        writes
             .run(tenant, env.owner(), &needs, &none, |tx, fence| {
                 let locked = locked.clone();
                 Box::pin(async move {
@@ -459,21 +473,32 @@ async fn a_revocation_waits_for_a_write_that_already_holds_its_rows() {
                     Ok(written)
                 })
             })
-            .await;
-        committed.fetch_add(1, Ordering::SeqCst);
-        result
+            .await
     };
     let revoke = async {
         let first = tokio::time::timeout(PLENTY, is_locked.recv());
         first.await.unwrap().unwrap();
-        env.trash(folder).await;
-        committed.load(Ordering::SeqCst)
+        // Its transaction reads the row of the write once it has its own lock: what it sees there
+        // was committed before it.
+        env.system(move |tx, ctx| {
+            Box::pin(async move {
+                hierarchy::trash(tx, &ctx, folder, None).await?;
+                let sql = "SELECT name FROM resources WHERE tenant_id = $1 AND resource_id = $2";
+                let name: String = sqlx::query_scalar(sql)
+                    .bind(ctx.tenant.as_uuid())
+                    .bind(nested.as_uuid())
+                    .fetch_one(tx.conn())
+                    .await?;
+                Ok(name)
+            })
+        })
+        .await
     };
     // Either the write was first, or the database aborted it for the revocation and the fence
     // stopped its repetition. It never commits after the revocation.
-    let (written, writes_before) = tokio::join!(write, revoke);
+    let (written, seen) = tokio::join!(write, revoke);
     match written {
-        Ok(_) => assert_eq!(writes_before, 1, "the revocation did not wait"),
+        Ok(_) => assert_eq!(seen, "B", "the revocation did not wait"),
         Err(error) => assert_eq!(problem::<()>(Err(error)), behind()),
     }
     env.domains.cleanup().await;

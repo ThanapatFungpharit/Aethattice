@@ -340,7 +340,7 @@ Every resource-sourced revocation updates one of those rows (it bumps `acl_versi
 | `until` | When the note stops counting, by the database's clock: 3 s ahead, renewed while the wait goes on |
 
 - Every write of a request or a saga looks, after its decision and before its transaction, for notes of others on the rows of its decision. If there is one, it holds no lock yet, looks again every 25 ms until they are gone, for at most 1 s, and then decides again at the current heads of the resources domain, because the change has probably outdated the decision. D_w counts from the new decision.
-- The note is removed when the transaction is over, and also when the request is given up before that. After a crash it ends by itself, 3 s after it was last renewed; the expiry pass deletes such rows once a minute.
+- The note is removed right after the transaction, in the background so that no answer waits for it, and also when the request is given up before that. After a crash it ends by itself, 3 s after it was last renewed; the expiry pass deletes such rows once a minute.
 - Writes of the system (`Authority::System`) do not look for notes. The end of an expired share leaves one like any other change.
 - A write to another domain (§8.6) does not look for notes either: it locks no resource.
 - It is a courtesy and never a condition: correctness rests on the row locks and the comparison above. A note that cannot be written costs waiting time only. A write that cannot look for notes fails, as it does when it cannot read anything else in its own domain. It works between any number of nodes, because it is in the database.

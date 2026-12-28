@@ -10,6 +10,7 @@ use cs_db::{DbError, DomainPool};
 use futures::future::{Either, select};
 use std::pin::pin;
 use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 /// A change that has not come through after this time asks others to let it go first.
@@ -28,69 +29,71 @@ pub async fn go_first<T>(
 ) -> T {
     let mut work = pin!(work);
     let mut notes = Notes {
-        pool,
+        pool: pool.clone(),
         tenant,
         me,
         on: Vec::new(),
+        noting: None,
     };
-    let mut renewed = Instant::now();
-    let result = loop {
+    loop {
         let pause = pin!(tokio::time::sleep(PATIENCE));
-        if let Either::Left((result, _)) = select(work.as_mut(), pause).await {
-            break result;
+        match select(work.as_mut(), pause).await {
+            Either::Left((result, _)) => return result,
+            Either::Right(_) => notes.keep(changes()),
         }
-        let changes = changes();
-        if changes.is_empty() || (changes == notes.on && renewed.elapsed() < ASKS_FOR / 2) {
-            continue;
-        }
-        notes.on.clone_from(&changes);
-        renewed = Instant::now();
-        let noting = pin!(announce(pool, tenant, &changes, me, ASKS_FOR));
-        let (done, noted) = match select(work.as_mut(), noting).await {
-            // The note may be on its way, so it cannot be taken back before it is there.
-            Either::Left((result, noting)) => (Some(result), noting.await),
-            Either::Right((noted, _)) => (None, noted),
-        };
-        if let Err(error) = noted {
-            tracing::warn!(%error, "a waiting change could not be announced");
-        }
-        if let Some(result) = done {
-            break result;
-        }
-    };
-    let on = std::mem::take(&mut notes.on);
-    if !on.is_empty() {
-        forget(pool, tenant, on, me).await;
     }
-    result
 }
 
-/// The notes of a change that has not ended.
-struct Notes<'a> {
-    pool: &'a DomainPool,
+/// The notes of a change. They go when this is dropped, in the background: neither the answer to a
+/// request waits for that, nor does it matter whether the request was given up.
+struct Notes {
+    pool: DomainPool,
     tenant: TenantId,
     me: Uuid,
     on: Vec<Uuid>,
+    /// When the last note began, and the task that writes it.
+    noting: Option<(Instant, JoinHandle<()>)>,
 }
 
-impl Drop for Notes<'_> {
-    /// The request was given up, by a client that went away for example.
-    fn drop(&mut self) {
-        let on = std::mem::take(&mut self.on);
-        if on.is_empty() {
+impl Notes {
+    /// Have a note on each of `changes` that does not end soon.
+    fn keep(&mut self, changes: Vec<Uuid>) {
+        if let Some((since, task)) = &self.noting
+            && (!task.is_finished() || (changes == self.on && since.elapsed() < ASKS_FOR / 2))
+        {
             return;
         }
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let (pool, tenant, me) = (self.pool.clone(), self.tenant, self.me);
-            runtime.spawn(async move { forget(&pool, tenant, on, me).await });
+        if changes.is_empty() {
+            return;
         }
+        self.on.clone_from(&changes);
+        let (pool, tenant, me) = (self.pool.clone(), self.tenant, self.me);
+        let task = tokio::spawn(async move {
+            if let Err(error) = announce(&pool, tenant, &changes, me, ASKS_FOR).await {
+                tracing::warn!(%error, "a waiting change could not be announced");
+            }
+        });
+        self.noting = Some((Instant::now(), task));
     }
 }
 
-async fn forget(pool: &DomainPool, tenant: TenantId, on: Vec<Uuid>, me: Uuid) {
-    if let Err(error) = withdraw(pool, tenant, &on, me).await {
-        // It ends by itself.
-        tracing::warn!(%error, "a waiting change could not be withdrawn");
+impl Drop for Notes {
+    fn drop(&mut self) {
+        let Some((_, noting)) = self.noting.take() else {
+            return;
+        };
+        let (pool, tenant, me) = (self.pool.clone(), self.tenant, self.me);
+        let on = std::mem::take(&mut self.on);
+        // Without a runtime the process is ending, and the notes end by themselves.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                // It cannot be taken back before it is there.
+                let _ = noting.await;
+                if let Err(error) = withdraw(&pool, tenant, &on, me).await {
+                    tracing::warn!(%error, "a waiting change could not be withdrawn");
+                }
+            });
+        }
     }
 }
 
