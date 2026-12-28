@@ -19,10 +19,14 @@ use cs_resources::fence::Authority;
 use cs_resources::folder::BucketingPolicy;
 use cs_resources::hierarchy::{self, NewResource, Written};
 use cs_resources::model::SpaceKind;
+use cs_resources::waiting;
+use futures::future::join_all;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
 use support::{Env, PLENTY, context, drain, name, source};
 
 /// Code and `errors[]` code.
@@ -197,6 +201,88 @@ async fn an_outdated_decision_is_taken_again_once_the_projection_has_the_change(
     let (written, ()) = tokio::join!(write, catch_up);
     assert_eq!(written.unwrap().resource.name, "B");
     assert!(runs.load(Ordering::SeqCst) >= 2);
+    env.domains.cleanup().await;
+}
+
+/// Writers below a folder lock it shared without a gap. A change of the folder does not wait for them
+/// to end, and one that has died holds nobody up for long.
+#[tokio::test]
+async fn a_change_of_a_busy_folder_goes_first() {
+    let Some(mut env) = Env::new().await else {
+        return;
+    };
+    let space = env.create("core.space", None).await;
+    let folder = env.create("drive.folder", Some(space)).await;
+    let mut below = Vec::new();
+    for _ in 0..6 {
+        below.push(env.create("drive.folder", Some(folder)).await);
+    }
+    drain(&mut env.updater).await;
+    let writes = env.writes(PLENTY, PLENTY);
+    let (tenant, owner, principal) = (env.tenant, env.owner, env.owner());
+    let none = ConsistencyVector::new();
+    let over = AtomicBool::new(false);
+    let written = AtomicUsize::new(0);
+    let write = async |resource: ResourceId, holds: Duration| {
+        let needs = [Need::new(resource, "edit")];
+        let done = writes.run(tenant, principal, &needs, &none, |tx, fence| {
+            Box::pin(async move {
+                let ctx = context(tenant, owner, Authority::Decided(&fence));
+                let done = hierarchy::rename(tx, &ctx, resource, &name("B"), None).await;
+                tokio::time::sleep(holds).await;
+                done
+            })
+        });
+        done.await.unwrap();
+    };
+    let busy = async |resource: ResourceId| {
+        while !over.load(Ordering::SeqCst) {
+            write(resource, Duration::from_millis(300)).await;
+            written.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let change = async {
+        let mut worst = Duration::ZERO;
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let before = written.load(Ordering::SeqCst);
+            assert!(before > 0, "nobody writes");
+            let began = Instant::now();
+            write(folder, Duration::ZERO).await;
+            worst = worst.max(began.elapsed());
+        }
+        over.store(true, Ordering::SeqCst);
+        worst
+    };
+    let updating = async {
+        while !over.load(Ordering::SeqCst) {
+            drain(&mut env.updater).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let all = join_all(below.iter().map(|id| busy(*id)));
+    let (worst, _, ()) = tokio::join!(change, all, updating);
+    drain(&mut env.updater).await;
+    assert!(worst < Duration::from_secs(3), "waited {worst:?}");
+
+    let resources = env.domains.pool(&DomainId::Resources);
+    let dead = space.into_uuid();
+    let lasts = Duration::from_secs(60);
+    let waits = async |me| {
+        let folder = [folder.into_uuid()];
+        let waits = waiting::others_wait(resources, tenant, &folder, me);
+        waits.await.unwrap()
+    };
+    assert!(!waits(Uuid::nil()).await, "the change is done");
+    waiting::announce(resources, tenant, folder, dead, lasts)
+        .await
+        .unwrap();
+    assert!(waits(Uuid::nil()).await && !waits(dead).await);
+    let began = Instant::now();
+    write(below[0], Duration::ZERO).await;
+    let held_up = began.elapsed();
+    assert!(held_up >= Duration::from_secs(1), "{held_up:?}");
+    assert!(held_up < Duration::from_secs(4), "{held_up:?}");
     env.domains.cleanup().await;
 }
 
