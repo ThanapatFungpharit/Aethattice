@@ -15,6 +15,7 @@ use crate::hierarchy::{self, NewResource, WriteContext};
 use crate::model::{self, Lock, Resource, ResourceState, SpaceKind};
 use crate::name::ResourceName;
 use crate::types;
+use crate::waiting;
 use cs_common::error::{Error as PlatformError, ErrorCode};
 use cs_common::id::{OperationId, PrincipalId, ResourceId, TenantId};
 use cs_common::idempotency::IdempotencyKey;
@@ -302,6 +303,7 @@ impl SagaDefinition for CreationSaga {
                     None => (None, "create_space"),
                 }],
                 context: input.context,
+                waiter: ctx.operation_id.into_uuid(),
                 again,
             };
             let fence = self.authorizer.authorize(request).await;
@@ -311,6 +313,18 @@ impl SagaDefinition for CreationSaga {
 
     fn is_outdated(&self, error: &DbError) -> bool {
         ResourceError::is_stale(error)
+    }
+
+    fn around<'c>(
+        &'c self,
+        ctx: &'c StepContext,
+        pool: &'c DomainPool,
+        work: BoxFuture<'c, Result<Option<StepDone>, DbError>>,
+    ) -> BoxFuture<'c, Result<Option<StepDone>, DbError>> {
+        Box::pin(async move {
+            let me = ctx.operation_id.into_uuid();
+            waiting::go_first(pool, ctx.tenant_id, me, fence_of(ctx)?, work).await
+        })
     }
 
     fn before_commit(&self, ctx: &StepContext) -> Result<(), DbError> {

@@ -5,38 +5,90 @@
 //! leaves a note after a while, and writes that are about to begin let it go first. Every statement
 //! here is a transaction of its own: nobody holds a lock while waiting.
 
-use cs_common::id::{ResourceId, TenantId};
+use crate::fence::Fence;
+use cs_common::id::TenantId;
 use cs_db::{DbError, DomainPool};
-use std::time::Duration;
+use futures::future::{Either, select};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// Note for `lasts` that `waiter` waits to change `resource`, and drop what others left behind.
+/// A change that has not come through after this time asks others to let it go first.
+const PATIENCE: Duration = Duration::from_millis(100);
+/// For how long it asks at a time. What a crash leaves behind holds others up no longer than this.
+const ASKS_FOR: Duration = Duration::from_secs(3);
+
+/// Run `work`, a transaction on the decision `fence`. While it waits, others let it go first at the
+/// rows it changes. `me`: who waits, as given with the decision.
+pub async fn go_first<T>(
+    pool: &DomainPool,
+    tenant: TenantId,
+    me: Uuid,
+    fence: &Fence,
+    work: impl Future<Output = T>,
+) -> T {
+    let asked = AtomicBool::new(false);
+    let asking = async {
+        let mut noted = (Vec::new(), Instant::now());
+        loop {
+            tokio::time::sleep(PATIENCE).await;
+            let changes = fence.changed();
+            if changes.is_empty() || (changes == noted.0 && noted.1.elapsed() < ASKS_FOR / 2) {
+                continue;
+            }
+            asked.store(true, Ordering::SeqCst);
+            match announce(pool, tenant, &changes, me, ASKS_FOR).await {
+                Ok(()) => noted = (changes, Instant::now()),
+                Err(error) => tracing::warn!(%error, "a waiting change could not be announced"),
+            }
+        }
+    };
+    let result = {
+        let (work, asking) = (pin!(work), pin!(asking));
+        match select(work, asking).await {
+            Either::Left((result, _)) => result,
+            Either::Right((never, _)) => never,
+        }
+    };
+    if asked.load(Ordering::SeqCst)
+        && let Err(error) = withdraw(pool, tenant, &fence.changed(), me).await
+    {
+        // It ends by itself.
+        tracing::warn!(%error, "a waiting change could not be withdrawn");
+    }
+    result
+}
+
+/// Note for `lasts` that `waiter` waits to change `resources`, and drop what others left behind.
 pub async fn announce(
     pool: &DomainPool,
     tenant: TenantId,
-    resource: ResourceId,
+    resources: &[Uuid],
     waiter: Uuid,
     lasts: Duration,
 ) -> Result<(), DbError> {
-    let (tenant, resource) = (tenant.into_uuid(), resource.into_uuid());
+    let (tenant, resources) = (tenant.into_uuid(), resources.to_vec());
     let seconds = lasts.as_secs_f64();
     pool.transaction(move |tx| {
+        let resources = resources.clone();
         Box::pin(async move {
             sqlx::query(
                 "DELETE FROM waiting_changes \
-                 WHERE tenant_id = $1 AND resource_id = $2 AND until < now()",
+                 WHERE tenant_id = $1 AND resource_id = ANY($2) AND until < now()",
             )
             .bind(tenant)
-            .bind(resource)
+            .bind(&resources)
             .execute(tx.conn())
             .await?;
             sqlx::query(
                 "INSERT INTO waiting_changes (tenant_id, resource_id, waiter, until) \
-                 VALUES ($1, $2, $3, now() + $4 * interval '1 second') \
+                 SELECT $1, resource, $3, now() + $4 * interval '1 second' \
+                 FROM unnest($2::uuid[]) AS resource \
                  ON CONFLICT (tenant_id, resource_id, waiter) DO UPDATE SET until = EXCLUDED.until",
             )
             .bind(tenant)
-            .bind(resource)
+            .bind(&resources)
             .bind(waiter)
             .bind(seconds)
             .execute(tx.conn())
@@ -48,21 +100,22 @@ pub async fn announce(
 }
 
 /// `waiter` does not wait any more.
-pub async fn withdraw(
+async fn withdraw(
     pool: &DomainPool,
     tenant: TenantId,
-    resource: ResourceId,
+    resources: &[Uuid],
     waiter: Uuid,
 ) -> Result<(), DbError> {
-    let (tenant, resource) = (tenant.into_uuid(), resource.into_uuid());
+    let (tenant, resources) = (tenant.into_uuid(), resources.to_vec());
     pool.transaction(move |tx| {
+        let resources = resources.clone();
         Box::pin(async move {
             sqlx::query(
                 "DELETE FROM waiting_changes \
-                 WHERE tenant_id = $1 AND resource_id = $2 AND waiter = $3",
+                 WHERE tenant_id = $1 AND resource_id = ANY($2) AND waiter = $3",
             )
             .bind(tenant)
-            .bind(resource)
+            .bind(&resources)
             .bind(waiter)
             .execute(tx.conn())
             .await?;

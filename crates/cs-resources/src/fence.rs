@@ -11,7 +11,8 @@ use cs_common::id::{ResourceId, TenantId};
 use cs_common::vector::ConsistencyVector;
 use cs_db::{DbError, DomainTx};
 use futures::future::BoxFuture;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -43,6 +44,8 @@ pub struct Fence {
     /// `None` when two decisions of the write saw different versions: one of them is outdated.
     rows: HashMap<Uuid, Option<RowVersion>>,
     deadline: Instant,
+    /// The resources that the write changes, as far as it has come.
+    changes: Arc<Mutex<BTreeSet<Uuid>>>,
 }
 
 impl Fence {
@@ -57,7 +60,20 @@ impl Fence {
         Self {
             rows: known,
             deadline,
+            changes: Arc::default(),
         }
+    }
+
+    /// The write is about to lock `resource` exclusively. If it has to wait for the row, others let
+    /// it go first (see [`crate::waiting`]).
+    pub fn changes(&self, resource: ResourceId) {
+        let mut changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        changes.insert(resource.into_uuid());
+    }
+
+    pub(crate) fn changed(&self) -> Vec<Uuid> {
+        let changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        changes.iter().copied().collect()
     }
 
     /// The last thing before COMMIT: the write deadline D_w bounds how long a revocation of another
@@ -84,6 +100,8 @@ pub struct StepRequest {
     pub needs: Vec<(Option<ResourceId>, &'static str)>,
     /// The positions the request depends on.
     pub context: ConsistencyVector,
+    /// As whom the step waits for the rows it changes (see [`crate::waiting`]).
+    pub waiter: Uuid,
     /// The last decision was outdated: decide at the current state of the resources domain.
     pub again: bool,
 }
@@ -103,6 +121,13 @@ pub enum Authority<'a> {
 }
 
 impl Authority<'_> {
+    /// See [`Fence::changes`].
+    pub(crate) fn changes(&self, resource: ResourceId) {
+        if let Authority::Decided(fence) = self {
+            fence.changes(resource);
+        }
+    }
+
     /// Compare a row that this transaction has locked with the decision. A row the decision did not
     /// read is a difference too: the resource has other ancestors now.
     pub(crate) fn check(&self, id: ResourceId, row: &RowVersion) -> Result<(), ResourceError> {

@@ -13,6 +13,7 @@ use crate::error::ResourceError;
 use crate::fence::{Authority, Authorizer, Fence, StepRequest};
 use crate::folder::BucketingPolicy;
 use crate::hierarchy::{self, WriteContext};
+use crate::waiting;
 use cs_common::error::{Code, Error as PlatformError, ErrorCode};
 use cs_common::id::{OperationId, PrincipalId, ResourceId, TenantId};
 use cs_common::idempotency::IdempotencyKey;
@@ -299,13 +300,16 @@ impl BulkMoveSaga {
             link: None,
             needs: vec![(Some(item), "move"), (Some(input.parent), "create_child")],
             context: input.context.clone(),
+            waiter: ctx.operation_id.into_uuid(),
             again,
         };
         let fence = self.authorizer.authorize(request).await;
         let fence: Arc<Fence> = Arc::new(fence.map_err(DbError::App)?);
         let (tenant, operation, parent) = (ctx.tenant_id, ctx.operation_id, input.parent);
         let (actor, bucketing) = (ctx.actor.into_uuid(), self.bucketing);
-        pool.transaction(move |tx| {
+        fence.changes(item);
+        let decided = fence.clone();
+        let work = pool.transaction(move |tx| {
             let fence = fence.clone();
             Box::pin(async move {
                 if !claim(tx, tenant, operation, index).await? {
@@ -322,8 +326,8 @@ impl BulkMoveSaga {
                 store(tx, tenant, operation, MOVED).await?;
                 Ok(fence.check_deadline()?)
             })
-        })
-        .await
+        });
+        waiting::go_first(pool, tenant, operation.into_uuid(), &decided, work).await
     }
 }
 
@@ -403,6 +407,7 @@ impl SagaDefinition for BulkMoveSaga {
                 link: None,
                 needs: vec![(Some(input.parent), "create_child")],
                 context: input.context,
+                waiter: ctx.operation_id.into_uuid(),
                 again,
             };
             let fence = self.authorizer.authorize(request).await;

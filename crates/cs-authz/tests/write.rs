@@ -217,6 +217,9 @@ async fn a_change_of_a_busy_folder_goes_first() {
     for _ in 0..6 {
         below.push(env.create("drive.folder", Some(folder)).await);
     }
+    // Two levels, so the busy folder gets deeper when they are moved into it.
+    let deep = env.create("drive.folder", Some(space)).await;
+    env.create("drive.folder", Some(deep)).await;
     drain(&mut env.updater).await;
     let writes = env.writes(PLENTY, PLENTY);
     let (tenant, owner, principal) = (env.tenant, env.owner, env.owner());
@@ -251,17 +254,31 @@ async fn a_change_of_a_busy_folder_goes_first() {
             write(folder, Duration::ZERO).await;
             worst = worst.max(began.elapsed());
         }
+        let needs = [Need::new(deep, "move"), Need::new(folder, "create_child")];
+        let began = Instant::now();
+        let moved = writes.run(tenant, principal, &needs, &none, |tx, fence| {
+            Box::pin(async move {
+                let ctx = context(tenant, owner, Authority::Decided(&fence));
+                hierarchy::move_to(tx, &ctx, deep, folder, None).await
+            })
+        });
+        moved.await.unwrap();
+        worst = worst.max(began.elapsed());
         over.store(true, Ordering::SeqCst);
         worst
     };
+    // Until the last writer is done: they wait for it.
     let updating = async {
-        while !over.load(Ordering::SeqCst) {
+        loop {
             drain(&mut env.updater).await;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
     let all = join_all(below.iter().map(|id| busy(*id)));
-    let (worst, _, ()) = tokio::join!(change, all, updating);
+    let worst = tokio::select! {
+        (worst, _) = async { tokio::join!(change, all) } => worst,
+        () = updating => unreachable!(),
+    };
     drain(&mut env.updater).await;
     assert!(worst < Duration::from_secs(3), "waited {worst:?}");
 
@@ -274,7 +291,7 @@ async fn a_change_of_a_busy_folder_goes_first() {
         waits.await.unwrap()
     };
     assert!(!waits(Uuid::nil()).await, "the change is done");
-    waiting::announce(resources, tenant, folder, dead, lasts)
+    waiting::announce(resources, tenant, &[folder.into_uuid()], dead, lasts)
         .await
         .unwrap();
     assert!(waits(Uuid::nil()).await && !waits(dead).await);

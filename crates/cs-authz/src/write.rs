@@ -17,16 +17,11 @@ use cs_resources::model::ResourceState;
 use cs_resources::{provisioning, waiting};
 use futures::future::BoxFuture;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Decisions per write: the first, and one more when it turns out outdated.
 const ATTEMPTS: usize = 2;
-/// A change that has not come through after this time asks others to let it go first.
-const PATIENCE: Duration = Duration::from_millis(100);
-/// For how long it asks at a time. What a crash leaves behind holds others up no longer than this.
-const ASKS_FOR: Duration = Duration::from_secs(3);
 /// The longest time a write lets others go first.
 const GIVES_WAY_FOR: Duration = Duration::from_secs(1);
 /// Between two looks whether they still wait.
@@ -193,6 +188,7 @@ impl Writes {
 
     /// Run `write` in one resources transaction that commits only on a current decision. `write`
     /// passes the fence on as `Authority::Decided` and may run more than once.
+    /// The first of `needs` is on the resource that `write` changes.
     pub async fn run<T, F>(
         &self,
         tenant: TenantId,
@@ -205,70 +201,26 @@ impl Writes {
         T: Send + 'static,
         F: for<'c> Fn(&'c mut DomainTx, Arc<Fence>) -> TxFuture<'c, T> + Send + Sync,
     {
-        let Some(target) = needs.first() else {
-            return self
-                .attempts(Uuid::nil(), tenant, principal, needs, context, write)
-                .await;
-        };
         let me = ResourceId::generate().map_err(internal)?.into_uuid();
-        let pool = &self.resources.pool;
-        let asked = AtomicBool::new(false);
-        let asking = async {
-            tokio::time::sleep(PATIENCE).await;
-            loop {
-                asked.store(true, Ordering::SeqCst);
-                let asks = waiting::announce(pool, tenant, target.resource, me, ASKS_FOR);
-                if let Err(error) = asks.await {
-                    tracing::warn!(%error, "a waiting change could not be announced");
-                }
-                tokio::time::sleep(ASKS_FOR / 2).await;
-            }
-        };
-        let result = tokio::select! {
-            result = self.attempts(me, tenant, principal, needs, context, write) => result,
-            () = asking => Err(Error::new(ErrorCode::Internal).into()),
-        };
-        if asked.load(Ordering::SeqCst)
-            && let Err(error) = waiting::withdraw(pool, tenant, target.resource, me).await
-        {
-            // It ends by itself.
-            tracing::warn!(%error, "a waiting change could not be withdrawn");
-        }
-        result
-    }
-
-    async fn attempts<T, F>(
-        &self,
-        me: Uuid,
-        tenant: TenantId,
-        principal: Principal,
-        needs: &[Need],
-        context: &ConsistencyVector,
-        write: F,
-    ) -> Result<T, Box<Error>>
-    where
-        T: Send + 'static,
-        F: for<'c> Fn(&'c mut DomainTx, Arc<Fence>) -> TxFuture<'c, T> + Send + Sync,
-    {
         let mut context = context.clone();
         for attempt in 1..=ATTEMPTS {
             let fence = self.authorize_as(me, tenant, principal, needs, &context);
             let fence = fence.await?;
             let fence = Arc::new(fence);
-            let write = &write;
-            let result = self
-                .resources
-                .pool
-                .transaction(move |tx| {
-                    let fence = fence.clone();
-                    let written = write(tx, fence.clone());
-                    Box::pin(async move {
-                        let written = written.await?;
-                        fence.check_deadline()?;
-                        Ok(written)
-                    })
+            if let Some(target) = needs.first() {
+                fence.changes(target.resource);
+            }
+            let (pool, write, decided) = (&self.resources.pool, &write, fence.clone());
+            let work = pool.transaction(move |tx| {
+                let fence = fence.clone();
+                let written = write(tx, fence.clone());
+                Box::pin(async move {
+                    let written = written.await?;
+                    fence.check_deadline()?;
+                    Ok(written)
                 })
-                .await;
+            });
+            let result = waiting::go_first(pool, tenant, me, &decided, work).await;
             match result.map_err(ResourceError::from_db) {
                 Ok(written) => return Ok(written),
                 Err(ResourceError::StaleDecision) => {
@@ -324,7 +276,8 @@ impl Authorizer for Writes {
                 },
                 (Some(_), None) => return Err(Error::new(ErrorCode::PermissionDenied).into()),
             };
-            Writes::authorize(self, tenant, principal, &needs, &context).await
+            self.authorize_as(request.waiter, tenant, principal, &needs, &context)
+                .await
         })
     }
 }

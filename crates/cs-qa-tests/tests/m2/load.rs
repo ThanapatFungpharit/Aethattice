@@ -443,7 +443,7 @@ async fn one_folder_against_many() {
     let edited = async |parents: &[String], what: &str| {
         let over = AtomicBool::new(false);
         let editing = async {
-            let mut renames = Vec::new();
+            let (mut renames, mut deepened) = (Vec::new(), Vec::new());
             while !over.load(Ordering::SeqCst) {
                 let version = w.current(&o.alice, hot).await;
                 let path = format!("/resources/{hot}");
@@ -452,20 +452,23 @@ async fn one_folder_against_many() {
                 w.by(&o.alice, if_match(rename, version)).await.expect(200);
                 renames.push(began.elapsed());
                 let parent = fx::lock(&below).clone();
+                let began = Instant::now();
                 let deeper = own(&w.folder(&o.alice, &parent, "deeper").await);
+                deepened.push(began.elapsed());
                 *fx::lock(&below) = deeper;
             }
-            renames
+            (renames, deepened)
         };
         let writing = async {
             let times = write_for(&w, &o.alice, parents, writers, time).await;
             over.store(true, Ordering::SeqCst);
             times
         };
-        let (mut writes, mut renames, waits) =
+        let (mut writes, (mut renames, mut deepened), waits) =
             tokio::join!(writing, editing, lock_waits(&w, &over));
         report(&format!("hot_spot {what}"), &mut writes);
         report(&format!("hot_spot {what}, renames"), &mut renames);
+        report(&format!("hot_spot {what}, deeper folders"), &mut deepened);
         let mut waits: Vec<_> = waits.into_iter().collect();
         waits.sort_by_key(|(_, waited)| std::cmp::Reverse(*waited));
         for (row, waited) in waits.iter().take(5) {
@@ -520,41 +523,8 @@ async fn changes_of_a_busy_folder() {
         }
         revokes
     };
-    let began = Instant::now();
-    let watching = async {
-        let positions = |table: &str, column: &str, only: &str| {
-            format!(
-                "SELECT partition || ':' || {column} FROM {table} WHERE tenant_id = '{}' {only}",
-                o.tenant
-            )
-        };
-        let heads = positions("outbox_counters", "(next_sequence - 1)", "");
-        let applied = positions(
-            "applied_positions",
-            "sequence",
-            "AND source_domain = 'resources'",
-        );
-        let parse = |rows: Vec<String>| -> HashMap<i32, i64> {
-            let one = |row: &String| {
-                let (partition, at) = row.split_once(':').unwrap();
-                (partition.parse().unwrap(), at.parse().unwrap())
-            };
-            rows.iter().map(one).collect()
-        };
-        while began.elapsed() < Duration::from_secs(20) {
-            let head = parse(w.texts(DomainId::Resources, &heads).await);
-            let applied = parse(w.texts(DomainId::Authz, &applied).await);
-            let mut behind: Vec<(i64, i32)> = head
-                .iter()
-                .map(|(p, at)| (at - applied.get(p).copied().unwrap_or(0), *p))
-                .collect();
-            behind.sort_unstable();
-            eprintln!("BEHIND {:.0} {behind:?}", ms(began.elapsed()));
-            tokio::time::sleep(Duration::from_millis(400)).await;
-        }
-    };
     let writing = write_for(&w, &o.alice, &folders, writers, Duration::from_secs(20));
-    let (mut revokes, mut writes, ()) = tokio::join!(changing, writing, watching);
+    let (mut revokes, mut writes) = tokio::join!(changing, writing);
     report(
         &format!("busy_folder writers={writers} creations"),
         &mut writes,
