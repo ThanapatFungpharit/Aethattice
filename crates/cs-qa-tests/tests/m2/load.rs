@@ -268,11 +268,12 @@ async fn sampling_and_activity_stay_within_their_budgets() {
 }
 
 /// As many requests as the ranges of §11 allow, for what is not about the limits.
-fn unlimited(opts: Opts) -> Opts {
+pub fn unlimited(opts: Opts) -> Opts {
     opts.with(PolicyKey::RateLimitWritesPerCallerPerMin, 6_000)
         .with(PolicyKey::RateLimitWritesPerTenantPerMin, 60_000)
         .with(PolicyKey::RateLimitListingsPerCallerPerMin, 12_000)
         .with(PolicyKey::RateLimitListingsPerTenantPerMin, 120_000)
+        .with(PolicyKey::RateLimitLinkOpenPerSourcePerMin, 1_000)
 }
 
 /// Create files for `time` with `writers` at once; each has its folder from `folders`.
@@ -300,6 +301,86 @@ async fn write_for(
     };
     join_all((0..writers).map(one)).await;
     times.into_inner().unwrap()
+}
+
+/// How many changes a second the projection applies, and how far it is behind while `CS_QA_WRITERS`
+/// (default 4, 8 and 16) create files. More than L_p behind, the tenant is refused (§2.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "load measurement; command in the module documentation"]
+async fn the_projection_beside_many_writers() {
+    let Some(w) = World::new(unlimited(Opts::timed(1))).await else {
+        return;
+    };
+    let o = scn::org(&w).await;
+    let set = from_env("CS_QA_WRITERS", 0);
+    let writers = if set > 0 { vec![set] } else { vec![4, 8, 16] };
+    let heads = format!(
+        "SELECT coalesce(sum(next_sequence - 1), 0)::bigint FROM outbox_counters \
+         WHERE tenant_id = '{}'",
+        o.tenant
+    );
+    let applied = format!(
+        "SELECT coalesce(sum(sequence), 0)::bigint FROM applied_positions \
+         WHERE tenant_id = '{}' AND source_domain = 'resources'",
+        o.tenant
+    );
+    for writers in writers {
+        w.settle(o.tenant).await;
+        let folders = [o.folder.clone(), o.sub.clone()];
+        let over = AtomicBool::new(false);
+        let reasons: Mutex<HashMap<String, usize>> = Mutex::default();
+        let before = w.count(DomainId::Authz, &applied).await;
+        let began = Instant::now();
+        let writing = async {
+            let one = async |n: usize| {
+                let mut made = 0;
+                while began.elapsed() < Duration::from_secs(20) {
+                    let body = json!({
+                        "parent_id": folders[n % 2], "type": "drive.file", "name": "n",
+                    });
+                    let request = post("/resources", body).idem(&new_id());
+                    let got = w.with_token(0, &o.alice.token, request).await;
+                    match got.status {
+                        201 => made += 1,
+                        _ => {
+                            let reason = got.body["errors"][0]["code"].as_str();
+                            let reason = reason.unwrap_or(got.body["code"].as_str().unwrap_or("?"));
+                            *fx::lock(&reasons).entry(reason.to_owned()).or_insert(0) += 1;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+                made
+            };
+            let made: usize = join_all((0..writers).map(one)).await.into_iter().sum();
+            over.store(true, Ordering::SeqCst);
+            (made, began.elapsed())
+        };
+        let watching = async {
+            let mut worst = Duration::ZERO;
+            while !over.load(Ordering::SeqCst) {
+                let head = w.count(DomainId::Resources, &heads).await;
+                let seen = Instant::now();
+                while w.count(DomainId::Authz, &applied).await < head {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                worst = worst.max(seen.elapsed());
+            }
+            worst
+        };
+        let ((made, wrote), worst) = tokio::join!(writing, watching);
+        w.settle(o.tenant).await;
+        let events = w.count(DomainId::Authz, &applied).await - before;
+        record(&format!(
+            "projection writers={writers} created_per_s={:.0} refused={:?} events_per_s={:.0} \
+             behind_ms={:.0}",
+            made as f64 / wrote.as_secs_f64(),
+            fx::lock(&reasons),
+            events as f64 / began.elapsed().as_secs_f64(),
+            ms(worst)
+        ));
+    }
+    w.finish().await;
 }
 
 /// The longest time a transaction waited for each row, until `over`. Looks every 50 ms, so a wait
@@ -521,11 +602,13 @@ async fn latencies() {
     let o = scn::org(&w).await;
     let folder = own(&w.folder(&o.alice, &o.space, "Many").await);
     let other = own(&w.folder(&o.alice, &o.space, "Other").await);
-    let (mut create, mut files) = (Vec::new(), Vec::new());
+    let (mut create, mut files, mut versions) = (vec![], vec![], vec![]);
     for n in 0..200 {
         let began = Instant::now();
-        files.push(own(&w.file(&o.alice, &folder, &format!("f{n:03}")).await));
+        let file = w.file(&o.alice, &folder, &format!("f{n:03}")).await;
         create.push(began.elapsed());
+        versions.push(fx::version(&file));
+        files.push(own(&file));
     }
     w.share(&o.alice, &folder, &o.bob, "viewer").await;
     w.settle(o.tenant).await;
@@ -557,10 +640,10 @@ async fn latencies() {
         assert!(done.is_ok(), "{what}: {}", done.text());
         done
     };
-    for file in &files {
+    for (file, version) in files.iter().zip(versions) {
         let path = format!("/resources/{file}");
         let rename = patch(&path, json!({ "name": "new" }));
-        let done = timed("rename", if_match(rename, 1)).await;
+        let done = timed("rename", if_match(rename, version)).await;
         let to = post(&format!("{path}/move"), json!({ "parent_id": other }));
         timed("move", if_match(to, done.version())).await;
         let body = json!({ "subject": o.admin.subject(), "role": "viewer" });
@@ -595,19 +678,20 @@ async fn nothing_gets_deeper_than_the_limit() {
         assert!(chain.len() < 300, "there is no limit");
     };
     refused.refused(400, "invalid_request", "depth_limit");
-    // The last level is kept for what is no container.
-    assert_eq!(chain.len() - 1, 255);
-    w.file(&o.alice, &chain[255], "leaf").await;
+    // The space is level 1, and level 256 is kept for what is no container.
+    assert_eq!(chain.len(), 255);
+    w.file(&o.alice, &chain[254], "leaf").await;
     let depth = format!(
         "WITH RECURSIVE walk(parent, depth) AS ( \
-         SELECT parent_id, 0 FROM resources WHERE tenant_id = '{0}' AND state <> 'purged' \
+         SELECT parent_id, 1 FROM resources WHERE tenant_id = '{0}' AND state <> 'purged' \
          UNION ALL SELECT r.parent_id, depth + 1 FROM walk \
          JOIN resources r ON r.tenant_id = '{0}' AND r.resource_id = walk.parent \
          WHERE depth < 300) SELECT max(depth)::bigint FROM walk WHERE parent IS NULL",
         o.tenant
     );
+    assert_eq!(w.count(DomainId::Resources, &depth).await, 256);
     for round in 0..8 {
-        // Three levels that fit below level 251, and a fourth that does not.
+        // Three levels that fit below level 252, and a fourth that does not.
         let top = w.folder(&o.alice, &o.space, &format!("top {round}")).await;
         let mut last = own(&top);
         for _ in 0..3 {

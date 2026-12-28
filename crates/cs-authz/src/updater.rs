@@ -1,17 +1,19 @@
 //! The projection updater (M2 contract §2.1): finds source partitions with new events through
-//! `outbox_activity` and applies them in order, one fenced authz transaction per event.
+//! `outbox_activity` and applies them in order, in fenced authz transactions. Events that only
+//! change projection rows are applied together, across partitions; whatever revokes something, asks
+//! for work or cannot be applied gets a transaction of its own.
 
 use crate::error::{AuthzError, WriterError};
 use crate::event::{self, Event};
 use crate::feed::{self, Sequencer, Source as RecordSource, seconds_since};
-use crate::projection::{self, Plan, Position};
+use crate::projection::{self, Plan, Position, Several};
 use crate::writer::Writer;
 use cs_common::id::{ResourceId, TenantId, UserId};
 use cs_common::vector::DomainId;
 use cs_db::outbox::{Outbox, OutboxActivity, OutboxRecord};
 use cs_db::{DbError, DomainPool};
 use futures::future::BoxFuture;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
@@ -19,6 +21,13 @@ use uuid::Uuid;
 
 /// Events taken from one partition before the next one gets its turn.
 const EVENTS_PER_TURN: i64 = 100;
+/// Partitions whose events are read and applied together.
+const PARTITIONS_TOGETHER: usize = 32;
+/// Events of one partition among them.
+const EVENTS_TOGETHER: i64 = 10;
+/// Events in one transaction. A new writer waits for the transaction of the old one, so this one must
+/// be done well within the takeover start budget (§2.3).
+const EVENTS_PER_TRANSACTION: usize = 25;
 /// Provisioning requests kept for another try.
 const WAITING_REQUESTS: usize = 10_000;
 
@@ -157,26 +166,51 @@ impl Updater {
         let started = Instant::now();
         self.provisioning.failed = false;
         let (mut worked, mut failed) = (false, false);
-        for (turn, (key, last_sequence)) in turns.into_iter().enumerate() {
-            if turn > 0 && started.elapsed() >= budget {
+        let end = started + budget;
+        for (number, group) in turns.chunks(PARTITIONS_TOGETHER).enumerate() {
+            if number > 0 && Instant::now() >= end {
                 cycle.more = true;
                 break;
             }
-            self.last_turn = Some(key);
-            match self
-                .turn(key, last_sequence, started + budget, &mut cycle)
-                .await
-            {
-                Ok(()) => {
-                    worked = true;
-                    self.stopped.remove(&key);
-                }
+            // Half of the time that is left belongs to what cannot be applied together, which is
+            // where the revocations are.
+            let half = Instant::now() + end.saturating_duration_since(Instant::now()) / 2;
+            let done = match self.together(group, half, &mut cycle).await {
                 Err(AuthzError::Writer(WriterError::Lost)) => return Err(WriterError::Lost),
                 Err(error) => {
-                    let lasting = self.stop(key, &error);
-                    worked |= lasting;
-                    failed |= !lasting;
+                    // The turns find out whose trouble it is.
+                    tracing::warn!(%error, "events not applied together");
+                    Together::nothing(group)
                 }
+                Ok(done) => done,
+            };
+            worked |= done.alone.len() < done.reached;
+            let mut reached = done.reached;
+            for (turn, place) in done.alone.into_iter().enumerate() {
+                if turn > 0 && Instant::now() >= end {
+                    reached = place;
+                    break;
+                }
+                let (key, last_sequence) = group[place];
+                match self.turn(key, last_sequence, end, &mut cycle).await {
+                    Ok(()) => {
+                        worked = true;
+                        self.stopped.remove(&key);
+                    }
+                    Err(AuthzError::Writer(WriterError::Lost)) => return Err(WriterError::Lost),
+                    Err(error) => {
+                        let lasting = self.stop(key, &error);
+                        worked |= lasting;
+                        failed |= !lasting;
+                    }
+                }
+            }
+            if let Some((key, _)) = reached.checked_sub(1).and_then(|last| group.get(last)) {
+                self.last_turn = Some(*key);
+            }
+            if reached < group.len() {
+                cycle.more = true;
+                break;
             }
         }
         if failed && !worked {
@@ -186,6 +220,242 @@ impl Updater {
         self.provisioning.retry(started + budget).await;
         metrics::gauge!("cs_authz_projection_stopped_partitions").set(self.stopped.len() as f64);
         Ok(cycle)
+    }
+
+    /// Apply what can be applied together of the partitions in `group`, at least one event if there
+    /// is such, and begin nothing after `end`.
+    async fn together(
+        &mut self,
+        group: &[(PartitionKey, i64)],
+        end: Instant,
+        cycle: &mut Cycle,
+    ) -> Result<Together, AuthzError> {
+        // Alone, a partition is faster in its turn.
+        if group.len() < 2 {
+            return Ok(Together::nothing(group));
+        }
+        let mut done = Together::default();
+        for part in group.chunk_by(|((one, ..), _), ((other, ..), _)| one == other) {
+            let Some(((index, ..), _)) = part.first() else {
+                continue;
+            };
+            let source = self.sources[*index].clone();
+            let mut queues = self.queues(&source, part).await?;
+            let mut events = Vec::new();
+            for (number, queue) in queues.iter_mut().enumerate() {
+                let waiting = std::mem::take(&mut queue.waiting);
+                events.extend(waiting.into_iter().map(|waiting| (number, waiting)));
+            }
+            let mut events = events.into_iter().peekable();
+            while events.peek().is_some() && (cycle.applied == 0 || Instant::now() < end) {
+                let batch: Vec<_> = events
+                    .by_ref()
+                    .filter(|(number, _)| !queues[*number].alone)
+                    .take(EVENTS_PER_TRANSACTION)
+                    .collect();
+                if batch.is_empty() {
+                    break;
+                }
+                let batch = Arc::new(batch);
+                match self.apply_quiet(&source, &batch, end).await {
+                    Ok(outcomes) => {
+                        for ((number, waiting), outcome) in batch.iter().zip(outcomes) {
+                            let queue = &mut queues[*number];
+                            match outcome {
+                                Outcome::Applied => {
+                                    queue.reached = true;
+                                    queue.applied = waiting.position.sequence;
+                                    cycle.applied += 1;
+                                    record_lag(&source.domain, waiting.event_id);
+                                }
+                                Outcome::Alone => (queue.reached, queue.alone) = (true, true),
+                                Outcome::NotTried => {}
+                            }
+                        }
+                    }
+                    Err(AuthzError::Writer(WriterError::Lost)) => {
+                        return Err(WriterError::Lost.into());
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "events not applied together");
+                        for (number, _) in batch.iter() {
+                            (queues[*number].reached, queues[*number].alone) = (true, true);
+                        }
+                    }
+                }
+            }
+
+            let mut finished = Vec::new();
+            let mut all = true;
+            for (place, queue) in queues.iter().enumerate() {
+                let (key, last_sequence) = part[place];
+                if queue.alone {
+                    done.alone.push(done.reached + place);
+                } else if queue.applied >= last_sequence {
+                    finished.push((key.1, key.2, queue.applied));
+                    self.stopped.remove(&key);
+                } else if queue.reached {
+                    cycle.more = true;
+                } else {
+                    // The next cycle begins here.
+                    done.alone.retain(|alone| *alone < done.reached + place);
+                    done.reached += place;
+                    all = false;
+                    break;
+                }
+            }
+            if !finished.is_empty() {
+                OutboxActivity::delete_taken_many(&source.pool, &finished).await?;
+            }
+            if !all {
+                return Ok(done);
+            }
+            done.reached += part.len();
+        }
+        Ok(done)
+    }
+
+    /// The next events of `partitions`, all of `source`, up to the first of each that has to be
+    /// applied alone.
+    async fn queues(
+        &self,
+        source: &SourceDomain,
+        partitions: &[(PartitionKey, i64)],
+    ) -> Result<Vec<Queue>, AuthzError> {
+        let tenants = partitions
+            .iter()
+            .map(|((_, tenant, _), _)| *tenant)
+            .collect();
+        let positions = self.positions(source, tenants).await?;
+        let from: Vec<(Uuid, i32, i64)> = partitions
+            .iter()
+            .map(|((_, tenant, partition), _)| {
+                let applied = positions.get(&(*tenant, *partition));
+                (*tenant, *partition, applied.copied().unwrap_or(0))
+            })
+            .collect();
+        let records = Outbox::read_many(&source.pool, &from, EVENTS_TOGETHER).await?;
+        let mut records_of: BTreeMap<(Uuid, i32), Vec<OutboxRecord>> = BTreeMap::new();
+        for record in records {
+            let key = (record.tenant_id, record.partition);
+            records_of.entry(key).or_default().push(record);
+        }
+        let queue = |((tenant, partition, applied), (_, last_sequence)): (_, &(_, i64))| {
+            let records = records_of.remove(&(tenant, partition)).unwrap_or_default();
+            let mut queue = Queue {
+                applied,
+                ..Queue::default()
+            };
+            for (expected, record) in (applied + 1..).zip(records) {
+                let event = event::decode(&source.domain, &record).ok();
+                let event =
+                    event.filter(|event| record.sequence == expected && !asks_for_work(event));
+                let Some(event) = event else {
+                    break;
+                };
+                queue.waiting.push(Waiting {
+                    position: Position {
+                        tenant,
+                        cluster: source.cluster_id,
+                        partition,
+                        sequence: expected,
+                    },
+                    event,
+                    event_id: record.event_id,
+                });
+            }
+            // Nothing to begin with: the first event is one for a turn, or it is missing.
+            queue.alone = queue.waiting.is_empty() && applied < *last_sequence;
+            queue
+        };
+        Ok(from.into_iter().zip(partitions).map(queue).collect())
+    }
+
+    /// The applied positions of `tenants`, by tenant and partition.
+    async fn positions(
+        &self,
+        source: &SourceDomain,
+        tenants: BTreeSet<Uuid>,
+    ) -> Result<BTreeMap<(Uuid, i32), i64>, AuthzError> {
+        let (domain, cluster) = (source.domain.to_string(), source.cluster_id);
+        let wanted = Arc::new((tenants.into_iter().collect::<Vec<_>>(), domain));
+        let found: Vec<(Uuid, i32, i64)> = self
+            .authz
+            .transaction(move |tx| {
+                let wanted = wanted.clone();
+                Box::pin(async move {
+                    Ok(sqlx::query_as(
+                        "SELECT tenant_id, partition, sequence FROM applied_positions \
+                         WHERE tenant_id = ANY($1) AND source_domain = $2 AND source_cluster = $3",
+                    )
+                    .bind(&wanted.0)
+                    .bind(&wanted.1)
+                    .bind(cluster)
+                    .fetch_all(tx.conn())
+                    .await?)
+                })
+            })
+            .await?;
+        let found = found.into_iter();
+        Ok(found.map(|(t, p, sequence)| ((t, p), sequence)).collect())
+    }
+
+    /// Apply `events` in one transaction, except those that revoke something or cannot be applied,
+    /// and what follows them in their partition.
+    async fn apply_quiet(
+        &self,
+        source: &SourceDomain,
+        events: &Arc<Vec<(usize, Waiting)>>,
+        end: Instant,
+    ) -> Result<Vec<Outcome>, AuthzError> {
+        let gate = self.gate.clone();
+        let _gate = gate.lock().await;
+        let (writer, domain) = (self.writer, source.domain.to_string());
+        let events = events.clone();
+        self.authz
+            .transaction(move |tx| {
+                let (events, domain) = (events.clone(), domain.clone());
+                Box::pin(async move {
+                    writer.fence(tx).await?;
+                    let read = events.iter().map(|(_, one)| (one.position, &one.event));
+                    let mut several = Several::read(tx, read).await?;
+                    let mut outcomes = Vec::with_capacity(events.len());
+                    // The last position of each partition, and how many events led there.
+                    let mut reached: BTreeMap<usize, (Position, i64)> = BTreeMap::new();
+                    let mut alone = None;
+                    for (number, waiting) in events.iter() {
+                        if alone == Some(*number) {
+                            outcomes.push(Outcome::Alone);
+                            continue;
+                        }
+                        if !reached.is_empty() && Instant::now() >= end {
+                            break;
+                        }
+                        let position = waiting.position;
+                        let plan = match several.plan(tx, position, &waiting.event).await {
+                            Ok(plan) if plan.revocations.is_empty() => plan,
+                            Err(AuthzError::Db(error)) => return Err(error),
+                            Ok(_) | Err(_) => {
+                                alone = Some(*number);
+                                outcomes.push(Outcome::Alone);
+                                continue;
+                            }
+                        };
+                        several.add(tx, position, plan).await?;
+                        let (last, count) = reached.entry(*number).or_insert((position, 0));
+                        (*last, *count) = (position, *count + 1);
+                        outcomes.push(Outcome::Applied);
+                    }
+                    several.flush(tx).await?;
+                    for (position, count) in reached.into_values() {
+                        advance(tx, &domain, position, count).await?;
+                    }
+                    outcomes.resize(events.len(), Outcome::NotTried);
+                    Ok(outcomes)
+                })
+            })
+            .await
+            .map_err(given_up)
     }
 
     /// Apply up to [`EVENTS_PER_TURN`] events of one partition, at least one and no more after `end`,
@@ -219,13 +489,7 @@ impl Updater {
             self.apply(source, record).await?;
             applied = record.sequence;
             cycle.applied += 1;
-            if let Some(seconds) = seconds_since(record.event_id) {
-                metrics::histogram!(
-                    "cs_authz_projection_lag_seconds",
-                    "domain" => source.domain.to_string()
-                )
-                .record(seconds);
-            }
+            record_lag(&source.domain, record.event_id);
             if Instant::now() >= end && applied < last_sequence {
                 cycle.more = true;
                 return Ok(());
@@ -313,21 +577,13 @@ impl Updater {
                 Box::pin(async move {
                     let (plan, records, domain) = writes.as_ref();
                     writer.fence(tx).await?;
-                    advance(tx, domain, position).await?;
+                    advance(tx, domain, position, 1).await?;
                     plan.write(tx, position).await?;
                     feed::append(tx, records).await
                 })
             })
             .await
-            .map_err(|error| match error {
-                // It may still commit, after something else was planned without it. Only another
-                // generation fences it.
-                DbError::OutcomeUnknown(_) => {
-                    tracing::warn!(%error, "giving up the writer generation");
-                    WriterError::Lost.into()
-                }
-                error => AuthzError::from(error),
-            })
+            .map_err(given_up)
     }
 
     async fn plan(&self, position: Position, event: Arc<Event>) -> Result<Plan, AuthzError> {
@@ -386,6 +642,79 @@ impl Updater {
             self.stopped.insert(key, reason);
         }
         true
+    }
+}
+
+/// How far [`Updater::together`] came in a group of partitions.
+#[derive(Default)]
+struct Together {
+    /// So many partitions, from the first one, were looked at.
+    reached: usize,
+    /// The places of those among them that need a turn.
+    alone: Vec<usize>,
+}
+
+impl Together {
+    /// Every partition needs a turn.
+    fn nothing(group: &[(PartitionKey, i64)]) -> Self {
+        Self {
+            reached: group.len(),
+            alone: (0..group.len()).collect(),
+        }
+    }
+}
+
+/// The next events of one partition.
+#[derive(Default)]
+struct Queue {
+    applied: i64,
+    waiting: Vec<Waiting>,
+    reached: bool,
+    /// The event after `applied` needs a turn.
+    alone: bool,
+}
+
+struct Waiting {
+    position: Position,
+    event: Event,
+    event_id: Uuid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Applied,
+    /// This event, or one before it in its partition, has to be applied alone.
+    Alone,
+    NotTried,
+}
+
+/// [`Updater::provision`] requests something for `event`.
+fn asks_for_work(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::TenantCreated
+            | Event::UserCreated(_)
+            | Event::SetupCompleted(_)
+            | Event::BucketingCandidate { .. }
+    )
+}
+
+fn record_lag(domain: &DomainId, event_id: Uuid) {
+    if let Some(seconds) = seconds_since(event_id) {
+        metrics::histogram!("cs_authz_projection_lag_seconds", "domain" => domain.to_string())
+            .record(seconds);
+    }
+}
+
+/// A transaction with an unknown outcome may still commit, after something else was planned without
+/// it. Only another generation fences it.
+fn given_up(error: DbError) -> AuthzError {
+    match error {
+        DbError::OutcomeUnknown(_) => {
+            tracing::warn!(%error, "giving up the writer generation");
+            WriterError::Lost.into()
+        }
+        error => error.into(),
     }
 }
 
@@ -448,29 +777,31 @@ async fn next_events(
     Outbox::read(&source.pool, tenant, partition, applied, EVENTS_PER_TURN).await
 }
 
-/// Move the partition's applied position to `position`, which must be the next one.
+/// Move the partition's applied position to `position`, which must be `count` after the present one.
 async fn advance(
     tx: &mut cs_db::DomainTx,
     domain: &str,
     position: Position,
+    count: i64,
 ) -> Result<(), DbError> {
-    let statement = if position.sequence == 1 {
-        "INSERT INTO applied_positions (tenant_id, source_domain, source_cluster, partition, sequence) \
-         VALUES ($1, $2, $3, $4, $5) \
+    let before = position.sequence - count;
+    let mut query = sqlx::query(if before == 0 {
+        "INSERT INTO applied_positions (tenant_id, source_domain, source_cluster, partition, \
+         sequence) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (tenant_id, source_domain, source_cluster, partition) DO NOTHING"
     } else {
         "UPDATE applied_positions SET sequence = $5 WHERE tenant_id = $1 AND source_domain = $2 \
-         AND source_cluster = $3 AND partition = $4 AND sequence = $5 - 1"
-    };
-    let advanced = sqlx::query(statement)
-        .bind(position.tenant)
-        .bind(domain)
-        .bind(position.cluster)
-        .bind(position.partition)
-        .bind(position.sequence)
-        .execute(tx.conn())
-        .await?
-        .rows_affected();
+         AND source_cluster = $3 AND partition = $4 AND sequence = $6"
+    })
+    .bind(position.tenant)
+    .bind(domain)
+    .bind(position.cluster)
+    .bind(position.partition)
+    .bind(position.sequence);
+    if before != 0 {
+        query = query.bind(before);
+    }
+    let advanced = query.execute(tx.conn()).await?.rows_affected();
     if advanced != 1 {
         return Err(WriterError::Superseded.into());
     }

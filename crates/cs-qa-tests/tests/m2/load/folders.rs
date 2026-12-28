@@ -36,14 +36,15 @@ async fn measure(w: &World, user: &U, folder: &str, entries: usize, what: &str) 
     }
     report(&format!("folder {what}, first page of 100"), &mut first);
     let (mut cursor, mut seen, mut large) = (String::new(), 0, Vec::new());
+    let size = (entries / 4).min(1_000);
     while seen < entries / 2 {
-        let (items, next, took) = page(w, user, folder, 1_000, &cursor).await;
+        let (items, next, took) = page(w, user, folder, size, &cursor).await;
         assert!(!next.is_empty(), "the listing ends after {seen}");
         seen += items;
         large.push(took);
         cursor = next;
     }
-    report(&format!("folder {what}, pages of 1000"), &mut large);
+    report(&format!("folder {what}, pages of {size}"), &mut large);
     let mut middle = Vec::new();
     for _ in 0..50 {
         middle.push(page(w, user, folder, 100, &cursor).await.2);

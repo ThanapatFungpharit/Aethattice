@@ -4,7 +4,7 @@
 
 use super::{report, unlimited};
 use crate::fx::{
-    self, MEMBER, Opts, U, World, after, get, if_match, new_id, patch, percentile, record,
+    self, MEMBER, Opts, U, World, after, get, if_match, new_id, patch, percentile, record, version,
 };
 use crate::metering::value;
 use crate::scn::{self, own};
@@ -74,7 +74,8 @@ async fn size_and_cost_of_consistency_tokens() {
         let o = scn::org(&w).await;
         let mut files = Vec::new();
         for n in 0..100 {
-            files.push(own(&w.file(&o.alice, &o.folder, &format!("f{n}")).await));
+            let file = w.file(&o.alice, &o.folder, &format!("f{n}")).await;
+            files.push((own(&file), version(&file)));
         }
         w.settle(o.tenant).await;
         let handles = async || {
@@ -84,9 +85,9 @@ async fn size_and_cost_of_consistency_tokens() {
         // A client that starts without a token, and passes on what each answer brings.
         let mut token: Option<String> = None;
         let mut writes = Vec::new();
-        for (n, file) in (1..).zip(&files) {
+        for (n, (file, version)) in (1..).zip(&files) {
             let rename = patch(&format!("/resources/{file}"), json!({ "name": "new" }));
-            let mut rename = if_match(rename, 1).idem(&new_id());
+            let mut rename = if_match(rename, *version).idem(&new_id());
             if let Some(token) = &token {
                 rename = after(rename, token);
             }

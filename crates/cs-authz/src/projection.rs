@@ -2,13 +2,14 @@
 //!
 //! [`plan`] reads what the event meets and works out the new rows and what is revoked; [`Plan::write`]
 //! only writes. Records have to be signed between the two. Nothing changes the projection meanwhile:
-//! the fenced writer is the only one that writes it and applies one event at a time.
+//! the fenced writer is the only one that writes it and applies one event after another. [`Several`]
+//! does the same for many events in one transaction, with few statements.
 
 use crate::error::AuthzError;
 use crate::event::{EdgeChange, Event, MemberKind, MembershipChange, ResourceChange};
 use crate::feed::{Revocation, RevocationKind};
 use cs_db::{DbError, DomainTx};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
 
 /// Where an event stands in its source partition.
@@ -151,15 +152,16 @@ pub(crate) async fn schema_version(
     Ok(found.fetch_one(tx.conn()).await?)
 }
 
+/// `(source_version, generation, acl_version)` of a projected resource.
+type Known = (i64, i64, i64);
+
 async fn plan_resource(
     tx: &mut DomainTx,
     position: Position,
     after: &ResourceChange,
 ) -> Result<Plan, AuthzError> {
-    let schema_version = schema_version(tx, &after.type_name)
-        .await?
-        .ok_or_else(|| inapplicable(format!("type {} has no schema", after.type_name)))?;
-    let before: Option<(i64, i64, i64)> = sqlx::query_as(
+    let schema_version = schema_version(tx, &after.type_name).await?;
+    let before: Option<Known> = sqlx::query_as(
         "SELECT source_version, generation, acl_version FROM proj_resources \
          WHERE tenant_id = $1 AND resource_id = $2",
     )
@@ -168,6 +170,17 @@ async fn plan_resource(
     .fetch_optional(tx.conn())
     .await
     .map_err(DbError::from)?;
+    change_of(before, after, schema_version)
+}
+
+/// What `after` changes of a resource that is projected as `before`.
+fn change_of(
+    before: Option<Known>,
+    after: &ResourceChange,
+    schema_version: Option<i32>,
+) -> Result<Plan, AuthzError> {
+    let schema_version = schema_version
+        .ok_or_else(|| inapplicable(format!("type {} has no schema", after.type_name)))?;
     let revocations = match before {
         None => Vec::new(),
         Some((version, _, _)) if version >= after.version => return Ok(Plan::default()),
@@ -191,6 +204,194 @@ async fn plan_resource(
         },
         revocations,
     })
+}
+
+/// A tuple's key: tenant, resource, relation, subject kind, subject, subject relation.
+type TupleKey = (Uuid, Uuid, String, String, Uuid, String);
+
+/// Several events in one transaction, in their order. Rows of resources are read with one statement
+/// per tenant, and written with one for all by [`Several::flush`].
+#[derive(Debug, Default)]
+pub struct Several {
+    schemas: HashMap<String, i32>,
+    known: HashMap<(Uuid, Uuid), Known>,
+    resources: BTreeMap<(Uuid, Uuid), (Position, ResourceChange, i32)>,
+    /// The expiry, and whether the resource is a space.
+    tuples: BTreeMap<TupleKey, (Option<i64>, bool)>,
+}
+
+impl Several {
+    /// Read what `events` meet.
+    pub async fn read(
+        tx: &mut DomainTx,
+        events: impl Iterator<Item = (Position, &Event)>,
+    ) -> Result<Self, DbError> {
+        let mut types = BTreeSet::new();
+        let mut resources: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+        for (position, event) in events {
+            if let Event::Resource(after) = event {
+                types.insert(after.type_name.clone());
+                let of_tenant = resources.entry(position.tenant).or_default();
+                of_tenant.insert(after.resource_id);
+            }
+        }
+        let mut several = Self::default();
+        if resources.is_empty() {
+            return Ok(several);
+        }
+        let schemas: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT type_name, max(schema_version) FROM schemas WHERE type_name = ANY($1) \
+             GROUP BY type_name",
+        )
+        .bind(types.into_iter().collect::<Vec<_>>())
+        .fetch_all(tx.conn())
+        .await?;
+        several.schemas = schemas.into_iter().collect();
+        for (tenant, ids) in resources {
+            let rows: Vec<(Uuid, i64, i64, i64)> = sqlx::query_as(
+                "SELECT resource_id, source_version, generation, acl_version FROM proj_resources \
+                 WHERE tenant_id = $1 AND resource_id = ANY($2)",
+            )
+            .bind(tenant)
+            .bind(ids.into_iter().collect::<Vec<_>>())
+            .fetch_all(tx.conn())
+            .await?;
+            for (id, version, generation, acl_version) in rows {
+                let known = (version, generation, acl_version);
+                several.known.insert((tenant, id), known);
+            }
+        }
+        Ok(several)
+    }
+
+    /// As [`plan`], after the events that were added.
+    pub async fn plan(
+        &self,
+        tx: &mut DomainTx,
+        position: Position,
+        event: &Event,
+    ) -> Result<Plan, AuthzError> {
+        let Event::Resource(after) = event else {
+            return plan(tx, position, event).await;
+        };
+        let before = self.known.get(&(position.tenant, after.resource_id));
+        let schema_version = self.schemas.get(&after.type_name);
+        change_of(before.copied(), after, schema_version.copied())
+    }
+
+    /// Write `plan`, now or with [`Self::flush`].
+    pub async fn add(
+        &mut self,
+        tx: &mut DomainTx,
+        position: Position,
+        plan: Plan,
+    ) -> Result<(), DbError> {
+        let Change::Resource {
+            after,
+            schema_version,
+        } = plan.change
+        else {
+            return plan.write(tx, position).await;
+        };
+        let key = (position.tenant, after.resource_id);
+        let known = (after.version, after.generation, after.acl_version);
+        self.known.insert(key, known);
+        if after.state == "purged" || !after.tuples_removed.is_empty() {
+            self.flush(tx).await?;
+            return write_resource(tx, position, &after, schema_version).await;
+        }
+        for tuple in &after.tuples_added {
+            let key = (
+                position.tenant,
+                after.resource_id,
+                tuple.relation.clone(),
+                tuple.subject_kind.clone(),
+                tuple.subject_id,
+                tuple.subject_relation.clone(),
+            );
+            let on_space = after.type_name == "core.space";
+            self.tuples.insert(key, (tuple.expires_at_us, on_space));
+        }
+        self.resources
+            .insert(key, (position, after, schema_version));
+        Ok(())
+    }
+
+    /// Write what [`Self::add`] has kept.
+    pub async fn flush(&mut self, tx: &mut DomainTx) -> Result<(), DbError> {
+        let rows: Vec<_> = std::mem::take(&mut self.resources).into_values().collect();
+        if !rows.is_empty() {
+            fn all<T>(
+                rows: &[(Position, ResourceChange, i32)],
+                of: impl Fn(&(Position, ResourceChange, i32)) -> T,
+            ) -> Vec<T> {
+                rows.iter().map(of).collect()
+            }
+            sqlx::query(
+                "INSERT INTO proj_resources (tenant_id, resource_id, parent_id, type_name, \
+                 schema_version, state, inherit, acl_version, generation, source_version, \
+                 source_cluster, source_partition, source_sequence) \
+                 SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::int[], \
+                 $6::text[], $7::bool[], $8::bigint[], $9::bigint[], $10::bigint[], $11::uuid[], \
+                 $12::int[], $13::bigint[]) \
+                 ON CONFLICT (tenant_id, resource_id) DO UPDATE SET \
+                 parent_id = EXCLUDED.parent_id, schema_version = EXCLUDED.schema_version, \
+                 state = EXCLUDED.state, inherit = EXCLUDED.inherit, \
+                 acl_version = EXCLUDED.acl_version, generation = EXCLUDED.generation, \
+                 source_version = EXCLUDED.source_version, \
+                 source_cluster = EXCLUDED.source_cluster, \
+                 source_partition = EXCLUDED.source_partition, \
+                 source_sequence = EXCLUDED.source_sequence",
+            )
+            .bind(all(&rows, |row| row.0.tenant))
+            .bind(all(&rows, |row| row.1.resource_id))
+            .bind(all(&rows, |row| row.1.parent_id))
+            .bind(all(&rows, |row| row.1.type_name.clone()))
+            .bind(all(&rows, |row| row.2))
+            .bind(all(&rows, |row| row.1.state.clone()))
+            .bind(all(&rows, |row| row.1.inherit))
+            .bind(all(&rows, |row| row.1.acl_version))
+            .bind(all(&rows, |row| row.1.generation))
+            .bind(all(&rows, |row| row.1.version))
+            .bind(all(&rows, |row| row.0.cluster))
+            .bind(all(&rows, |row| row.0.partition))
+            .bind(all(&rows, |row| row.0.sequence))
+            .execute(tx.conn())
+            .await?;
+        }
+        let tuples: Vec<_> = std::mem::take(&mut self.tuples).into_iter().collect();
+        if !tuples.is_empty() {
+            fn all<T>(
+                rows: &[(TupleKey, (Option<i64>, bool))],
+                of: impl Fn(&TupleKey, Option<i64>, bool) -> T,
+            ) -> Vec<T> {
+                let one = |(key, (expires, on_space)): &_| of(key, *expires, *on_space);
+                rows.iter().map(one).collect()
+            }
+            sqlx::query(
+                "INSERT INTO proj_tuples (tenant_id, resource_id, relation, subject_kind, \
+                 subject_id, subject_relation, expires_at, on_space) \
+                 SELECT t.tenant, t.resource, t.relation, t.kind, t.subject, t.of, \
+                 timestamptz 'epoch' + t.expires * interval '1 microsecond', t.on_space \
+                 FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::uuid[], \
+                 $6::text[], $7::bigint[], $8::bool[]) \
+                 AS t (tenant, resource, relation, kind, subject, of, expires, on_space) \
+                 ON CONFLICT (tenant_id, resource_id, relation, subject_kind, subject_id, \
+                 subject_relation) DO UPDATE SET expires_at = EXCLUDED.expires_at",
+            )
+            .bind(all(&tuples, |key, _, _| key.0))
+            .bind(all(&tuples, |key, _, _| key.1))
+            .bind(all(&tuples, |key, _, _| key.2.clone()))
+            .bind(all(&tuples, |key, _, _| key.3.clone()))
+            .bind(all(&tuples, |key, _, _| key.4))
+            .bind(all(&tuples, |key, _, _| key.5.clone()))
+            .bind(all(&tuples, |_, expires, _| expires))
+            .bind(all(&tuples, |_, _, on_space| on_space))
+            .execute(tx.conn())
+            .await?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(sqlx::FromRow)]

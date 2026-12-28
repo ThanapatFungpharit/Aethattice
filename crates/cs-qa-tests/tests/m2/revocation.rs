@@ -172,7 +172,7 @@ async fn shared_file(w: &World, o: &Org, parent: &str) -> (String, String) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revocations_of_resources_reach_every_node_in_time() {
-    let Some(w) = World::new(Opts::timed(2)).await else {
+    let Some(w) = World::new(crate::load::unlimited(Opts::timed(2))).await else {
         return;
     };
     let o = scn::org(&w).await;
