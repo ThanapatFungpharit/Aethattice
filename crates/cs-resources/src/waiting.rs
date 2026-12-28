@@ -5,12 +5,10 @@
 //! leaves a note after a while, and writes that are about to begin let it go first. Every statement
 //! here is a transaction of its own: nobody holds a lock while waiting.
 
-use crate::fence::Fence;
 use cs_common::id::TenantId;
 use cs_db::{DbError, DomainPool};
 use futures::future::{Either, select};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -19,45 +17,92 @@ const PATIENCE: Duration = Duration::from_millis(100);
 /// For how long it asks at a time. What a crash leaves behind holds others up no longer than this.
 const ASKS_FOR: Duration = Duration::from_secs(3);
 
-/// Run `work`, a transaction on the decision `fence`. While it waits, others let it go first at the
-/// rows it changes. `me`: who waits, as given with the decision.
+/// Run `work`, a transaction. While it waits, others let it go first at the resources it changes:
+/// `changes` tells them, as far as it has come. `me`: who waits, as given with the decision.
 pub async fn go_first<T>(
     pool: &DomainPool,
     tenant: TenantId,
     me: Uuid,
-    fence: &Fence,
+    changes: impl Fn() -> Vec<Uuid>,
     work: impl Future<Output = T>,
 ) -> T {
-    let asked = AtomicBool::new(false);
-    let asking = async {
-        let mut noted = (Vec::new(), Instant::now());
-        loop {
-            tokio::time::sleep(PATIENCE).await;
-            let changes = fence.changed();
-            if changes.is_empty() || (changes == noted.0 && noted.1.elapsed() < ASKS_FOR / 2) {
-                continue;
-            }
-            asked.store(true, Ordering::SeqCst);
-            match announce(pool, tenant, &changes, me, ASKS_FOR).await {
-                Ok(()) => noted = (changes, Instant::now()),
-                Err(error) => tracing::warn!(%error, "a waiting change could not be announced"),
-            }
+    let mut work = pin!(work);
+    let mut notes = Notes {
+        pool,
+        tenant,
+        me,
+        on: Vec::new(),
+    };
+    let mut renewed = Instant::now();
+    let result = loop {
+        let pause = pin!(tokio::time::sleep(PATIENCE));
+        if let Either::Left((result, _)) = select(work.as_mut(), pause).await {
+            break result;
+        }
+        let changes = changes();
+        if changes.is_empty() || (changes == notes.on && renewed.elapsed() < ASKS_FOR / 2) {
+            continue;
+        }
+        notes.on.clone_from(&changes);
+        renewed = Instant::now();
+        let noting = pin!(announce(pool, tenant, &changes, me, ASKS_FOR));
+        let (done, noted) = match select(work.as_mut(), noting).await {
+            // The note may be on its way, so it cannot be taken back before it is there.
+            Either::Left((result, noting)) => (Some(result), noting.await),
+            Either::Right((noted, _)) => (None, noted),
+        };
+        if let Err(error) = noted {
+            tracing::warn!(%error, "a waiting change could not be announced");
+        }
+        if let Some(result) = done {
+            break result;
         }
     };
-    let result = {
-        let (work, asking) = (pin!(work), pin!(asking));
-        match select(work, asking).await {
-            Either::Left((result, _)) => result,
-            Either::Right((never, _)) => never,
+    let on = std::mem::take(&mut notes.on);
+    if !on.is_empty() {
+        forget(pool, tenant, on, me).await;
+    }
+    result
+}
+
+/// The notes of a change that has not ended.
+struct Notes<'a> {
+    pool: &'a DomainPool,
+    tenant: TenantId,
+    me: Uuid,
+    on: Vec<Uuid>,
+}
+
+impl Drop for Notes<'_> {
+    /// The request was given up, by a client that went away for example.
+    fn drop(&mut self) {
+        let on = std::mem::take(&mut self.on);
+        if on.is_empty() {
+            return;
         }
-    };
-    if asked.load(Ordering::SeqCst)
-        && let Err(error) = withdraw(pool, tenant, &fence.changed(), me).await
-    {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (pool, tenant, me) = (self.pool.clone(), self.tenant, self.me);
+            runtime.spawn(async move { forget(&pool, tenant, on, me).await });
+        }
+    }
+}
+
+async fn forget(pool: &DomainPool, tenant: TenantId, on: Vec<Uuid>, me: Uuid) {
+    if let Err(error) = withdraw(pool, tenant, &on, me).await {
         // It ends by itself.
         tracing::warn!(%error, "a waiting change could not be withdrawn");
     }
-    result
+}
+
+/// Remove what crashes have left behind. The table holds a few rows, so this reads all of it.
+pub async fn sweep(pool: &DomainPool) -> Result<u64, DbError> {
+    pool.transaction(|tx| {
+        Box::pin(async move {
+            let sql = "DELETE FROM waiting_changes WHERE until < now() - interval '1 minute'";
+            Ok(sqlx::query(sql).execute(tx.conn()).await?.rows_affected())
+        })
+    })
+    .await
 }
 
 /// Note for `lasts` that `waiter` waits to change `resources`, and drop what others left behind.

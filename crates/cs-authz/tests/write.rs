@@ -300,6 +300,31 @@ async fn a_change_of_a_busy_folder_goes_first() {
     let held_up = began.elapsed();
     assert!(held_up >= Duration::from_secs(1), "{held_up:?}");
     assert!(held_up < Duration::from_secs(4), "{held_up:?}");
+
+    // What nobody takes back is swept later.
+    env.system(move |tx, _| {
+        Box::pin(async move {
+            let sql = "UPDATE waiting_changes SET until = now() - interval '2 minutes'";
+            Ok(sqlx::query(sql).execute(tx.conn()).await.map(|_| ())?)
+        })
+    })
+    .await;
+    assert_eq!(waiting::sweep(resources).await.unwrap(), 1);
+
+    // A request that is given up while it waits takes its note back.
+    let me = below[1].into_uuid();
+    let changes = || vec![folder.into_uuid()];
+    let never = std::future::pending::<()>();
+    let given_up = waiting::go_first(resources, tenant, me, changes, never);
+    let given_up = tokio::time::timeout(Duration::from_millis(1_500), async {
+        tokio::join!(given_up, async {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            assert!(waits(Uuid::nil()).await, "the change is announced");
+        })
+    });
+    assert!(given_up.await.is_err());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waits(Uuid::nil()).await, "nobody waits any more");
     env.domains.cleanup().await;
 }
 

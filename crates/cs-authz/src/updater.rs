@@ -189,12 +189,12 @@ impl Updater {
                 Ok(done) => done,
             };
             worked |= done.alone.len() < done.reached;
-            // What follows the event that needs the turn can be applied together again, unless that
-            // has just failed: then the turns go as far, to find the event that is the reason.
-            let most = match group.len() {
-                1 => EVENTS_PER_TURN,
-                _ if done.failed => EVENTS_TOGETHER,
-                _ => 1,
+            // A turn ends after an event that did not need it, because the next ones can be
+            // applied together again. If that has just failed, the turns go as far as it did, to
+            // find the event that is the reason.
+            let (most, only) = match group.len() {
+                1 => (EVENTS_PER_TURN, false),
+                _ => (EVENTS_TOGETHER, !done.failed),
             };
             let mut reached = done.reached;
             for (turn, place) in done.alone.into_iter().enumerate() {
@@ -203,7 +203,10 @@ impl Updater {
                     break;
                 }
                 let (key, last_sequence) = group[place];
-                match self.turn(key, last_sequence, most, end, &mut cycle).await {
+                match self
+                    .turn(key, last_sequence, (most, only), end, &mut cycle)
+                    .await
+                {
                     Ok(()) => {
                         worked = true;
                         self.stopped.remove(&key);
@@ -256,14 +259,21 @@ impl Updater {
                 continue;
             };
             let source = self.sources[*index].clone();
-            let mut queues = self.queues(&source, part).await?;
+            // What cannot be read is left out before the read, which would fail for all.
+            let (apart, sound): (Vec<_>, Vec<_>) =
+                (0..part.len()).partition(|place| self.troubled.contains(&part[*place].0));
+            let wanted: Vec<_> = sound.iter().map(|place| part[*place]).collect();
+            let read = self.queues(&source, &wanted).await?;
+            let mut queues: Vec<Queue> = part.iter().map(|_| Queue::default()).collect();
+            for (place, queue) in sound.into_iter().zip(read) {
+                queues[place] = queue;
+            }
+            for place in apart {
+                (queues[place].reached, queues[place].alone) = (true, true);
+            }
             let mut events = Vec::new();
             for (number, queue) in queues.iter_mut().enumerate() {
                 let waiting = std::mem::take(&mut queue.waiting);
-                if self.troubled.contains(&part[number].0) {
-                    (queue.reached, queue.alone) = (true, true);
-                    continue;
-                }
                 events.extend(waiting.into_iter().map(|waiting| (number, waiting)));
             }
             let mut events = events.into_iter().peekable();
@@ -483,13 +493,14 @@ impl Updater {
             .map_err(given_up)
     }
 
-    /// Apply up to `most` events of one partition, at least one and no more after `end`,
+    /// Apply up to `most` events of one partition, at least one and no more after `end`, and with
+    /// `only` no more after one that could have been applied together with others,
     /// and drop its activity row when all are applied.
     async fn turn(
         &mut self,
         key: PartitionKey,
         last_sequence: i64,
-        most: i64,
+        (most, only): (i64, bool),
         end: Instant,
         cycle: &mut Cycle,
     ) -> Result<(), AuthzError> {
@@ -513,11 +524,11 @@ impl Updater {
                 Ok(records) => (records, None),
             };
         for record in &records {
-            self.apply(source, record).await?;
+            let needed = self.apply(source, record).await?;
             applied = record.sequence;
             cycle.applied += 1;
             record_lag(&source.domain, record.event_id);
-            if Instant::now() >= end && applied < last_sequence {
+            if (Instant::now() >= end || (only && !needed)) && applied < last_sequence {
                 cycle.more = true;
                 return Ok(());
             }
@@ -566,11 +577,12 @@ impl Updater {
         Ok(sequence.unwrap_or(0))
     }
 
+    /// Apply one event. Whether it had to be alone.
     async fn apply(
         &mut self,
         source: &SourceDomain,
         record: &OutboxRecord,
-    ) -> Result<(), AuthzError> {
+    ) -> Result<bool, AuthzError> {
         let event = Arc::new(event::decode(&source.domain, record)?);
         let position = Position {
             tenant: record.tenant_id,
@@ -596,6 +608,7 @@ impl Updater {
                 .await?
         };
         self.provision(record, &event).await?;
+        let needed = asks_for_work(&event) || !plan.revocations.is_empty();
         let (writer, domain) = (self.writer, source.domain.to_string());
         let writes = Arc::new((plan, records, domain));
         self.authz
@@ -610,7 +623,8 @@ impl Updater {
                 })
             })
             .await
-            .map_err(given_up)
+            .map_err(given_up)?;
+        Ok(needed)
     }
 
     async fn plan(&self, position: Position, event: Arc<Event>) -> Result<Plan, AuthzError> {

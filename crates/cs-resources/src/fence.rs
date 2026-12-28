@@ -71,7 +71,8 @@ impl Fence {
         changes.insert(resource.into_uuid());
     }
 
-    pub(crate) fn changed(&self) -> Vec<Uuid> {
+    /// What [`Self::changes`] was called for.
+    pub fn changed(&self) -> Vec<Uuid> {
         let changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
         changes.iter().copied().collect()
     }

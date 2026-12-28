@@ -327,7 +327,8 @@ impl BulkMoveSaga {
                 Ok(fence.check_deadline()?)
             })
         });
-        waiting::go_first(pool, tenant, operation.into_uuid(), &decided, work).await
+        let me = operation.into_uuid();
+        waiting::go_first(pool, tenant, me, || decided.changed(), work).await
     }
 }
 

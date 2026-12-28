@@ -168,7 +168,8 @@ impl Writes {
     ) -> Result<Instant, Box<Error>> {
         let deadline = Instant::now() + self.deadline;
         let context = merge(context, &self.resources_head(tenant).await?)?;
-        self.authorize(tenant, principal, &[need], &context).await?;
+        // Nobody has to go first: this write locks no resource.
+        self.decide(tenant, principal, &[need], &context).await?;
         Ok(deadline)
     }
 
@@ -220,7 +221,7 @@ impl Writes {
                     Ok(written)
                 })
             });
-            let result = waiting::go_first(pool, tenant, me, &decided, work).await;
+            let result = waiting::go_first(pool, tenant, me, || decided.changed(), work).await;
             match result.map_err(ResourceError::from_db) {
                 Ok(written) => return Ok(written),
                 Err(ResourceError::StaleDecision) => {

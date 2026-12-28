@@ -323,7 +323,8 @@ impl SagaDefinition for CreationSaga {
     ) -> BoxFuture<'c, Result<Option<StepDone>, DbError>> {
         Box::pin(async move {
             let me = ctx.operation_id.into_uuid();
-            waiting::go_first(pool, ctx.tenant_id, me, fence_of(ctx)?, work).await
+            let fence = fence_of(ctx)?;
+            waiting::go_first(pool, ctx.tenant_id, me, || fence.changed(), work).await
         })
     }
 
