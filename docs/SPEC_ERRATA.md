@@ -73,7 +73,7 @@ Owner decision `N8` (2026-12-17): these M2 policies are frozen with provisional 
 |---|---|---|---|
 | Heartbeat interval h | 250 ms | 100–500 ms, and h + p ≤ 500 ms | M2 contract §2.3, §11 (provisional, N8) |
 | Consumer poll interval q | 100 ms | 50–500 ms | M2 contract §11 (provisional, N8) |
-| Tenant sampling interval H / projection lag bound L_p | 100 ms / S/2 (when unset) | H 50 ms–1 s, L_p 200 ms–29 s, and H + L_p ≤ S − q | M2 contract §2.5, §11 (provisional, N8); ranges M2 contract rev 10 (owner D1 2026-12-17) |
+| Tenant sampling interval H / projection lag bound L_p | the smaller of 500 ms and S − q − L_p / S/2 (when unset) | H 50 ms–1 s, L_p 200 ms–29 s, and H + L_p ≤ S − q | M2 contract §2.5, §11 (L_p provisional, N8); ranges M2 contract rev 10 (owner D1 2026-12-17); default H raised from 100 ms by the owner on 2026-12-28, with the measurement in docs/qa/M2-gate.md G-23 |
 | Heartbeat publish budget p | 200 ms | 50–500 ms, with the §2.3 inequalities | M2 contract §2.3, §11 (provisional, N8) |
 | Takeover jitter margin m | 100 ms | 50–500 ms | M2 contract §11 (provisional, N8) |
 | Takeover start budget c | 100 ms | 50–500 ms, with the §2.3 inequalities | M2 contract §2.3, §11 (provisional, N8) |
