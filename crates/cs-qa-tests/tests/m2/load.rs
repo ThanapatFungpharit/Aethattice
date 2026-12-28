@@ -61,6 +61,8 @@ fn judge(what: &str, value: f64, budget: f64) -> bool {
 #[derive(Default)]
 struct Sampling {
     calls: i64,
+    /// Times the heads of a source were read. Requests that only read never do that.
+    ticks: i64,
     exec_ms: i64,
     /// The worst p99 of one of the statements, from the database's own histogram.
     p99_ms: f64,
@@ -100,6 +102,9 @@ async fn sampling(w: &World) -> Sampling {
             "sampling statement={table} calls={calls} exec_ms={spent} p99_ms={p99:.1}"
         ));
         all.calls += calls;
+        if table == "outbox_counters" {
+            all.ticks = all.ticks.max(calls);
+        }
         all.exec_ms += spent;
         all.p99_ms = all.p99_ms.max(p99);
     }
@@ -175,7 +180,13 @@ async fn poll_for(w: &World, time: Duration) -> Vec<Duration> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "load measurement; command in the module documentation"]
 async fn sampling_and_activity_stay_within_their_budgets() {
-    let Some(w) = World::new(Opts::timed(1)).await else {
+    let mut opts = Opts::timed(1);
+    let interval = from_env("CS_QA_SAMPLING_MS", 0);
+    if interval > 0 {
+        let interval = i64::try_from(interval).unwrap();
+        opts = opts.with(PolicyKey::TenantSamplingIntervalMs, interval);
+    }
+    let Some(w) = World::new(opts).await else {
         return;
     };
     let count = from_env("CS_QA_TENANTS", 200);
@@ -201,9 +212,12 @@ async fn sampling_and_activity_stay_within_their_budgets() {
     ];
     let mut used = Vec::new();
     let mut sampled = Sampling::default();
+    let mut ticks = 0;
     for (phase, active) in phases {
         // The window of §2.5 is 10 s: after it, nothing is sampled any more.
         tokio::time::sleep(Duration::from_secs(11)).await;
+        // The first sample of each tenant is not the steady load.
+        keep_active(&w, active, Duration::from_secs(6)).await;
         forget_statements(&w).await;
         let (began, before) = (Instant::now(), database_cpu());
         let refused = keep_active(&w, active, time).await;
@@ -212,12 +226,14 @@ async fn sampling_and_activity_stay_within_their_budgets() {
         let cost = sampling(&w).await;
         record(&format!(
             "sampling phase={phase} tenants={count} seconds={seconds:.0} refused={refused} \
-             queries_per_s={:.1} exec_ms_per_s={:.1} p99_ms={:.1} database_cores={cpu:.3}",
+             ticks={} queries_per_s={:.1} exec_ms_per_s={:.1} p99_ms={:.1} database_cores={cpu:.3}",
+            cost.ticks,
             cost.calls as f64 / seconds,
             cost.exec_ms as f64 / seconds,
             cost.p99_ms
         ));
         used.push(cpu);
+        ticks = ticks.max(cost.ticks);
         if phase == "all_tenants" {
             sampled = cost;
         }
@@ -231,7 +247,10 @@ async fn sampling_and_activity_stay_within_their_budgets() {
     if noise < 0.025 {
         kept &= judge("sampling % of a database core", cpu * 100.0, 5.0);
     } else {
-        let rate = sampled.calls as f64 / time.as_secs_f64();
+        // The database drops the counts of a statement now and then. A tick reads all tenants at
+        // once, so the phases have equally many, and the largest count is the complete one.
+        assert!(ticks > 0, "no phase counted the reads of the heads");
+        let rate = (ticks * SAMPLED.len() as i64) as f64 / time.as_secs_f64();
         kept &= judge("sampling queries/s (CPU too noisy)", rate, 10.0);
     }
 
