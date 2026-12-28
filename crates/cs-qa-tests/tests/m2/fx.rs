@@ -1797,13 +1797,16 @@ impl World {
             headers.any(|(one, _)| one.eq_ignore_ascii_case(name))
         };
         let mut request = request.bearer(&user.token);
+        if request.method() != "GET" && !has(&request, "idempotency-key") {
+            request = request.idem(&new_id());
+        }
+        let without = request.clone();
+        let mut attached = false;
         if !has(&request, CONTEXT)
             && let Some(seen) = user.context()
         {
             request = after(request, &seen);
-        }
-        if request.method() != "GET" && !has(&request, "idempotency-key") {
-            request = request.idem(&new_id());
+            attached = true;
         }
         // With the short S of the timed worlds, a slow host makes a node refuse now and then
         // (§2.5). It says that the request may be sent again, so this does, and records it. Tests
@@ -1819,6 +1822,12 @@ impl World {
             ));
             tokio::time::sleep(Duration::from_millis(100)).await;
             answer = self.nodes[node].call(request.clone()).await;
+        }
+        // On a slow host a test can outlive its last token (10 min). The client goes on without it.
+        if attached && (answer.status, answer.detail()) == (400, "consistency_context_expired") {
+            record("context_expired_in_passing");
+            *lock(&user.seen) = None;
+            answer = self.nodes[node].call(without).await;
         }
         if let Some(context) = answer.context() {
             *lock(&user.seen) = Some(context);
@@ -2059,15 +2068,20 @@ pub fn scan_text(log: &str) -> Vec<String> {
     let mut secrets = m1fx::secrets_snapshot();
     secrets.sort_by(|a, b| a.1.cmp(&b.1));
     secrets.dedup_by(|a, b| a.1 == b.1);
-    // In parts: one expression over tens of thousands of secrets takes too much memory.
+    // In parts, and of long ones only the end: one expression over tens of thousands of secrets takes
+    // too much memory. The end of a token is its signature, which no other one has.
+    let end = |secret: &str| {
+        let from = secret.len().saturating_sub(100);
+        secret.get(from..).unwrap_or(secret).to_owned()
+    };
     for some in secrets.chunks(2_000) {
-        let any: Vec<String> = some.iter().map(|(_, v)| regex::escape(v)).collect();
+        let any: Vec<String> = some.iter().map(|(_, v)| regex::escape(&end(v))).collect();
         let any = regex::RegexBuilder::new(&any.join("|"))
             .size_limit(1 << 28)
             .build()
             .unwrap();
         for hit in any.find_iter(log).take(20) {
-            let kind = some.iter().find(|(_, value)| value == hit.as_str());
+            let kind = some.iter().find(|(_, value)| end(value) == hit.as_str());
             let kind = kind.map_or("a secret", |(kind, _)| kind);
             found.push(format!("{kind} after {:?}", before(hit.start())));
         }

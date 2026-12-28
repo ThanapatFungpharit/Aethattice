@@ -486,11 +486,11 @@ pub const POLICY_TABLE: &[PolicySpec] = &[
     },
     PolicySpec {
         key: "tenant_sampling_interval_ms",
-        default: 100,
+        default: 500,
         min: 50,
         max: 1_000,
         unit: "milliseconds",
-        source: "M2 contract §2.5, §11 H: default 100 ms; range 50 ms–1 s per owner decision D1 (2026-12-17, TL ruling), erratum C13 row (M2 contract rev 10); check-config also enforces H + L_p <= S - q",
+        source: "M2 contract §2.5, §11 H: default the smaller of 500 ms and S - q - L_p when unset (owner 2026-12-28, M2 contract rev 36); range 50 ms–1 s per owner decision D1 (2026-12-17, TL ruling), erratum C13 row (M2 contract rev 10); check-config also enforces H + L_p <= S - q",
     },
     PolicySpec {
         key: "projection_lag_bound_ms",
@@ -701,6 +701,14 @@ impl Policy {
                 PolicyKey::ProjectionLagBoundMs => {
                     return self.get(PolicyKey::RevocationStalenessMs) / 2;
                 }
+                // H defaults to 500 ms, or to what H + L_p <= S - q leaves (M2 contract §2.5), but
+                // never below its range: `check-config` then names the inequality.
+                PolicyKey::TenantSamplingIntervalMs => {
+                    let room = self.get(PolicyKey::RevocationStalenessMs)
+                        - self.get(PolicyKey::ConsumerPollIntervalMs)
+                        - self.get(PolicyKey::ProjectionLagBoundMs);
+                    return room.clamp(50, 500);
+                }
                 // T_t defaults to h + p + q + m (M2 contract §2.3).
                 PolicyKey::TakeoverDelayMs => {
                     return self.get(PolicyKey::HeartbeatIntervalMs)
@@ -756,8 +764,8 @@ impl Policy {
         self.get(PolicyKey::ProjectionLagBoundMs)
     }
 
-    /// Tenant sampling interval H (M2 contract §2.5): `tenant_sampling_interval_ms`, 100 ms by
-    /// default.
+    /// Tenant sampling interval H (M2 contract §2.5): `tenant_sampling_interval_ms`; when
+    /// unset the smaller of 500 ms and S - q - L_p.
     pub fn tenant_sampling_interval_ms(&self) -> i64 {
         self.get(PolicyKey::TenantSamplingIntervalMs)
     }
@@ -1721,7 +1729,7 @@ policy = ["idempotency_retention_hours"]
         (PolicyKey::ProjectionReconcilerFullPassHours, 24),
         (PolicyKey::RevocationRecordRetentionHours, 24),
         (PolicyKey::TrashRetentionDays, 30),
-        (PolicyKey::TenantSamplingIntervalMs, 100),
+        (PolicyKey::TenantSamplingIntervalMs, 500),
         (PolicyKey::ProjectionLagBoundMs, 1_000),
         (PolicyKey::TakeoverDelayMs, 650),
     ];
@@ -1877,7 +1885,7 @@ policy = ["idempotency_retention_hours"]
         assert!(invalid(&takeover_too_slow).contains("3q + T_t + c + p < S fails"));
 
         let sampling_too_slow = with_policy_lines(
-            "revocation_staleness_ms = 1000\nheartbeat_interval_ms = 100\nheartbeat_publish_budget_ms = 50\nconsumer_poll_interval_ms = 450\ntakeover_jitter_margin_ms = 50\ntakeover_start_budget_ms = 50",
+            "revocation_staleness_ms = 1000\nheartbeat_interval_ms = 100\nheartbeat_publish_budget_ms = 50\nconsumer_poll_interval_ms = 450\ntakeover_jitter_margin_ms = 50\ntakeover_start_budget_ms = 50\ntenant_sampling_interval_ms = 100",
         );
         assert!(invalid(&sampling_too_slow).contains("H + L_p <= S - q fails"));
 
@@ -1952,7 +1960,22 @@ policy = ["idempotency_retention_hours"]
             .unwrap();
         assert_eq!(faster_heartbeat.takeover_delay_ms(), 500);
         assert_eq!(faster_heartbeat.projection_lag_bound_ms(), 1_500);
-        assert_eq!(faster_heartbeat.tenant_sampling_interval_ms(), 100);
+        assert_eq!(faster_heartbeat.tenant_sampling_interval_ms(), 500);
+        // H gives way when S or L_p leaves less room, so the defaults fit at every S.
+        for (staleness, expected) in [(1_000, 400), (1_199, 500), (1_200, 500), (30_000, 500)] {
+            let policy = Policy::default()
+                .with_value(PolicyKey::RevocationStalenessMs, staleness)
+                .unwrap();
+            assert_eq!(
+                policy.tenant_sampling_interval_ms(),
+                expected,
+                "{staleness}"
+            );
+        }
+        let long_lag = Policy::default()
+            .with_value(PolicyKey::ProjectionLagBoundMs, 1_500)
+            .unwrap();
+        assert_eq!(long_lag.tenant_sampling_interval_ms(), 400);
         // Explicit values win over the derived defaults.
         let explicit = Policy::default()
             .with_value(PolicyKey::TakeoverDelayMs, 700)

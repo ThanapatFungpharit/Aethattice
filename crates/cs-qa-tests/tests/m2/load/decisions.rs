@@ -3,9 +3,7 @@
 //! check, also through large nested groups. With H.2-1, the cached check alone.
 
 use super::{report, unlimited};
-use crate::fx::{
-    self, MEMBER, Opts, U, World, after, get, if_match, new_id, patch, percentile, record,
-};
+use crate::fx::{self, MEMBER, Opts, U, World, after, get, new_id, percentile, post, record};
 use crate::metering::value;
 use crate::scn::{self, own};
 use cs_common::config::PolicyKey;
@@ -72,10 +70,7 @@ async fn size_and_cost_of_consistency_tokens() {
             return;
         };
         let o = scn::org(&w).await;
-        let mut files = Vec::new();
-        for n in 0..100 {
-            files.push(own(&w.file(&o.alice, &o.folder, &format!("f{n}")).await));
-        }
+        let file = own(&w.file(&o.alice, &o.folder, "read").await);
         w.settle(o.tenant).await;
         let handles = async || {
             let sql = "SELECT count(*) FROM snapshot_handles";
@@ -84,15 +79,15 @@ async fn size_and_cost_of_consistency_tokens() {
         // A client that starts without a token, and passes on what each answer brings.
         let mut token: Option<String> = None;
         let mut writes = Vec::new();
-        for (n, file) in (1..).zip(&files) {
-            let rename = patch(&format!("/resources/{file}"), json!({ "name": "new" }));
-            let mut rename = if_match(rename, 1).idem(&new_id());
+        for n in 1..=100 {
+            let body = json!({ "parent_id": o.folder, "type": "drive.file", "name": "n" });
+            let mut write = post("/resources", body).idem(&new_id());
             if let Some(token) = &token {
-                rename = after(rename, token);
+                write = after(write, token);
             }
             let before = handles().await;
             let began = Instant::now();
-            let done = w.with_token(0, &o.alice.token, rename).await.expect(200);
+            let done = w.with_token(0, &o.alice.token, write).await.expect(201);
             writes.push(began.elapsed());
             let new = done.context().expect("the token of a write");
             if [1, 2, 5, 10, 20, 50, 100].contains(&n) {

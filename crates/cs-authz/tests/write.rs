@@ -19,10 +19,14 @@ use cs_resources::fence::Authority;
 use cs_resources::folder::BucketingPolicy;
 use cs_resources::hierarchy::{self, NewResource, Written};
 use cs_resources::model::SpaceKind;
+use cs_resources::waiting;
+use futures::future::join_all;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
 use support::{Env, PLENTY, context, drain, name, source};
 
 /// Code and `errors[]` code.
@@ -200,6 +204,145 @@ async fn an_outdated_decision_is_taken_again_once_the_projection_has_the_change(
     env.domains.cleanup().await;
 }
 
+/// Writers below a folder lock it shared without a gap. A change of the folder does not wait for them
+/// to end, and one that has died holds nobody up for long.
+#[tokio::test]
+async fn a_change_of_a_busy_folder_goes_first() {
+    let Some(mut env) = Env::new().await else {
+        return;
+    };
+    let space = env.create("core.space", None).await;
+    let folder = env.create("drive.folder", Some(space)).await;
+    let mut below = Vec::new();
+    for _ in 0..6 {
+        below.push(env.create("drive.folder", Some(folder)).await);
+    }
+    // Two levels, so the busy folder gets deeper when they are moved into it.
+    let deep = env.create("drive.folder", Some(space)).await;
+    env.create("drive.folder", Some(deep)).await;
+    drain(&mut env.updater).await;
+    let writes = env.writes(PLENTY, PLENTY);
+    let (tenant, owner, principal) = (env.tenant, env.owner, env.owner());
+    let none = ConsistencyVector::new();
+    let over = AtomicBool::new(false);
+    let written = AtomicUsize::new(0);
+    let write = async |resource: ResourceId, holds: Duration| {
+        let needs = [Need::new(resource, "edit")];
+        let done = writes.run(tenant, principal, &needs, &none, |tx, fence| {
+            Box::pin(async move {
+                let ctx = context(tenant, owner, Authority::Decided(&fence));
+                let done = hierarchy::rename(tx, &ctx, resource, &name("B"), None).await;
+                tokio::time::sleep(holds).await;
+                done
+            })
+        });
+        done.await.unwrap();
+    };
+    let busy = async |resource: ResourceId| {
+        while !over.load(Ordering::SeqCst) {
+            write(resource, Duration::from_millis(300)).await;
+            written.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let change = async {
+        let mut worst = Duration::ZERO;
+        for _ in 0..3 {
+            // Everybody is at it, however slow the host is.
+            let goal = written.load(Ordering::SeqCst) + below.len();
+            let busy = async {
+                while written.load(Ordering::SeqCst) < goal {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let busy = tokio::time::timeout(3 * PLENTY, busy).await;
+            busy.expect("nobody writes");
+            let began = Instant::now();
+            write(folder, Duration::ZERO).await;
+            worst = worst.max(began.elapsed());
+        }
+        let needs = [Need::new(deep, "move"), Need::new(folder, "create_child")];
+        let began = Instant::now();
+        let moved = writes.run(tenant, principal, &needs, &none, |tx, fence| {
+            Box::pin(async move {
+                let ctx = context(tenant, owner, Authority::Decided(&fence));
+                hierarchy::move_to(tx, &ctx, deep, folder, None).await
+            })
+        });
+        moved.await.unwrap();
+        worst = worst.max(began.elapsed());
+        over.store(true, Ordering::SeqCst);
+        worst
+    };
+    // Until the last writer is done: they wait for it.
+    let updating = async {
+        loop {
+            drain(&mut env.updater).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let all = join_all(below.iter().map(|id| busy(*id)));
+    let worst = tokio::select! {
+        (worst, _) = async { tokio::join!(change, all) } => worst,
+        () = updating => unreachable!(),
+    };
+    drain(&mut env.updater).await;
+    assert!(worst < Duration::from_secs(3), "waited {worst:?}");
+
+    let resources = env.domains.pool(&DomainId::Resources);
+    let dead = space.into_uuid();
+    let lasts = Duration::from_secs(60);
+    let waits = async |me| {
+        let folder = [folder.into_uuid()];
+        let waits = waiting::others_wait(resources, tenant, &folder, me);
+        waits.await.unwrap()
+    };
+    let nobody_waits = async || {
+        let gone = async {
+            while waits(Uuid::nil()).await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        // Less than a note lasts by itself.
+        let gone = tokio::time::timeout(Duration::from_millis(2_500), gone).await;
+        gone.expect("a note outlives its change");
+    };
+    nobody_waits().await;
+    waiting::announce(resources, tenant, &[folder.into_uuid()], dead, lasts)
+        .await
+        .unwrap();
+    assert!(waits(Uuid::nil()).await && !waits(dead).await);
+    let began = Instant::now();
+    write(below[0], Duration::ZERO).await;
+    let held_up = began.elapsed();
+    assert!(held_up >= Duration::from_secs(1), "{held_up:?}");
+    assert!(held_up < Duration::from_secs(4), "{held_up:?}");
+
+    // What nobody takes back is swept later.
+    env.system(move |tx, _| {
+        Box::pin(async move {
+            let sql = "UPDATE waiting_changes SET until = now() - interval '2 minutes'";
+            Ok(sqlx::query(sql).execute(tx.conn()).await.map(|_| ())?)
+        })
+    })
+    .await;
+    assert_eq!(waiting::sweep(resources).await.unwrap(), 1);
+
+    // A request that is given up while it waits takes its note back.
+    let me = below[1].into_uuid();
+    let changes = || vec![folder.into_uuid()];
+    let never = std::future::pending::<()>();
+    let given_up = waiting::go_first(resources, tenant, me, changes, never);
+    let given_up = tokio::time::timeout(Duration::from_millis(1_500), async {
+        tokio::join!(given_up, async {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            assert!(waits(Uuid::nil()).await, "the change is announced");
+        })
+    });
+    assert!(given_up.await.is_err());
+    nobody_waits().await;
+    env.domains.cleanup().await;
+}
+
 #[tokio::test]
 async fn an_identity_revocation_committed_before_the_decision_is_in_it() {
     let Some(mut env) = Env::new().await else {
@@ -316,11 +459,10 @@ async fn a_revocation_waits_for_a_write_that_already_holds_its_rows() {
     let writes = env.impatient();
     let (tenant, owner) = (env.tenant, env.owner);
     let (locked, mut is_locked) = tokio::sync::mpsc::unbounded_channel();
-    let committed = AtomicUsize::new(0);
     let needs = [Need::new(nested, "edit")];
     let none = ConsistencyVector::new();
     let write = async {
-        let result = writes
+        writes
             .run(tenant, env.owner(), &needs, &none, |tx, fence| {
                 let locked = locked.clone();
                 Box::pin(async move {
@@ -331,21 +473,32 @@ async fn a_revocation_waits_for_a_write_that_already_holds_its_rows() {
                     Ok(written)
                 })
             })
-            .await;
-        committed.fetch_add(1, Ordering::SeqCst);
-        result
+            .await
     };
     let revoke = async {
         let first = tokio::time::timeout(PLENTY, is_locked.recv());
         first.await.unwrap().unwrap();
-        env.trash(folder).await;
-        committed.load(Ordering::SeqCst)
+        // Its transaction reads the row of the write once it has its own lock: what it sees there
+        // was committed before it.
+        env.system(move |tx, ctx| {
+            Box::pin(async move {
+                hierarchy::trash(tx, &ctx, folder, None).await?;
+                let sql = "SELECT name FROM resources WHERE tenant_id = $1 AND resource_id = $2";
+                let name: String = sqlx::query_scalar(sql)
+                    .bind(ctx.tenant.as_uuid())
+                    .bind(nested.as_uuid())
+                    .fetch_one(tx.conn())
+                    .await?;
+                Ok(name)
+            })
+        })
+        .await
     };
     // Either the write was first, or the database aborted it for the revocation and the fence
     // stopped its repetition. It never commits after the revocation.
-    let (written, writes_before) = tokio::join!(write, revoke);
+    let (written, seen) = tokio::join!(write, revoke);
     match written {
-        Ok(_) => assert_eq!(writes_before, 1, "the revocation did not wait"),
+        Ok(_) => assert_eq!(seen, "B", "the revocation did not wait"),
         Err(error) => assert_eq!(problem::<()>(Err(error)), behind()),
     }
     env.domains.cleanup().await;

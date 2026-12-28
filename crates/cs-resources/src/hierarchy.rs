@@ -417,7 +417,9 @@ async fn attach(
 ) -> Result<Option<ResourceId>, DbError> {
     let folder = chain.container().resource_id;
     if let Some(height) = height {
-        chain.raise_heights(tx, ctx.tenant, height).await?;
+        chain
+            .raise_heights(tx, ctx.tenant, height, ctx.authority)
+            .await?;
     }
     folder::put_entry(tx, resource, height.is_some()).await?;
     let crossed = folder::count_insert(tx, ctx.tenant, folder, &ctx.bucketing).await?;

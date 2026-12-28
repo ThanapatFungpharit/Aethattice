@@ -254,6 +254,17 @@ pub trait SagaDefinition: Send + Sync + 'static {
         false
     }
 
+    /// Runs beside the transaction of a step: `work` is the transaction, in `pool`, and has to be
+    /// awaited. For a step that has to tell others while it waits for a lock.
+    fn around<'c>(
+        &'c self,
+        _ctx: &'c StepContext,
+        _pool: &'c DomainPool,
+        work: BoxFuture<'c, Result<Option<StepDone>, DbError>>,
+    ) -> BoxFuture<'c, Result<Option<StepDone>, DbError>> {
+        work
+    }
+
     /// The last thing before COMMIT of a step that `apply` ran. An error rolls the step back.
     fn before_commit(&self, _ctx: &StepContext) -> Result<(), DbError> {
         Ok(())
@@ -892,32 +903,32 @@ impl SagaExecutor {
             let mut ctx = Self::ctx(rec, step.name);
             ctx.prepared = def.prepare(&ctx, again).await?;
             let ctx = Arc::new(ctx);
-            let result = pool
-                .transaction(|tx| {
-                    let (def, ctx) = (def.clone(), ctx.clone());
-                    Box::pin(async move {
-                        match claim_receipt(tx, tenant, op, ctx.step).await? {
-                            Receipt::Existing(b) => Ok(b.done),
-                            Receipt::Claimed => {
-                                let done = def.apply(&ctx, tx).await?;
-                                if done.outbox.is_empty() {
-                                    return Err(DbError::Invalid(format!(
-                                        "step {} wrote no outbox event",
-                                        ctx.step
-                                    )));
-                                }
-                                let body = StepRecordBody {
-                                    committed: true,
-                                    done: Some(done.clone()),
-                                };
-                                write_receipt(tx, tenant, op, ctx.step, &body).await?;
-                                def.before_commit(&ctx)?;
-                                Ok(Some(done))
+            let (run_def, run_ctx) = (def.clone(), ctx.clone());
+            let work = pool.transaction(move |tx| {
+                let (def, ctx) = (run_def.clone(), run_ctx.clone());
+                Box::pin(async move {
+                    match claim_receipt(tx, tenant, op, ctx.step).await? {
+                        Receipt::Existing(b) => Ok(b.done),
+                        Receipt::Claimed => {
+                            let done = def.apply(&ctx, tx).await?;
+                            if done.outbox.is_empty() {
+                                return Err(DbError::Invalid(format!(
+                                    "step {} wrote no outbox event",
+                                    ctx.step
+                                )));
                             }
+                            let body = StepRecordBody {
+                                committed: true,
+                                done: Some(done.clone()),
+                            };
+                            write_receipt(tx, tenant, op, ctx.step, &body).await?;
+                            def.before_commit(&ctx)?;
+                            Ok(Some(done))
                         }
-                    })
+                    }
                 })
-                .await;
+            });
+            let result = def.around(&ctx, pool, Box::pin(work)).await;
             match result {
                 Err(error) if !again && def.is_outdated(&error) => again = true,
                 result => break result?,

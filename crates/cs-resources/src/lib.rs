@@ -24,6 +24,7 @@ pub mod sharing;
 pub mod space;
 pub mod tenant_policy;
 pub mod types;
+pub mod waiting;
 
 use cs_db::migrate::{MigrationError, MigrationSet};
 
@@ -46,6 +47,10 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
         (
             "0103_expiry_indexes.expand.sql",
             include_str!("../migrations/resources/0103_expiry_indexes.expand.sql"),
+        ),
+        (
+            "0104_waiting_changes.expand.sql",
+            include_str!("../migrations/resources/0104_waiting_changes.expand.sql"),
         ),
     ])
 }

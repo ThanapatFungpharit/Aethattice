@@ -5,6 +5,7 @@ use crate::error::ResourceError;
 use crate::folder::BucketingPolicy;
 use crate::provisioning::system_write;
 use crate::sharing::{self, Ending};
+use crate::waiting;
 use cs_common::id::{ResourceId, TenantId};
 use cs_db::{DbError, DomainPool};
 use std::time::Duration;
@@ -13,6 +14,8 @@ use uuid::Uuid;
 /// The shares of one pass, and as many links. What is left is due in the next one.
 const BATCH: i64 = 200;
 const BUCKETS: usize = 16;
+/// Between two looks for notes of waiting changes that nobody took back.
+const SWEEP: Duration = Duration::from_secs(60);
 
 /// Buckets of the expiry indexes, whose expression this repeats.
 const DUE: [&str; 2] = [
@@ -96,7 +99,7 @@ async fn end(
     };
     let tenant = TenantId::from_uuid(tenant).map_err(invalid)?;
     let resource = ResourceId::from_uuid(resource).map_err(invalid)?;
-    pool.transaction(move |tx| {
+    let work = pool.transaction(move |tx| {
         Box::pin(async move {
             let write = system_write(tenant, bucketing);
             if is_link {
@@ -107,16 +110,25 @@ async fn end(
             }
             Ok(())
         })
-    })
-    .await
-    .map_err(ResourceError::from_db)
+    });
+    // The folder may be busy, and the next ones wait for this one.
+    let changes = || vec![resource.into_uuid()];
+    let ended = waiting::go_first(pool, tenant, share, changes, work).await;
+    ended.map_err(ResourceError::from_db)
 }
 
 /// End what is due again and again, one pass within `period`.
 pub async fn run(pool: &DomainPool, bucketing: BucketingPolicy, period: Duration) {
     // Failed ones come first again, so they must not make the passes follow at once.
     let mut last = std::time::Instant::now();
+    let mut swept = last;
     loop {
+        if swept.elapsed() >= SWEEP {
+            swept = std::time::Instant::now();
+            if let Err(error) = waiting::sweep(pool).await {
+                tracing::warn!(%error, "sweeping the notes of waiting changes failed");
+            }
+        }
         match end_due(pool, bucketing).await {
             Ok(pass) => {
                 metrics::counter!("cs_resources_shares_expired_total")

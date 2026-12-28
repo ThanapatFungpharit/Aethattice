@@ -132,23 +132,34 @@ impl Chain {
         tx: &mut DomainTx,
         tenant: TenantId,
         height: i16,
+        authority: Authority<'_>,
     ) -> Result<(), DbError> {
+        let (mut ids, mut heights) = (Vec::new(), Vec::new());
         let mut needed = height;
         for ancestor in &self.0 {
             needed += 1;
             if ancestor.container_height >= needed {
                 break;
             }
-            sqlx::query(
-                "UPDATE resources SET container_height = $3 \
-                 WHERE tenant_id = $1 AND resource_id = $2 AND container_height < $3",
-            )
-            .bind(tenant.as_uuid())
-            .bind(ancestor.resource_id.as_uuid())
-            .bind(needed)
-            .execute(tx.conn())
-            .await?;
+            authority.changes(ancestor.resource_id);
+            ids.push(ancestor.resource_id.into_uuid());
+            heights.push(needed);
         }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "/*+ Leading((n r)) YbBatchedNL(n r) IndexScan(r resources_pkey) */ \
+             UPDATE resources r SET container_height = n.height \
+             FROM unnest($2::uuid[], $3::smallint[]) AS n (resource_id, height) \
+             WHERE r.tenant_id = $1 AND r.resource_id = n.resource_id \
+             AND r.container_height < n.height",
+        )
+        .bind(tenant.as_uuid())
+        .bind(ids)
+        .bind(heights)
+        .execute(tx.conn())
+        .await?;
         Ok(())
     }
 }

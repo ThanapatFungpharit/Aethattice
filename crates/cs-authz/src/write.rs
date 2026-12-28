@@ -14,13 +14,18 @@ use cs_db::{DbError, DomainTx, TxFuture};
 use cs_resources::error::ResourceError;
 use cs_resources::fence::{Authorizer, Fence, RowVersion, StepRequest};
 use cs_resources::model::ResourceState;
-use cs_resources::provisioning;
+use cs_resources::{provisioning, waiting};
 use futures::future::BoxFuture;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 /// Decisions per write: the first, and one more when it turns out outdated.
 const ATTEMPTS: usize = 2;
+/// The longest time a write lets others go first.
+const GIVES_WAY_FOR: Duration = Duration::from_secs(1);
+/// Between two looks whether they still wait.
+const LOOKS_EVERY: Duration = Duration::from_millis(25);
 
 /// A permission that a write needs. A move needs one on the target and one on the destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +89,51 @@ impl Writes {
         needs: &[Need],
         context: &ConsistencyVector,
     ) -> Result<Fence, Box<Error>> {
+        self.authorize_as(Uuid::nil(), tenant, principal, needs, context)
+            .await
+    }
+
+    /// [`Self::authorize`] for the change that waits as `me`, if it has to. A change of one of the
+    /// rows that waits already goes first: the write locks them shared, and holds none yet.
+    async fn authorize_as(
+        &self,
+        me: Uuid,
+        tenant: TenantId,
+        principal: Principal,
+        needs: &[Need],
+        context: &ConsistencyVector,
+    ) -> Result<Fence, Box<Error>> {
+        let (rows, deadline) = self.decide(tenant, principal, needs, context).await?;
+        let locked: Vec<Uuid> = rows.iter().map(|row| row.0).collect();
+        let others_wait = async || {
+            let pool = &self.resources.pool;
+            let found = waiting::others_wait(pool, tenant, &locked, me).await;
+            found.map_err(|error| Box::new(Error::from(error)))
+        };
+        if !others_wait().await? {
+            return Ok(Fence::new(rows, deadline));
+        }
+        metrics::counter!("cs_authz_writes_giving_way_total").increment(1);
+        let end = Instant::now() + GIVES_WAY_FOR;
+        while Instant::now() < end {
+            tokio::time::sleep(LOOKS_EVERY).await;
+            if !others_wait().await? {
+                break;
+            }
+        }
+        // The change has probably outdated the decision, and the deadline counts from before it.
+        let context = merge(context, &heads(&self.resources, tenant).await?)?;
+        let (rows, deadline) = self.decide(tenant, principal, needs, &context).await?;
+        Ok(Fence::new(rows, deadline))
+    }
+
+    async fn decide(
+        &self,
+        tenant: TenantId,
+        principal: Principal,
+        needs: &[Need],
+        context: &ConsistencyVector,
+    ) -> Result<(Vec<(Uuid, RowVersion)>, Instant), Box<Error>> {
         let deadline = Instant::now() + self.deadline;
         let heads = heads(&self.identity, tenant).await?;
         let context = merge(context, &heads)?;
@@ -103,7 +153,7 @@ impl Writes {
         }
         metrics::histogram!("cs_authz_write_decision_seconds")
             .record(started.elapsed().as_secs_f64());
-        Ok(Fence::new(rows, deadline))
+        Ok((rows, deadline))
     }
 
     /// Decide on a write to another domain than resources. It must commit before the returned
@@ -118,7 +168,8 @@ impl Writes {
     ) -> Result<Instant, Box<Error>> {
         let deadline = Instant::now() + self.deadline;
         let context = merge(context, &self.resources_head(tenant).await?)?;
-        self.authorize(tenant, principal, &[need], &context).await?;
+        // Nobody has to go first: this write locks no resource.
+        self.decide(tenant, principal, &[need], &context).await?;
         Ok(deadline)
     }
 
@@ -138,6 +189,7 @@ impl Writes {
 
     /// Run `write` in one resources transaction that commits only on a current decision. `write`
     /// passes the fence on as `Authority::Decided` and may run more than once.
+    /// The first of `needs` is on the resource that `write` changes.
     pub async fn run<T, F>(
         &self,
         tenant: TenantId,
@@ -150,24 +202,26 @@ impl Writes {
         T: Send + 'static,
         F: for<'c> Fn(&'c mut DomainTx, Arc<Fence>) -> TxFuture<'c, T> + Send + Sync,
     {
+        let me = ResourceId::generate().map_err(internal)?.into_uuid();
         let mut context = context.clone();
         for attempt in 1..=ATTEMPTS {
-            let fence = self.authorize(tenant, principal, needs, &context).await?;
+            let fence = self.authorize_as(me, tenant, principal, needs, &context);
+            let fence = fence.await?;
             let fence = Arc::new(fence);
-            let write = &write;
-            let result = self
-                .resources
-                .pool
-                .transaction(move |tx| {
-                    let fence = fence.clone();
-                    let written = write(tx, fence.clone());
-                    Box::pin(async move {
-                        let written = written.await?;
-                        fence.check_deadline()?;
-                        Ok(written)
-                    })
+            if let Some(target) = needs.first() {
+                fence.changes(target.resource);
+            }
+            let (pool, write, decided) = (&self.resources.pool, &write, fence.clone());
+            let work = pool.transaction(move |tx| {
+                let fence = fence.clone();
+                let written = write(tx, fence.clone());
+                Box::pin(async move {
+                    let written = written.await?;
+                    fence.check_deadline()?;
+                    Ok(written)
                 })
-                .await;
+            });
+            let result = waiting::go_first(pool, tenant, me, || decided.changed(), work).await;
             match result.map_err(ResourceError::from_db) {
                 Ok(written) => return Ok(written),
                 Err(ResourceError::StaleDecision) => {
@@ -223,7 +277,8 @@ impl Authorizer for Writes {
                 },
                 (Some(_), None) => return Err(Error::new(ErrorCode::PermissionDenied).into()),
             };
-            Writes::authorize(self, tenant, principal, &needs, &context).await
+            self.authorize_as(request.waiter, tenant, principal, &needs, &context)
+                .await
         })
     }
 }
@@ -250,7 +305,7 @@ fn merge(a: &ConsistencyVector, b: &ConsistencyVector) -> Result<ConsistencyVect
     a.merge(b).map_err(internal)
 }
 
-fn versions(decision: Decision) -> Result<Vec<(uuid::Uuid, RowVersion)>, Box<Error>> {
+fn versions(decision: Decision) -> Result<Vec<(Uuid, RowVersion)>, Box<Error>> {
     let version = |row: crate::decision::Dependency| {
         let state = ResourceState::parse(&row.state)
             .ok_or_else(|| internal(DbError::Invalid(format!("projected state {}", row.state))))?;

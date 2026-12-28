@@ -484,6 +484,72 @@ async fn resources_are_projected_and_a_subtree_is_revoked_by_one_record() {
     env.domains.cleanup().await;
 }
 
+/// Waiting events are applied together, and still one after another: revocations in between get
+/// their records, and an event that fails does not hold back those before it.
+#[tokio::test]
+async fn waiting_events_are_applied_together_in_their_order() {
+    let Some(env) = Env::new().await else { return };
+    let ctx = WriteContext {
+        tenant: TenantId::generate().unwrap(),
+        actor: Some(id()),
+        member: None,
+        bucketing: BucketingPolicy::from_policy(&Policy::default()),
+        authority: Authority::System,
+    };
+    let space = env.create(ctx, "core.space", None).await;
+    let folder = env.create(ctx, "drive.folder", Some(space)).await;
+    for n in 0..30 {
+        let to = if n % 2 == 0 { "B" } else { "C" };
+        env.write(move |tx| {
+            Box::pin(async move {
+                let name = ResourceName::parse(to).unwrap();
+                hierarchy::rename(tx, &ctx, folder, &name, None).await
+            })
+        })
+        .await;
+    }
+    env.write(move |tx| Box::pin(async move { hierarchy::trash(tx, &ctx, folder, None).await }))
+        .await;
+    let bad = env.create(ctx, "drive.folder", Some(space)).await;
+    env.create(ctx, "drive.folder", Some(space)).await;
+    let refuse =
+        format!("ALTER TABLE proj_resources ADD CONSTRAINT refused CHECK (resource_id <> '{bad}')");
+    execute(env.authz(), refuse).await;
+
+    let state = async |pool, table: &str, version: &str| {
+        let sql = format!("SELECT resource_id, state, generation, {version} FROM {table}");
+        let mut found: Vec<(Uuid, String, i64, i64)> = rows(pool, sql).await;
+        found.sort();
+        found
+    };
+    let source = state(env.resources(), "resources", "version").await;
+    let mut updater = env.updater(None).await;
+    for _ in 0..5 {
+        updater.cycle(PLENTY).await.unwrap();
+    }
+    let projected = state(env.authz(), "proj_resources", "source_version").await;
+    let of_folder = |rows: &[(Uuid, String, i64, i64)]| {
+        let mut rows = rows.iter();
+        rows.find(|row| row.0 == folder.into_uuid()).cloned()
+    };
+    assert_eq!(of_folder(&projected), of_folder(&source));
+    let revoked = [("resource".to_owned(), folder.into_uuid(), 2)];
+    assert_eq!(env.records(ctx.tenant).await, revoked);
+    assert!(
+        activity_rows(env.resources()).await > 0,
+        "the bad one waits"
+    );
+
+    let accept = "ALTER TABLE proj_resources DROP CONSTRAINT refused";
+    execute(env.authz(), accept.into()).await;
+    drain(&mut updater).await;
+    let projected = state(env.authz(), "proj_resources", "source_version").await;
+    assert_eq!(projected, source);
+    assert_eq!(env.records(ctx.tenant).await, revoked);
+    assert_eq!(activity_rows(env.resources()).await, 0);
+    env.domains.cleanup().await;
+}
+
 #[tokio::test]
 async fn old_events_are_found_and_a_late_delete_loses_nothing() {
     let Some(env) = Env::new().await else { return };

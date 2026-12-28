@@ -19,6 +19,7 @@ use crate::pool::{DomainPool, DomainTx};
 use cs_common::id::{EventId, TenantId};
 use cs_common::vector::DomainId;
 use serde::Serialize;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Maximum payload size (row limit, App. E).
@@ -261,6 +262,32 @@ impl Outbox {
         }
         Ok(rows)
     }
+
+    /// Up to `limit` events of each of `partitions`, given as `(tenant_id, partition, after)`, with
+    /// one statement. The events of a partition are in order. A gap is not reported: the caller takes
+    /// events only while the sequences follow `after` one by one, and asks [`Self::read`] otherwise.
+    pub async fn read_many(
+        pool: &DomainPool,
+        partitions: &[(Uuid, i32, i64)],
+        limit: i64,
+    ) -> Result<Vec<OutboxRecord>, DbError> {
+        let tenants: Vec<Uuid> = partitions.iter().map(|one| one.0).collect();
+        let numbers: Vec<i32> = partitions.iter().map(|one| one.1).collect();
+        let after: Vec<i64> = partitions.iter().map(|one| one.2).collect();
+        Ok(sqlx::query_as(
+            "SELECT o.* FROM unnest($1::uuid[], $2::int[], $3::bigint[]) AS p (tenant, part, after) \
+             CROSS JOIN LATERAL (SELECT tenant_id, partition, sequence, event_id, event_type, \
+             event_version, partition_key, payload FROM outbox WHERE tenant_id = p.tenant \
+             AND partition = p.part AND sequence > p.after ORDER BY sequence LIMIT $4) o \
+             ORDER BY o.tenant_id, o.partition, o.sequence",
+        )
+        .bind(tenants)
+        .bind(numbers)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(pool.raw())
+        .await?)
+    }
 }
 
 /// One `outbox_activity` row: a source partition with events its consumer has not yet taken.
@@ -342,6 +369,37 @@ impl OutboxActivity {
                 .await?
                 .rows_affected();
                 Ok(deleted > 0)
+            })
+        })
+        .await
+    }
+
+    /// [`Self::delete_taken`] for several partitions, given as `(tenant_id, partition, applied)`,
+    /// in one transaction.
+    pub async fn delete_taken_many(
+        pool: &DomainPool,
+        partitions: &[(Uuid, i32, i64)],
+    ) -> Result<(), DbError> {
+        let tenants: Vec<Uuid> = partitions.iter().map(|one| one.0).collect();
+        let numbers: Vec<i32> = partitions.iter().map(|one| one.1).collect();
+        let applied: Vec<i64> = partitions.iter().map(|one| one.2).collect();
+        let rows = Arc::new((tenants, numbers, applied));
+        pool.transaction(move |tx| {
+            let rows = rows.clone();
+            Box::pin(async move {
+                sqlx::query(
+                    "/*+ Leading((p a)) YbBatchedNL(p a) IndexScan(a outbox_activity_pkey) */ \
+                     DELETE FROM outbox_activity a \
+                     USING unnest($1::uuid[], $2::int[], $3::bigint[]) AS p (tenant, part, applied) \
+                     WHERE a.tenant_id = p.tenant AND a.partition = p.part \
+                     AND a.last_sequence <= p.applied",
+                )
+                .bind(&rows.0)
+                .bind(&rows.1)
+                .bind(&rows.2)
+                .execute(tx.conn())
+                .await?;
+                Ok(())
             })
         })
         .await

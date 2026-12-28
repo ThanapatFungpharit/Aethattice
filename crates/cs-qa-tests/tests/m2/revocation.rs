@@ -172,7 +172,7 @@ async fn shared_file(w: &World, o: &Org, parent: &str) -> (String, String) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revocations_of_resources_reach_every_node_in_time() {
-    let Some(w) = World::new(Opts::timed(2)).await else {
+    let Some(w) = World::new(crate::load::unlimited(Opts::timed(2))).await else {
         return;
     };
     let o = scn::org(&w).await;
@@ -290,10 +290,12 @@ async fn measure_role(w: &World, who: &U, ask: &Req, by: &U, lower: Req) -> Samp
             let answer = w.with_token(1, &who.token, ask.clone()).await;
             match answer.status {
                 200 => allowed += 1,
+                // Without a pause, these requests use up the limit of listings.
                 403 | 503 => return (t0.elapsed(), allowed, answer.status == 503),
                 _ => panic!("{}", answer.text()),
             }
             assert!(t0.elapsed() < limit, "never refused");
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
     let (delivery, application, (denial, allowed_after, stale)) =
