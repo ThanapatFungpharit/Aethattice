@@ -79,6 +79,9 @@ pub struct Updater {
     provisioning: Provisioning,
     /// Partitions that cannot go on, with the reason, so that each is reported once.
     stopped: BTreeMap<PartitionKey, String>,
+    /// Partitions whose last turn failed for another reason. They are not applied together with
+    /// others, which would fail with them.
+    troubled: BTreeSet<PartitionKey>,
     /// The partition that had the last turn; the next cycle starts after it.
     last_turn: Option<PartitionKey>,
     gate: Arc<tokio::sync::Mutex<()>>,
@@ -114,6 +117,7 @@ impl Updater {
                 waiting: VecDeque::new(),
             },
             stopped: BTreeMap::new(),
+            troubled: BTreeSet::new(),
             last_turn: None,
             gate: Arc::default(),
         }
@@ -185,8 +189,13 @@ impl Updater {
                 Ok(done) => done,
             };
             worked |= done.alone.len() < done.reached;
-            // What follows the event that needs the turn can be applied together again.
-            let most = if group.len() > 1 { 1 } else { EVENTS_PER_TURN };
+            // What follows the event that needs the turn can be applied together again, unless that
+            // has just failed: then the turns go as far, to find the event that is the reason.
+            let most = match group.len() {
+                1 => EVENTS_PER_TURN,
+                _ if done.failed => EVENTS_TOGETHER,
+                _ => 1,
+            };
             let mut reached = done.reached;
             for (turn, place) in done.alone.into_iter().enumerate() {
                 if turn > 0 && Instant::now() >= end {
@@ -198,10 +207,14 @@ impl Updater {
                     Ok(()) => {
                         worked = true;
                         self.stopped.remove(&key);
+                        self.troubled.remove(&key);
                     }
                     Err(AuthzError::Writer(WriterError::Lost)) => return Err(WriterError::Lost),
                     Err(error) => {
                         let lasting = self.stop(key, &error);
+                        if !lasting {
+                            self.troubled.insert(key);
+                        }
                         worked |= lasting;
                         failed |= !lasting;
                     }
@@ -247,6 +260,10 @@ impl Updater {
             let mut events = Vec::new();
             for (number, queue) in queues.iter_mut().enumerate() {
                 let waiting = std::mem::take(&mut queue.waiting);
+                if self.troubled.contains(&part[number].0) {
+                    (queue.reached, queue.alone) = (true, true);
+                    continue;
+                }
                 events.extend(waiting.into_iter().map(|waiting| (number, waiting)));
             }
             let mut events = events.into_iter().peekable();
@@ -286,6 +303,7 @@ impl Updater {
                     }
                     Err(error) => {
                         tracing::warn!(%error, "events not applied together");
+                        done.failed = true;
                         for (number, _) in batch.iter() {
                             (queues[*number].reached, queues[*number].alone) = (true, true);
                         }
@@ -661,6 +679,8 @@ struct Together {
     reached: usize,
     /// The places of those among them that need a turn.
     alone: Vec<usize>,
+    /// A transaction with events of several partitions failed.
+    failed: bool,
 }
 
 impl Together {
@@ -669,6 +689,7 @@ impl Together {
         Self {
             reached: group.len(),
             alone: (0..group.len()).collect(),
+            failed: true,
         }
     }
 }

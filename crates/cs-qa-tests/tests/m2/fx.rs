@@ -1797,13 +1797,16 @@ impl World {
             headers.any(|(one, _)| one.eq_ignore_ascii_case(name))
         };
         let mut request = request.bearer(&user.token);
+        if request.method() != "GET" && !has(&request, "idempotency-key") {
+            request = request.idem(&new_id());
+        }
+        let without = request.clone();
+        let mut attached = false;
         if !has(&request, CONTEXT)
             && let Some(seen) = user.context()
         {
             request = after(request, &seen);
-        }
-        if request.method() != "GET" && !has(&request, "idempotency-key") {
-            request = request.idem(&new_id());
+            attached = true;
         }
         // With the short S of the timed worlds, a slow host makes a node refuse now and then
         // (§2.5). It says that the request may be sent again, so this does, and records it. Tests
@@ -1819,6 +1822,12 @@ impl World {
             ));
             tokio::time::sleep(Duration::from_millis(100)).await;
             answer = self.nodes[node].call(request.clone()).await;
+        }
+        // On a slow host a test can outlive its last token (10 min). The client goes on without it.
+        if attached && (answer.status, answer.detail()) == (400, "consistency_context_expired") {
+            record("context_expired_in_passing");
+            *lock(&user.seen) = None;
+            answer = self.nodes[node].call(without).await;
         }
         if let Some(context) = answer.context() {
             *lock(&user.seen) = Some(context);
